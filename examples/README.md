@@ -81,6 +81,6 @@ curl -s -X POST "https://gamealgo.example.com/v1/events/batch" \
 按客户端能够执行的语言发布不可变脚本版本：
 
 ```bash
-gamealgo script publish examples/dda/level-dda.js --message "DDA template v1" --json
-gamealgo script publish examples/dda/level-dda.lua --message "Lua DDA template v1" --json
+gamegrowth script publish examples/dda/level-dda.js --message "DDA template v1" --json
+gamegrowth script publish examples/dda/level-dda.lua --message "Lua DDA template v1" --json
 ```

@@ -330,7 +330,7 @@ Wrapper branches are covered by SDK tests. For each game still play a real ad,
 check placement, game rewards/UI, and confirm new non-debug `ad_view` reception
 and the original track ID. Avoid repeatedly inserting generic SDK probes.
 Manual adapters additionally need early/duplicate-close checks. Use
-`gamealgo events count --event-type ad_view --json` for live ingress; enqueue
+`gamegrowth events count --event-type ad_view --json` for live ingress; enqueue
 success or a mocked callback alone does not prove real ad delivery.
 
 The SDK uses IndexedDB for stable anonymous identity, config snapshots,

@@ -70,7 +70,7 @@ await client.start()
 
 `ga_live_xxx` 只是占位。实际接入必须使用真实 `ga_live_*`；没有真实 key 时，AI Agent 应使用 `ga_admin_*` 通过 GameAlgo CLI 创建或读取。`ga_admin_*` 不能放进客户端。
 
-`experiment_integration_version` 来自 `gamealgo experiment integration-version create`，必须固定在发布代码里，不能运行时查 latest。
+`experiment_integration_version` 来自 `gamegrowth experiment integration-version create`，必须固定在发布代码里，不能运行时查 latest。
 
 ### 读实验和配置
 
