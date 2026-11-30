@@ -51,9 +51,9 @@ let sdk = GameAlgoSDK(
 
 `ga_live_xxx` 只是示例占位。实际接入必须使用真实 `ga_live_*`；如果当前没有真实 key，AI Agent 应使用 `ga_admin_*` 通过 GameAlgo CLI 创建或读取，不要提交占位 key 后声称接入完成。
 
-`experimentIntegrationVersion` 为**必填正整数（`>= 1`）**，来自 `gamealgo experiment integration-version create`。它表示这个 App 构建已经实现的实验与优化集成能力，必须固定在构建中，不要在运行时查询 latest；传入 `<= 0` 会触发 `precondition` 失败。
+`experimentIntegrationVersion` 为**必填正整数（`>= 1`）**，来自 `gamegrowth experiment integration-version create`。它表示这个 App 构建已经实现的实验与优化集成能力，必须固定在构建中，不要在运行时查询 latest；传入 `<= 0` 会触发 `precondition` 失败。
 
-关于何时创建新版本、Strategy 最低版本和托管实验覆盖率门槛，运行 `gamealgo docs experiments --host <admin-host>` 查看当前平台规则。
+关于何时创建新版本、Strategy 最低版本和托管实验覆盖率门槛，运行 `gamegrowth docs experiments --host <admin-host>` 查看当前平台规则。
 
 如果需要使用按国家拆分的标准留存看板，iOS 推荐用 `Locale.current.region` 取得 ISO 国家码并写入 `device.country`。
 

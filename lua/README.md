@@ -84,9 +84,9 @@ Maker / Lua SDK 不提供匹配、Lobby、房间连接或实时状态同步；�
 
 `ga_live_xxx` 只是示例占位。实际接入必须通过 CLI 取得真实 `ga_live_*`。首次 Maker 接入可用真实小游戏 ID 领取临时接入凭据；已有游戏优先复用有效绑定，需要正式管理时再走 TapTap 授权或使用管理 Key。具体流程以 [Server SDK 接入文档](https://game-algo-admin.dictapis.cn/dashboard/docs/index.html?topic=sdk-integration)为准；`ga_org_*`、`ga_admin_*`、`ga_setup_*` 只给 CLI 使用，不放入客户端。
 
-`experimentIntegrationVersion` 为**必填正整数（`>= 1`）**，来自 `gamealgo experiment integration-version create`，表示当前小游戏版本支持的实验与优化集成能力。它必须固定在发布代码中，不能在运行时查询 latest，未传或 `<= 0` / 非整数时 `GameAlgo.Init` 会抛出错误。
+`experimentIntegrationVersion` 为**必填正整数（`>= 1`）**，来自 `gamegrowth experiment integration-version create`，表示当前小游戏版本支持的实验与优化集成能力。它必须固定在发布代码中，不能在运行时查询 latest，未传或 `<= 0` / 非整数时 `GameAlgo.Init` 会抛出错误。
 
-关于何时创建新版本、Strategy 最低版本和托管实验覆盖率门槛，运行 `gamealgo docs experiments --host <admin-host>` 查看当前平台规则。
+关于何时创建新版本、Strategy 最低版本和托管实验覆盖率门槛，运行 `gamegrowth docs experiments --host <admin-host>` 查看当前平台规则。
 
 ### 已有进度玩家
 
@@ -201,7 +201,7 @@ local result = levelGenerator.Execute({ turn = 7 })
 实验可以绑定通过 CLI 发布的不可变 `.lua` 脚本版本：
 
 ```bash
-gamealgo script publish scripts/level-dda.lua --message "level DDA v1" --json
+gamegrowth script publish scripts/level-dda.lua --message "level DDA v1" --json
 ```
 
 Lua SDK 会根据配置中的 `script.url` 下载脚本，校验 `script.hash` 后缓存在本地，并在受限环境执行。脚本无法访问 `require`、网络、文件、`os`、`debug` 或游戏全局对象，只能读取 JSON 兼容的 `input` 并返回 JSON 兼容结果。
