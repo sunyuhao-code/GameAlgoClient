@@ -36,7 +36,7 @@ http://127.0.0.1:8088
 ```text
 Base URL: https://game-algo-sdk.dictapis.cn
 Game Key: 从 GameAlgo 控制台获取的游戏 key
-Registered GamePropel Ad Placement ID: 当前游戏经 CLI 登记返回的 gap_* ID
+Registered GameGrowth Ad Placement ID: 当前游戏经 CLI 登记返回的 gap_* ID
 ```
 
 游戏 key 只会存到浏览器 `localStorage`，不会提交到仓库。
@@ -46,10 +46,10 @@ Registered GamePropel Ad Placement ID: 当前游戏经 CLI 登记返回的 gap_*
 在已绑定目标游戏的 CLI 环境中读取现有目录，按[定义模板](../../rest-api/examples/ad-placements.json)编辑实际点位，校验并登记。以下命令从本仓库根目录执行：
 
 ```bash
-gamepropel whoami --json
-gamepropel ad-placements list --json
-gamepropel ad-placements validate rest-api/examples/ad-placements.json --json
-gamepropel ad-placements apply rest-api/examples/ad-placements.json --out ad-placement-ids.json --json
+gamegrowth whoami --json
+gamegrowth ad-placements list --json
+gamegrowth ad-placements validate rest-api/examples/ad-placements.json --json
+gamegrowth ad-placements apply rest-api/examples/ad-placements.json --out ad-placement-ids.json --json
 ```
 
 核对输出 `gameId` 与连接的游戏一致，把 `ids.rewarded_level_end` 的真实值填入页面。没有有效格式的 ID 时模拟曝光按钮禁用；该 ID 是否属于当前游戏由服务端核对，页面不执行管理端登记。

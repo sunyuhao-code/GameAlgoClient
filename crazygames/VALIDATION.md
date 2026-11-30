@@ -16,7 +16,7 @@
 ## 官方 SDK 本地浏览器探针
 
 加载自 `https://sdk.crazygames.com/crazygames-sdk-v3.js`，使用其真实
-`environment=local` 模式。GamePropel 配置和事件发送到本机协议模拟服务，
+`environment=local` 模式。GameGrowth 配置和事件发送到本机协议模拟服务，
 未创建线上游戏、未发送生产数据，事件均为 debug。
 
 实际操作验证：

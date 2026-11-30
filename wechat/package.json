@@ -1,7 +1,7 @@
 {
   "name": "@gamepropel/sdk-wechat",
   "version": "1.2.0",
-  "description": "GamePropel SDK for WeChat minigames",
+  "description": "GameGrowth SDK for WeChat minigames",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/sunyuhao-code/GameAlgoClient.git",

@@ -1,4 +1,4 @@
-# GamePropel 抖音小游戏服务端对接
+# GameGrowth 抖音小游戏服务端对接
 
 客户端包 `@gamepropel/sdk-douyin`，入口 `GamePropelDouyinClient`。
 

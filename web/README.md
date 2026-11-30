@@ -1,4 +1,4 @@
-# GamePropel TapTap H5 SDK — compatibility package
+# GameGrowth TapTap H5 SDK — compatibility package
 
 `@gamealgo/web` is the legacy package name for the **TapTap H5 SDK**.
 New integrations use [`@gamepropel/sdk-taptap-h5`](https://www.npmjs.com/package/@gamepropel/sdk-taptap-h5).

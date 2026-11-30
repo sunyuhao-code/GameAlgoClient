@@ -1,6 +1,6 @@
-# GamePropel Client
+# GameGrowth Client
 
-本仓库是 GamePropel（原 GameAlgo）的公开客户端仓库，包含 iOS SDK、Android SDK、微信小游戏 SDK、CrazyGames SDK、TapTap H5 SDK、TapTap Maker / Lua SDK、Godot SDK、底层 TypeScript HTTP helper 和协议定义。现有 H5 SDK 统一归为 TapTap H5；其他小游戏宿主使用独立 SDK，共享协议与底层核心逻辑。CLI 在独立的 [GameAlgoCli 仓库](https://github.com/sunyuhao-code/GameAlgoCli)维护和发布。
+本仓库是 GameGrowth（原 GamePropel / GameAlgo）的公开客户端仓库，包含 iOS SDK、Android SDK、微信小游戏 SDK、CrazyGames SDK、TapTap H5 SDK、TapTap Maker / Lua SDK、Godot SDK、底层 TypeScript HTTP helper 和协议定义。现有 H5 SDK 统一归为 TapTap H5；其他小游戏宿主使用独立 SDK，共享协议与底层核心逻辑。CLI 在独立的 [GameAlgoCli 仓库](https://github.com/sunyuhao-code/GameAlgoCli)维护和发布。
 
 产品能力、接入流程、埋点、实验、报表与优化方法由服务端在线文档统一维护，不在本仓库保留副本。
 

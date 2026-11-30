@@ -1,6 +1,6 @@
-# GamePropel TypeScript HTTP Helper
+# GameGrowth TypeScript HTTP Helper
 
-GamePropel 原名 GameAlgo，现有 `GameAlgo*` API、模块名和安装路径继续兼容。
+GameGrowth 原名 GamePropel / GameAlgo，现有 `GameAlgo*` API、模块名和安装路径继续兼容。
 
 这是供官方 SDK 复用及自定义受控运行时使用的底层 HTTP helper。TapTap H5 游戏应直接使用 [`@gamepropel/sdk-taptap-h5`](../taptap-h5/README.md)，不要把 HTTP 传输方式当作平台类型。
 
@@ -276,10 +276,10 @@ client.tracker.trackMilestone("new_user", "进入第一关");
 REST 直连和其他 SDK 使用同一套广告位登记流程。接入阶段先用已绑定目标游戏的管理端 CLI 读取广告位目录，按实际游戏编辑[定义模板](./examples/ad-placements.json)，保留已有点位的业务 key、名称和状态，再校验并提交。以下命令从本仓库根目录执行：
 
 ```bash
-gamepropel whoami --json
-gamepropel ad-placements list --json
-gamepropel ad-placements validate rest-api/examples/ad-placements.json --json
-gamepropel ad-placements apply rest-api/examples/ad-placements.json --out ad-placement-ids.json --json
+gamegrowth whoami --json
+gamegrowth ad-placements list --json
+gamegrowth ad-placements validate rest-api/examples/ad-placements.json --json
+gamegrowth ad-placements apply rest-api/examples/ad-placements.json --out ad-placement-ids.json --json
 ```
 
 CLI 返回并保存 `{gameId, ids: {rewarded_level_end: "gap_…"}}`。确认 `gameId` 是当前游戏，把本批 ID 按 key 合入游戏常量，不覆盖其他已登记点位。映射可以随游戏发布；运行时只引用登记返回的 ID，不自行拼造 ID，也不在每次曝光时登记。业务 key、名称和广告宿主的 `adUnitId` 都不能代替 `adPlacementId`。登记使用管理凭据，游戏运行时继续只使用 `ga_live_*`。

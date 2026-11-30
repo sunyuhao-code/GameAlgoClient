@@ -1,4 +1,4 @@
-# GamePropel CrazyGames SDK
+# GameGrowth CrazyGames SDK
 
 Independent HTML5 v3 adapter, package `@gamepropel/sdk-crazygames`, entry
 `GamePropelCrazyGamesClient`.
@@ -35,7 +35,7 @@ const difficulty = gamePropel.executor("difficulty").number("difficulty", 1);
 
 `init()` waits for the official SDK initialization (10 seconds by default).
 An unavailable/disabled portal SDK rejects explicitly. `waitForReady()` then
-waits for GamePropel identity, queue recovery and configuration. Parameter
+waits for GameGrowth identity, queue recovery and configuration. Parameter
 experiments and JSON configuration files work; this first version does not
 download/execute remote scripts or include QuickJS/WASM or multiplayer.
 The wire platform is always `crazygames`; the server must accept this platform
@@ -48,7 +48,7 @@ infer whether the player has entered gameplay, opened a menu or paused a level.
 ## Video ads
 
 CrazyGames has one shared video slot and does not require a TapTap-style ad unit
-ID. Register separate GamePropel placements with the correct static ad type.
+ID. Register separate GameGrowth placements with the correct static ad type.
 
 ```ts
 const revive = gamePropel.createAdSpace({ adType: "rewarded" });
@@ -79,7 +79,7 @@ on failure as well as completion. Business callbacks cannot prevent telemetry.
   `network=crazygames`, `revenue=0`, `revenueStatus=unavailable`, and
   `hostAdType=rewarded|midgame`. Zero is a compatibility placeholder, not settled
   income. No caller-supplied `trackId` is forwarded.
-* Both ad types and all GamePropel instances share a host lock, avoiding callback
+* Both ad types and all GameGrowth instances share a host lock, avoiding callback
   replacement by overlapping requests. Only ads requested through these handles
   are captured automatically; arbitrary direct portal calls are not intercepted.
 * Local portal test ads force `isDebug=true`. They must not count as production
@@ -126,7 +126,7 @@ npm run check:crazygames:probe
 ```
 
 The probe serves a local test endpoint and loads the official v3 SDK. It creates
-no production game and sends no events to GamePropel's live services. Use the
+no production game and sends no events to GameGrowth's live services. Use the
 developer portal's Preview to validate real ads, desktop/mobile lifecycle,
 iframe storage and cloud-save behavior before shipping. Browser integration
 tests run locally, outside CI.

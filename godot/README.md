@@ -1,6 +1,6 @@
-# GamePropel Godot SDK
+# GameGrowth Godot SDK
 
-GamePropel 原名 GameAlgo，现有 `GameAlgo*` API、模块名和安装路径继续兼容。
+GameGrowth 原名 GamePropel / GameAlgo，现有 `GameAlgo*` API、模块名和安装路径继续兼容。
 
 这是符合 Protocol v1 的 Godot 4 SDK。配置、实验和归因仍由 GDScript 直接访问 GameAlgo HTTPS API；事件队列与 `/v1/events/batch` 上传使用包内的跨平台原生 GDExtension，使 Android/iOS 停止 Godot 帧循环后仍能完成 ACK。
 
@@ -180,10 +180,10 @@ SDK 初始化从 `/v1/config` 获取当前普通事件额度，并把它作为�
 
 ### Adjust 初始化前注入用户身份
 
-启用 Adjust Server Callback 时，先确认 GamePropel `configure()` 返回 `true`，再从 `user_identity()` 读取持久化身份，并在初始化 Adjust SDK 前设置全局 callback 参数：
+启用 Adjust Server Callback 时，先确认 GameGrowth `configure()` 返回 `true`，再从 `user_identity()` 读取持久化身份，并在初始化 Adjust SDK 前设置全局 callback 参数：
 
 ```gdscript
-# 游戏内的适配函数，不是 GamePropel SDK API。
+# 游戏内的适配函数，不是 GameGrowth SDK API。
 # set_global_parameter 绑定当前 Adjust 插件的真实 setter，签名为 (key, value)。
 func configure_adjust_identity(client, set_global_parameter: Callable) -> bool:
     var identity: Dictionary = client.user_identity()

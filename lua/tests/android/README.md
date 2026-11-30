@@ -4,7 +4,7 @@
 
 容器在 Android `onPause` 中触发 Will/Did 后台事件，随后暂停 Update 和 Lua HTTP 回调；原生 HTTP 线程仍可发送请求。本机测试服务在收到普通批次后故意延迟响应，以稳定复现“普通批次已经抵达，但结束事件等不到其回调”。测试服务只监听本机，SDK 使用专门的假 key、假用户及 debug 数据。
 
-`prepare_assets.py` 将当前工作区 SDK 原样复制到构建目录，同时从固定提交 `417a619` 提取 `2.1.3-lua` 作对照。探针不修改 SDK 的 HTTP transport，不向 GamePropel 上报测试事件。
+`prepare_assets.py` 将当前工作区 SDK 原样复制到构建目录，同时从固定提交 `417a619` 提取 `2.1.3-lua` 作对照。探针不修改 SDK 的 HTTP transport，不向 GameGrowth 上报测试事件。
 
 ## 运行
 

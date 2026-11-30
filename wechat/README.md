@@ -1,6 +1,6 @@
-# GamePropel WeChat Minigame SDK
+# GameGrowth WeChat Minigame SDK
 
-`@gamepropel/sdk-wechat` is the native **WeChat minigame** adapter for GamePropel
+`@gamepropel/sdk-wechat` is the native **WeChat minigame** adapter for GameGrowth
 (formerly GameAlgo). It uses `wx.request`,
 native local storage, `wx.onHide/onShow` and rewarded-video APIs. It fixes
 `platform=wechat`; iOS/Android/desktop are separate `device.os` values.
@@ -66,7 +66,7 @@ in the game. The first local installation can resolve its identity during the
 initial config request: the SDK obtains a silent `wx.login` code (up to three
 seconds, configurable with `wechatLoginTimeoutMs`) and sends `wechatLoginCode`
 with `/v1/config`. If the developer has configured this game's AppSecret on the
-GamePropel server and exchange succeeds, the server builds the Context for the
+GameGrowth server and exchange succeeds, the server builds the Context for the
 OpenID and returns `userIdentity: { userId: openId, source: 'wechat_openid' }`.
 The SDK persists that OpenID as its **primary `userId`**, before binding early
 events to the Context. It does not also set `accountUserId` automatically.
