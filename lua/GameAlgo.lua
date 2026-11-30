@@ -112,6 +112,7 @@ local state_ = {
     sessionHeartbeatEnabled = true,
     sessionHeartbeatEmitted = false,
     sessionHeartbeatLastForegroundMs = 0,
+    sessionEndEventsThisRun = {},
     contextId = nil,
     config = nil,
     configFiles = {},
@@ -1200,13 +1201,65 @@ local function queueAdmissionError(eventType, count, isHeartbeat)
     return nil
 end
 
-local function evictQueuedHeartbeat()
-    for index, event in ipairs(state_.queue) do
-        local isHeartbeat = event.eventType == "session_end"
-            and type(event.payload) == "table"
-            and event.payload.reason == "heartbeat"
-        local inFlightEnd = state_.activeEndFlush and state_.activeEndFlush.event.eventId == event.eventId
-        if isHeartbeat and not inFlightEnd then
+--- Tells whether an event already left the local queue through an HTTP request.
+---@param eventId string|nil Event to look up.
+---@return boolean inFlight
+local function eventInFlight(eventId)
+    if eventId == nil then return false end
+    if state_.activeEndFlush and state_.activeEndFlush.event.eventId == eventId then return true end
+    for _, active in ipairs({ state_.activeFlush, state_.activeAdFlush }) do
+        if active then
+            for _, sent in ipairs(active.batch) do
+                if sent.eventId == eventId then return true end
+            end
+        end
+    end
+    return false
+end
+
+--- Tells whether a queued event is a heartbeat snapshot that has not been handed to HTTP,
+--- so an explicit ending or a newer heartbeat may take its queue slot.
+---@param event table Queued event.
+---@return boolean evictable
+local function isEvictableHeartbeat(event)
+    return event.eventType == "session_end"
+        and type(event.payload) == "table"
+        and event.payload.reason == "heartbeat"
+        and not eventInFlight(event.eventId)
+end
+
+--- Counts queued heartbeat snapshots of one session that an explicit `session_end` may
+--- evict on admission. Other sessions' heartbeats are their only remaining record once
+--- their checkpoint is released, so they never count as free space.
+---@param sessionId string|nil Session the ending belongs to; nil counts nothing.
+---@return number count
+local function evictableHeartbeatCount(sessionId)
+    if type(sessionId) ~= "string" or sessionId == "" then return 0 end
+    local count = 0
+    for _, event in ipairs(state_.queue) do
+        if event.sessionId == sessionId and isEvictableHeartbeat(event) then count = count + 1 end
+    end
+    return count
+end
+
+--- Drops queued heartbeat snapshots so a session publishes at most one pending duration.
+--- A newer heartbeat always carries a longer cumulative duration, so delivering older
+--- snapshots would publish stale values for the same session. Events already handed to
+--- HTTP are kept because their request cannot be withdrawn.
+---@param sessionId string|nil Restrict to one session; nil drops heartbeats of every session.
+---   Admission eviction must always pass the ending's own session, because another session's
+---   heartbeat can be its last remaining record once that session's checkpoint is released.
+---@param contextId string|nil Restrict to one Context when non-empty; nil drops any Context.
+---@param keepEventId string|nil Event to keep, normally the newest heartbeat.
+---@return number removed
+local function dropQueuedHeartbeats(sessionId, contextId, keepEventId)
+    local removed = 0
+    for index = #state_.queue, 1, -1 do
+        local event = state_.queue[index]
+        if isEvictableHeartbeat(event)
+            and event.eventId ~= keepEventId
+            and (sessionId == nil or event.sessionId == sessionId)
+            and (contextId == nil or contextId == "" or event.contextId == contextId) then
             table.remove(state_.queue, index)
             if event.contextId and event.contextId ~= "" then
                 state_.flushableEvents = math.max(0, state_.flushableEvents - 1)
@@ -1218,10 +1271,10 @@ local function evictQueuedHeartbeat()
                 state_.eventQueueStorage:Remove({ event })
                 state_.queuePersistenceDirty = true
             end
-            return true
+            removed = removed + 1
         end
     end
-    return false
+    return removed
 end
 
 local function armAutoFlush()
@@ -1330,14 +1383,19 @@ local function enqueueTrack(eventType, payload, timestamp, createdLocalAt, sessi
     local isHeartbeat = type(options) == "table" and options.isHeartbeat == true
     local allowEvictHeartbeat = type(options) == "table" and options.allowEvictHeartbeat == true
     local explicitEventId = type(options) == "table" and options.eventId or nil
+    -- An ending may only replace heartbeats of the session it belongs to. A heartbeat of
+    -- another session can be that session's last record, so it must never be evicted here.
+    local targetOwner = owner or state_.sessionAttribution
     local admissionError = queueAdmissionError(eventType, outstandingEventCount(), isHeartbeat)
-    if admissionError and eventType == "session_end" and not isHeartbeat and allowEvictHeartbeat then
-        if evictQueuedHeartbeat() then
-            admissionError = queueAdmissionError(eventType, outstandingEventCount(), false)
-        end
+    if admissionError and eventType == "session_end" and not isHeartbeat and allowEvictHeartbeat
+        and evictableHeartbeatCount(targetOwner.sessionId) > 0 then
+        dropQueuedHeartbeats(targetOwner.sessionId)
+        admissionError = queueAdmissionError(eventType, outstandingEventCount(), false)
     end
     if admissionError then
-        persistEventQueue()
+        -- A due heartbeat retries on every Update while the queue stays full. Leave its
+        -- dirty queue to the periodic persistence so a failing disk is not written per frame.
+        if not isHeartbeat then persistEventQueue() end
         return false, admissionError, nil
     end
     local payloadCopy, payloadError = preparePayload(payload)
@@ -1351,6 +1409,11 @@ local function enqueueTrack(eventType, payload, timestamp, createdLocalAt, sessi
     if #state_.queue >= state_.maxBatchSize and state_.flushableEvents > 0 then state_.flushRequested = true end
     state_.eventQueueStorage:Upsert(event)
     if eventType == "session_end" and not sessionEndSnapshot then state_.sessionHasEnd = true end
+    if eventType == "session_end" then
+        -- Only events created by this run may end it; restored queue entries belong
+        -- to an earlier run and must not stop the current session's bookkeeping.
+        state_.sessionEndEventsThisRun[event.eventId] = true
+    end
     if eventType == "session_end" and not suppressEndPriority then state_.pendingEndSnapshot = event end
     if eventType == "ad_view" then state_.pendingAdFlush = true end
     scheduleEventQueuePersistence()
@@ -1527,10 +1590,39 @@ local function finalizeSessionEndCheckpoint(event, isTerminal, durationMs, persi
     return true
 end
 
+--- Drops a `session_end` that could not be committed while closing the previous
+--- session for re-Init or NewSession. The event never reached the local checkpoint, so
+--- the surviving instance must look unended again and keep sampling its duration;
+--- heartbeats evicted to admit this event are superseded snapshots and stay dropped.
+---@param event table|nil Event returned by enqueueTrack; nil when admission failed.
+local function discardUncommittedSessionEnd(event)
+    if type(event) ~= "table" then return end
+    for index = #state_.queue, 1, -1 do
+        if state_.queue[index] == event then
+            table.remove(state_.queue, index)
+            break
+        end
+    end
+    if type(event.contextId) == "string" and event.contextId ~= "" then
+        state_.flushableEvents = math.max(0, state_.flushableEvents - 1)
+    end
+    if state_.eventQueueStorage then state_.eventQueueStorage:Remove({ event }) end
+    state_.sessionEndEventsThisRun[event.eventId] = nil
+    if state_.pendingEndSnapshot == event then state_.pendingEndSnapshot = nil end
+    state_.sessionHasEnd = false
+    -- The removal itself still has to reach the local chunks.
+    state_.queuePersistenceDirty = true
+end
+
 local function onSessionEndAcknowledged(event)
     if type(event) ~= "table" or event.eventType ~= "session_end" then return end
-    if event.sessionId == state_.sessionId
-        and (not state_.contextId or state_.contextId == "" or event.contextId == state_.contextId) then
+    local currentRun = state_.sessionEndEventsThisRun[event.eventId] == true
+    if currentRun then state_.sessionEndEventsThisRun[event.eventId] = nil end
+    -- An ACK only ends the session that queued it. A restored event, or a stale ACK that
+    -- arrives before this run has a Context, must not stop the current run's checkpoints.
+    local sameContext = type(state_.contextId) == "string" and state_.contextId ~= ""
+        and event.contextId == state_.contextId
+    if currentRun and sameContext and event.sessionId == state_.sessionId then
         local dur = sessionEndEventDurationMs(event)
         if dur > state_.sessionAckedEndDurationMs then
             state_.sessionAckedEndDurationMs = dur
@@ -1688,6 +1780,9 @@ local function updateSessionCheckpointAndHeartbeat()
                 sessionDurationMs = durationMs,
             }, nil, nil, true, nil, true, { isHeartbeat = true })
             if tracked then
+                -- The newest heartbeat carries the longest duration; older queued snapshots
+                -- of the same session are superseded and would publish stale values.
+                dropQueuedHeartbeats(state_.sessionId, state_.contextId, event.eventId)
                 state_.sessionHeartbeatEmitted = true
                 state_.sessionHeartbeatLastForegroundMs = durationMs
                 finalizeSessionEndCheckpoint(event, false, durationMs, true)
@@ -1902,7 +1997,8 @@ local function numericOption(options, name, default)
 end
 
 --- Initializes a game/user session after checkpointing the previous one. A failed
---- local checkpoint raises an error and leaves the previous instance available for retry.
+--- local checkpoint, or a previous-session ending that cannot be queued, raises an
+--- error and leaves the previous instance recording for retry.
 ---@param options table SDK identity, transport, timing and queue options.
 ---@return table sdk
 function GameAlgo.Init(options)
@@ -1935,8 +2031,15 @@ function GameAlgo.Init(options)
         if options[name] ~= nil and type(options[name]) ~= "string" then error(name .. " must be a string") end
     end
 
-    -- Close an active in-process session cleanly with its live foreground duration
-    -- before reinitializing, so re-Init is not misclassified as a crash recovery.
+    -- Chunks own both queued and in-flight events. Commit their complete index
+    -- before retiring any HTTP handles or opening the next storage snapshot.
+    if not persistEventQueue() or not flushAutomaticStorage() then
+        error("cannot reinitialize GameAlgo: previous local checkpoint failed")
+    end
+
+    -- Close the active in-process session only after the previous queue is durably
+    -- committed: a failed re-Init keeps the old instance alive, so it must keep
+    -- recording its session instead of being marked as ended.
     local nextSessionId = options.sessionId or randomId("ga_session")
     if state_.storageReady and state_.initializationComplete
         and state_.sessionId and state_.sessionId ~= ""
@@ -1945,23 +2048,25 @@ function GameAlgo.Init(options)
         local previousDurationMs = currentSessionForegroundMs()
         local alreadyCoveredMs = math.max(state_.sessionCoveredDurationMs or 0, state_.sessionAckedEndDurationMs or 0)
         if previousDurationMs > alreadyCoveredMs then
-            local closed, _, closeEvent = enqueueTrack("session_end", {
+            local closed, closeError, closeEvent = enqueueTrack("session_end", {
                 reason = "reinit",
                 sessionDurationMs = previousDurationMs,
             }, nil, nil, false, state_.sessionAttribution, true, {
                 allowEvictHeartbeat = true,
             })
-            if closed then
-                finalizeSessionEndCheckpoint(closeEvent, true, previousDurationMs, true)
+            -- The ending must be durable in the queue before the next instance replaces
+            -- this queue: otherwise the discarded event and the older on-disk checkpoint
+            -- would permanently under-report the session that just ran.
+            local committed = closed
+                and finalizeSessionEndCheckpoint(closeEvent, true, previousDurationMs, true)
+            if not committed then
+                discardUncommittedSessionEnd(closeEvent)
+                error("cannot reinitialize GameAlgo: previous session ending was not persisted"
+                    .. (closeError and (" (" .. tostring(closeError) .. ")") or ""))
             end
         end
     end
 
-    -- Chunks own both queued and in-flight events. Commit their complete index
-    -- before retiring any HTTP handles or opening the next storage snapshot.
-    if not persistEventQueue() or not flushAutomaticStorage() then
-        error("cannot reinitialize GameAlgo: previous local checkpoint failed")
-    end
     local storage = state_.storage
     if not storage or state_.persistentStorageAvailable then
         local storageError
@@ -2033,6 +2138,7 @@ function GameAlgo.Init(options)
     state_.sessionHeartbeatEnabled = options.autoSessionHeartbeat ~= false
     state_.sessionHeartbeatEmitted = false
     state_.sessionHeartbeatLastForegroundMs = 0
+    state_.sessionEndEventsThisRun = {}
     state_.userId = nil
     state_.isOldUser = nil
     state_.initialIsOldUser = options.isOldUser
@@ -2608,7 +2714,13 @@ function GameAlgo.Track(eventType, payload)
         return true
     end
     ensureIdentity()
-    local queueError = queueAdmissionError(eventType, outstandingEventCount())
+    local admissionCount = outstandingEventCount()
+    if eventType == "session_end" then
+        -- enqueueTrack below may evict heartbeat snapshots of this session, so their slots
+        -- count as free here; heartbeats of other sessions do not (see its eviction guard).
+        admissionCount = admissionCount - evictableHeartbeatCount(state_.sessionId)
+    end
+    local queueError = queueAdmissionError(eventType, admissionCount)
     if queueError then
         log("event rejected: " .. tostring(eventType) .. " " .. queueError)
         return false, queueError
@@ -2860,6 +2972,11 @@ function GameAlgo.GetForegroundTimeMs()
     return math.floor(state_.foregroundTimeMs + 0.5)
 end
 
+--- Queues an explicit terminal end and marks any active local checkpoint ended.
+--- On a full queue it replaces heartbeat snapshots that have not been sent yet.
+---@param payload table|nil Optional event fields; sessionDurationMs defaults to sampled foreground time.
+---@return boolean queued
+---@return string|nil error
 function GameAlgo.TrackSessionEnd(payload)
     local merged, payloadError = preparePayload(payload)
     if payloadError then return false, payloadError end
@@ -3145,8 +3262,27 @@ local function finishActiveFlush(lifecycleGeneration, sequence, error, result, l
     state_.queuePersistenceDirty = true
     persistEventQueue()
     if accepted > 0 then
-        for _, event in ipairs(active.batch) do
-            onSessionEndAcknowledged(event)
+        -- Only events that were accepted (or already routed) prove the duration reached the
+        -- server. A rejected session_end must keep the local recovery record retryable.
+        local rejectedIds, rejectedIndexes = {}, {}
+        for _, row in ipairs(rejected or {}) do
+            if type(row) == "table" then
+                -- A receipt row may identify the event by ID, by position, or both;
+                -- record every form so neither identity is lost.
+                if type(row.eventId) == "string" and row.eventId ~= "" then
+                    rejectedIds[row.eventId] = true
+                end
+                if type(row.index) == "number" then
+                    rejectedIndexes[row.index] = true
+                end
+            end
+        end
+        for index, event in ipairs(active.batch) do
+            -- Receipt indices are zero-based positions in the sent batch; `ipairs`
+            -- yields a one-based position for the same event.
+            if not rejectedIds[event.eventId] and not rejectedIndexes[index - 1] then
+                onSessionEndAcknowledged(event)
+            end
         end
     end
     if state_.pendingRecoveryCheckpoint ~= nil then
@@ -3317,6 +3453,14 @@ function GameAlgo.Flush(callback)
     sendAdBatch()
 end
 
+--- Ends the current session with `reason = "new_session"` and starts another one.
+--- The switch happens only after the previous ending is durable in the local queue (or
+--- already acknowledged); when the queue is full or the write fails, the current session
+--- stays active and keeps recording, so the call can simply be retried.
+---@param sessionId string|nil Next session ID; a random ID is generated when omitted.
+---@param callback function|nil Receives (error, config): the failure immediately, or the next session's config.
+---@return string|nil sessionId Active session ID after the call, nil when the switch failed.
+---@return string|nil error Failure reason.
 function GameAlgo.NewSession(sessionId, callback)
     local previousSessionId = state_.sessionId
     local nextSessionId = nonEmptyString(sessionId) or randomId("ga_session")
@@ -3341,9 +3485,22 @@ function GameAlgo.NewSession(sessionId, callback)
             safeCallback(callback, error, nil)
             return nil, error
         end
-        finalizeSessionEndCheckpoint(endEvent, true, previousDurationMs, true)
+        -- Both sessions share one per-user checkpoint, so the next session would overwrite
+        -- this one's record. Switch only once the ending is durable in the queue.
+        if not finalizeSessionEndCheckpoint(endEvent, true, previousDurationMs, true) then
+            discardUncommittedSessionEnd(endEvent)
+            local persistError = "cannot start a new session: previous session ending was not persisted"
+            safeCallback(callback, persistError, nil)
+            return nil, persistError
+        end
     elseif persistEventQueue() then
         persistSessionCheckpoint(true, { durationMs = previousDurationMs, coveredDurationMs = previousDurationMs })
+    elseif not state_.sessionAckedTerminalEnd then
+        -- An explicit ending accepted by Track may still live only in memory; keep this
+        -- session until it is durable or acknowledged, for the same overwrite reason.
+        local persistError = "cannot start a new session: previous session ending was not persisted"
+        safeCallback(callback, persistError, nil)
+        return nil, persistError
     end
     state_.ordinaryEventCounts["pending:" .. tostring(previousSessionId)] = nil
     state_.sessionId = nextSessionId
@@ -3360,6 +3517,7 @@ function GameAlgo.NewSession(sessionId, callback)
     state_.pendingCheckpointReconcile = false
     state_.sessionHeartbeatEmitted = false
     state_.sessionHeartbeatLastForegroundMs = 0
+    state_.sessionEndEventsThisRun = {}
     state_.eventGuardDiagnosticKeys = {}
     state_.eventGuardDiagnosticCount = 0
     state_.sessionStartMs = endedAt
