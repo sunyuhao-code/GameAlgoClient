@@ -1,4 +1,4 @@
-# GamePropel Unity SDK
+# GameGrowth Unity SDK
 
 Unity 2022.3 or later; Android API 24+ and iOS 15+. Install the prepared
 `com.gamepropel.sdk-1.1.0.tgz` with **Package Manager → Add package from tarball**.
@@ -75,7 +75,7 @@ Use the dedicated milestone and standard-event methods for their respective
 semantics. A true track result means native enqueue success, not server storage.
 An event can return false before native identity is available or when rejected
 by the native event guard. `FlushAsync` awaits the native flush attempt; verify
-real receipt using GamePropel's CLI/reporting tools.
+real receipt using GameGrowth's CLI/reporting tools.
 
 The native SDK automatically reports lifecycle `session_end` snapshots and keeps
 the session on foreground restoration. Use `TrackSessionEndAsync` only for an

@@ -1,4 +1,4 @@
-# GamePropel 抖音小游戏 SDK
+# GameGrowth 抖音小游戏 SDK
 
 独立包 `@gamepropel/sdk-douyin`，入口 `GamePropelDouyinClient`。
 支持 `tt` 原生网络、存储、生命周期、参数/JSON 配置及激励广告。

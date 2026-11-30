@@ -1,8 +1,8 @@
-# GamePropel TapTap Maker / 小游戏 Lua SDK
+# GameGrowth TapTap Maker / 小游戏 Lua SDK
 
 当前版本：`2.2.0-lua`。初始化参数 `experimentIntegrationVersion` 调整为必填正整数（`>= 1`），不再默认回退 `0`，与全平台 Optimization Commit 追踪闭环对齐；同时包含 `2.1.8-lua` 的活跃会话 checkpoint / `crash_recovery` / 前景心跳 / `isOldUser` 持久化加固。
 
-GamePropel 原名 GameAlgo，现有 `GameAlgo*` API、模块名和安装路径继续兼容。
+GameGrowth 原名 GamePropel / GameAlgo，现有 `GameAlgo*` API、模块名和安装路径继续兼容。
 
 TapTap Maker 客户端支持直接访问 GameAlgo HTTPS API，不需要开启多人模式，也不需要部署服务端代理。
 

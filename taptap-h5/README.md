@@ -1,6 +1,6 @@
-# GamePropel TapTap H5 SDK
+# GameGrowth TapTap H5 SDK
 
-GamePropel (formerly GameAlgo) SDK for **TapTap H5 minigames**, published as `@gamepropel/sdk-taptap-h5`.
+GameGrowth (formerly GamePropel / GameAlgo) SDK for **TapTap H5 minigames**, published as `@gamepropel/sdk-taptap-h5`.
 Other minigame hosts, including WeChat, require their own host SDK; browser
 fallbacks are retained for local previews and compatible WebViews.
 

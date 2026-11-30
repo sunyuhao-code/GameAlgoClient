@@ -1,4 +1,4 @@
-# GamePropel CrazyGames 服务端对接
+# GameGrowth CrazyGames 服务端对接
 
 客户端包：`@gamepropel/sdk-crazygames@1.0.0`，入口 `GamePropelCrazyGamesClient`。
 客户端与服务端分别发布；服务端由负责该部分的 agent 接续上线。
@@ -11,7 +11,7 @@
 3. `device` 可包含官方 systemInfo 的 OS、OS 版本、设备类型、浏览器/版本、
    locale、countryCode、applicationType，以及 crazyGamesEnvironment。
    操作系统与投放平台是两个维度；环境 `local` 的数据强制标为 debug。
-4. 注册 GamePropel 广告位，静态 adType 对应宿主的 rewarded/midgame。
+4. 注册 GameGrowth 广告位，静态 adType 对应宿主的 rewarded/midgame。
    曝光在 adStarted 时产生，携带 adPlacementId、network=crazygames、
    hostAdType、hostEnvironment、revenueStatus=unavailable、revenue=0。
    公开 SDK 没有单次广告收益金额或 trackId；不要把 0 解释为已知实际收入，
