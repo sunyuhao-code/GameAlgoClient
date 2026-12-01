@@ -61,10 +61,25 @@ local CONFIG_FETCH_TIMEOUT_MS = 12000
 local INIT_WATCHDOG_MS = 10000
 local SESSION_CHECKPOINT_MIN_FOREGROUND_MS = 5000
 local SESSION_CHECKPOINT_INTERVAL_MS = 15000
+local SESSION_STATE_CHECKPOINT_THROTTLE_MS = 1500
 local SESSION_CHECKPOINT_RETRY_BASE_MS = 2000
 local SESSION_CHECKPOINT_RETRY_MAX_MS = 30000
 local SESSION_HEARTBEAT_INITIAL_MS = 30000
 local SESSION_HEARTBEAT_INTERVAL_MS = 120000
+local MAX_PAGE_ID_LENGTH = 64
+local MAX_PAGE_TRAIL_LENGTH = 5
+local MAX_CUSTOM_STATE_KEYS = 16
+local MAX_CUSTOM_STATE_STRING_LENGTH = 64
+local MAX_CUSTOM_STATE_BYTES = 1024
+local PLAYER_PHASES = {
+    loading = true,
+    onboarding = true,
+    lobby = true,
+    gameplay = true,
+    settlement = true,
+    monetization = true,
+    paused = true,
+}
 local TAPDB_CONTEXT_LINK_EVENT = "gamealgo_context_link"
 local TAPDB_CONTEXT_LINK_DISCOVERY_INTERVAL_MS = 500
 local TAPDB_CONTEXT_LINK_DISCOVERY_WINDOW_MS = 10000
@@ -113,6 +128,20 @@ local state_ = {
     sessionHeartbeatEmitted = false,
     sessionHeartbeatLastForegroundMs = 0,
     sessionEndEventsThisRun = {},
+    currentPage = nil,
+    pageEnteredForegroundMs = 0,
+    playerPhase = nil,
+    pageTrail = {},
+    sessionCounters = {
+        levelsStarted = 0,
+        levelsCompleted = 0,
+        levelsFailed = 0,
+        adsViewed = 0,
+        purchases = 0,
+    },
+    customState = {},
+    sessionStateDirtyForCheckpoint = false,
+    sessionStateLastCheckpointAtMs = 0,
     contextId = nil,
     config = nil,
     configFiles = {},
@@ -1482,6 +1511,217 @@ local function currentSessionForegroundMs()
     return math.max(0, GameAlgo.GetForegroundTimeMs() - state_.sessionForegroundStartMs)
 end
 
+local function truncateUtf8(str, maxChars)
+    local len = #str
+    if len <= maxChars then return str end
+    local chars = 0
+    local i = 1
+    while i <= len do
+        local byte = str:byte(i)
+        local charBytes = 1
+        if byte >= 240 then charBytes = 4
+        elseif byte >= 224 then charBytes = 3
+        elseif byte >= 192 then charBytes = 2
+        end
+        chars = chars + 1
+        if chars > maxChars then
+            return str:sub(1, i - 1)
+        end
+        i = i + charBytes
+    end
+    return str
+end
+
+local function normalizePageId(pageId)
+    if type(pageId) ~= "string" then return nil end
+    local trimmed = pageId:match("^%s*(.-)%s*$")
+    if not trimmed or trimmed == "" then return nil end
+    return truncateUtf8(trimmed, MAX_PAGE_ID_LENGTH)
+end
+
+local function normalizePlayerPhase(phase)
+    if type(phase) ~= "string" then return nil end
+    local trimmed = phase:match("^%s*(.-)%s*$")
+    if trimmed and PLAYER_PHASES[trimmed] then return trimmed end
+    return nil
+end
+
+local function isValidCustomStateKey(key)
+    return type(key) == "string" and #key >= 1 and #key <= 32 and key:match("^[a-zA-Z][a-zA-Z0-9_]*$") ~= nil
+end
+
+local function isFiniteNumber(value)
+    return type(value) == "number" and value == value and value ~= math.huge and value ~= -math.huge
+end
+
+local function emptySessionCounters()
+    return {
+        levelsStarted = 0,
+        levelsCompleted = 0,
+        levelsFailed = 0,
+        adsViewed = 0,
+        purchases = 0,
+    }
+end
+
+local function countTableKeys(tbl)
+    local count = 0
+    for _ in pairs(tbl) do count = count + 1 end
+    return count
+end
+
+local function hasNonZeroCounters(counters)
+    if type(counters) ~= "table" then return false end
+    return (counters.levelsStarted or 0) > 0
+        or (counters.levelsCompleted or 0) > 0
+        or (counters.levelsFailed or 0) > 0
+        or (counters.adsViewed or 0) > 0
+        or (counters.purchases or 0) > 0
+end
+
+local function hasExplicitSessionState()
+    return state_.currentPage ~= nil
+        or state_.playerPhase ~= nil
+        or next(state_.customState) ~= nil
+end
+
+local function resetSessionState()
+    state_.currentPage = nil
+    state_.pageEnteredForegroundMs = GameAlgo.GetForegroundTimeMs()
+    state_.playerPhase = nil
+    state_.pageTrail = {}
+    state_.sessionCounters = emptySessionCounters()
+    state_.customState = {}
+    state_.sessionStateDirtyForCheckpoint = false
+    state_.sessionStateLastCheckpointAtMs = 0
+end
+
+local function sessionStateSnapshot()
+    local out = {}
+    if state_.currentPage ~= nil then
+        out.currentPage = state_.currentPage
+        out.currentPageDurationMs = math.max(0, GameAlgo.GetForegroundTimeMs() - (state_.pageEnteredForegroundMs or 0))
+    end
+    if state_.playerPhase ~= nil then
+        out.playerPhase = state_.playerPhase
+    end
+    if #state_.pageTrail > 0 then
+        local trail = {}
+        for i = 1, #state_.pageTrail do trail[i] = state_.pageTrail[i] end
+        out.pageTrail = trail
+    end
+    if hasNonZeroCounters(state_.sessionCounters) then
+        out.sessionCounters = {
+            levelsStarted = state_.sessionCounters.levelsStarted,
+            levelsCompleted = state_.sessionCounters.levelsCompleted,
+            levelsFailed = state_.sessionCounters.levelsFailed,
+            adsViewed = state_.sessionCounters.adsViewed,
+            purchases = state_.sessionCounters.purchases,
+        }
+    end
+    if next(state_.customState) ~= nil then
+        local copy = {}
+        for k, v in pairs(state_.customState) do copy[k] = v end
+        out.customState = copy
+    end
+    return out
+end
+
+local function mergeSessionStateIntoPayload(basePayload)
+    local merged = sessionStateSnapshot()
+    if type(basePayload) == "table" then
+        for k, v in pairs(basePayload) do
+            merged[k] = v
+        end
+    end
+    return merged
+end
+
+local function recordStandardEventCounter(eventType, payload)
+    local c = state_.sessionCounters
+    if not c then
+        c = emptySessionCounters()
+        state_.sessionCounters = c
+    end
+    if eventType == "level_start" then
+        c.levelsStarted = c.levelsStarted + 1
+    elseif eventType == "level_end" then
+        local result = type(payload) == "table" and type(payload.result) == "string"
+            and payload.result:match("^%s*(.-)%s*$"):lower() or ""
+        if result == "win" then
+            c.levelsCompleted = c.levelsCompleted + 1
+        elseif result == "lose" then
+            c.levelsFailed = c.levelsFailed + 1
+        end
+    elseif eventType == "ad_view" then
+        c.adsViewed = c.adsViewed + 1
+    elseif eventType == "purchase" then
+        c.purchases = c.purchases + 1
+    end
+end
+
+local function sanitizeRestoredSessionState(raw)
+    if type(raw) ~= "table" then return nil end
+    local out = {}
+    local page = normalizePageId(raw.currentPage)
+    if page then out.currentPage = page end
+    if isFiniteNumber(raw.currentPageDurationMs) and raw.currentPageDurationMs >= 0 then
+        out.currentPageDurationMs = math.floor(raw.currentPageDurationMs + 0.5)
+    end
+    local phase = normalizePlayerPhase(raw.playerPhase)
+    if phase then out.playerPhase = phase end
+    if type(raw.pageTrail) == "table" then
+        local trail = {}
+        for i = 1, #raw.pageTrail do
+            local item = normalizePageId(raw.pageTrail[i])
+            if item and trail[#trail] ~= item then
+                trail[#trail + 1] = item
+            end
+        end
+        while #trail > MAX_PAGE_TRAIL_LENGTH do table.remove(trail, 1) end
+        if #trail > 0 then out.pageTrail = trail end
+    end
+    if type(raw.sessionCounters) == "table" then
+        local function counterVal(v)
+            return isFiniteNumber(v) and v >= 0 and math.floor(v) or 0
+        end
+        local counters = {
+            levelsStarted = counterVal(raw.sessionCounters.levelsStarted),
+            levelsCompleted = counterVal(raw.sessionCounters.levelsCompleted),
+            levelsFailed = counterVal(raw.sessionCounters.levelsFailed),
+            adsViewed = counterVal(raw.sessionCounters.adsViewed),
+            purchases = counterVal(raw.sessionCounters.purchases),
+        }
+        if hasNonZeroCounters(counters) then out.sessionCounters = counters end
+    end
+    if type(raw.customState) == "table" then
+        local custom = {}
+        local keysCount = 0
+        for k, v in pairs(raw.customState) do
+            if isValidCustomStateKey(k) and keysCount < MAX_CUSTOM_STATE_KEYS then
+                local candidate
+                if type(v) == "string" then
+                    candidate = truncateUtf8(v, MAX_CUSTOM_STATE_STRING_LENGTH)
+                elseif type(v) == "boolean" or isFiniteNumber(v) then
+                    candidate = v
+                end
+                if candidate ~= nil then
+                    custom[k] = candidate
+                    local ok, encoded = pcall(cjson.encode, custom)
+                    if ok and type(encoded) == "string" and #encoded <= MAX_CUSTOM_STATE_BYTES then
+                        keysCount = keysCount + 1
+                    else
+                        custom[k] = nil
+                    end
+                end
+            end
+        end
+        if next(custom) ~= nil then out.customState = custom end
+    end
+    if next(out) == nil then return nil end
+    return out
+end
+
 local function persistSessionCheckpoint(ended, options)
     if not state_.storageReady or not state_.persistentStorageAvailable then return false end
     if not state_.sessionId or state_.sessionId == "" or not state_.userId or state_.userId == "" then return false end
@@ -1513,9 +1753,10 @@ local function persistSessionCheckpoint(ended, options)
             durationMs = math.max(durationMs, state_.sessionCheckpointForegroundMs)
         end
     else
-        if durationMs < SESSION_CHECKPOINT_MIN_FOREGROUND_MS then return false end
+        local allowBeforeMin = options and options.allowBeforeMinDuration == true
+        if not allowBeforeMin and durationMs < SESSION_CHECKPOINT_MIN_FOREGROUND_MS then return false end
         if state_.sessionHasEnd or state_.sessionAckedTerminalEnd then return false end
-        if durationMs <= coveredMs then return false end
+        if not allowBeforeMin and durationMs <= coveredMs then return false end
         if not state_.sessionCheckpointWritten then
             local existing = storageGet(key)
             if type(existing) == "table" and existing.ended ~= true
@@ -1526,7 +1767,8 @@ local function persistSessionCheckpoint(ended, options)
         end
     end
 
-    local persisted = storageSet(key, {
+    local stateSnap = sessionStateSnapshot()
+    local checkpointRecord = {
         sessionId = state_.sessionId,
         contextId = state_.contextId,
         userId = state_.userId,
@@ -1538,13 +1780,19 @@ local function persistSessionCheckpoint(ended, options)
         timestamp = isoNow(),
         createdLocalAt = localIsoNow(),
         ended = ended == true,
-    })
+    }
+    if next(stateSnap) ~= nil then
+        checkpointRecord.sessionState = stateSnap
+    end
+    local persisted = storageSet(key, checkpointRecord)
     if persisted then
         state_.sessionCheckpointForegroundMs = math.max(state_.sessionCheckpointForegroundMs, durationMs)
         state_.sessionCheckpointWritten = true
         state_.sessionCheckpointEnded = ended == true
         state_.sessionCheckpointFailures = 0
         state_.sessionCheckpointNextRetryAtMs = nil
+        state_.sessionStateDirtyForCheckpoint = false
+        state_.sessionStateLastCheckpointAtMs = clockMs()
         if coveredMs > state_.sessionCoveredDurationMs then
             state_.sessionCoveredDurationMs = coveredMs
         end
@@ -1714,10 +1962,10 @@ local function recoverUnendedSessionCheckpoint()
     }
     local timestamp = type(checkpoint.timestamp) == "string" and checkpoint.timestamp ~= "" and checkpoint.timestamp or isoNow()
     local createdLocalAt = type(checkpoint.createdLocalAt) == "string" and checkpoint.createdLocalAt ~= "" and checkpoint.createdLocalAt or localIsoNow()
-    local ok = enqueueTrack("session_end", {
-        reason = "crash_recovery",
-        sessionDurationMs = durationMs,
-    }, timestamp, createdLocalAt, true, owner, true, {
+    local recoveryPayload = sanitizeRestoredSessionState(checkpoint.sessionState) or {}
+    recoveryPayload.reason = "crash_recovery"
+    recoveryPayload.sessionDurationMs = durationMs
+    local ok = enqueueTrack("session_end", recoveryPayload, timestamp, createdLocalAt, true, owner, true, {
         eventId = recoveryEventId,
         allowEvictHeartbeat = true,
     })
@@ -1769,16 +2017,23 @@ local function updateSessionCheckpointAndHeartbeat()
     if not state_.storageReady or state_.sessionHasEnd then return end
     if not state_.contextId or state_.contextId == "" then return end
     local durationMs = currentSessionForegroundMs()
+    if state_.sessionStateDirtyForCheckpoint
+        and state_.persistentStorageAvailable
+        and state_.pendingRecoveryCheckpoint == nil
+        and (state_.sessionStateLastCheckpointAtMs == 0
+            or clockMs() - state_.sessionStateLastCheckpointAtMs >= SESSION_STATE_CHECKPOINT_THROTTLE_MS) then
+        persistSessionCheckpoint(false, { allowBeforeMinDuration = true })
+    end
     if durationMs < SESSION_CHECKPOINT_MIN_FOREGROUND_MS then return end
 
     if state_.sessionHeartbeatEnabled then
         local heartbeatDue = (not state_.sessionHeartbeatEmitted and durationMs >= SESSION_HEARTBEAT_INITIAL_MS)
             or (state_.sessionHeartbeatEmitted and durationMs - state_.sessionHeartbeatLastForegroundMs >= SESSION_HEARTBEAT_INTERVAL_MS)
         if heartbeatDue then
-            local tracked, _, event = enqueueTrack("session_end", {
+            local tracked, _, event = enqueueTrack("session_end", mergeSessionStateIntoPayload({
                 reason = "heartbeat",
                 sessionDurationMs = durationMs,
-            }, nil, nil, true, nil, true, { isHeartbeat = true })
+            }), nil, nil, true, nil, true, { isHeartbeat = true })
             if tracked then
                 -- The newest heartbeat carries the longest duration; older queued snapshots
                 -- of the same session are superseded and would publish stale values.
@@ -1828,11 +2083,11 @@ local function handleLifecycleSessionEnd(eventName, reason)
         return
     end
     local occurredAt = clockMs()
-    local payload = {
+    local payload = mergeSessionStateIntoPayload({
         reason = reason,
         lifecycleEvent = eventName,
         sessionDurationMs = GameAlgo.GetForegroundTimeMs() - state_.sessionForegroundStartMs,
-    }
+    })
     if not state_.storageReady then
         if queueAdmissionError("session_end", #state_.pendingTracks) then
             log("lifecycle session_end not queued: pending event queue is full")
@@ -2048,10 +2303,10 @@ function GameAlgo.Init(options)
         local previousDurationMs = currentSessionForegroundMs()
         local alreadyCoveredMs = math.max(state_.sessionCoveredDurationMs or 0, state_.sessionAckedEndDurationMs or 0)
         if previousDurationMs > alreadyCoveredMs then
-            local closed, closeError, closeEvent = enqueueTrack("session_end", {
+            local closed, closeError, closeEvent = enqueueTrack("session_end", mergeSessionStateIntoPayload({
                 reason = "reinit",
                 sessionDurationMs = previousDurationMs,
-            }, nil, nil, false, state_.sessionAttribution, true, {
+            }), nil, nil, false, state_.sessionAttribution, true, {
                 allowEvictHeartbeat = true,
             })
             -- The ending must be durable in the queue before the next instance replaces
@@ -2123,6 +2378,7 @@ function GameAlgo.Init(options)
     state_.sessionStartMs = clockMs()
     state_.foregroundTimeMs = 0
     state_.sessionForegroundStartMs = 0
+    resetSessionState()
     state_.sessionHasEnd = false
     state_.sessionCheckpointForegroundMs = 0
     state_.sessionCheckpointWritten = false
@@ -2710,6 +2966,7 @@ function GameAlgo.Track(eventType, payload)
             occurredAtMs = clockMs(),
             sessionId = state_.sessionId,
         })
+        recordStandardEventCounter(eventType, payloadCopy)
         if eventType == "session_end" then state_.sessionHasEnd = true end
         return true
     end
@@ -2748,6 +3005,7 @@ function GameAlgo.Track(eventType, payload)
         log("event rejected: " .. tostring(eventType) .. " " .. tostring(trackError))
         return false, trackError
     end
+    recordStandardEventCounter(eventType, prepared)
     if eventType == "session_end" then
         state_.sessionHeartbeatEmitted = true
         state_.sessionHeartbeatLastForegroundMs = currentSessionForegroundMs()
@@ -2972,6 +3230,169 @@ function GameAlgo.GetForegroundTimeMs()
     return math.floor(state_.foregroundTimeMs + 0.5)
 end
 
+local function markSessionStateDirty()
+    state_.sessionStateDirtyForCheckpoint = true
+    if not state_.storageReady or not state_.persistentStorageAvailable or state_.sessionHasEnd then return end
+    if not state_.contextId or state_.contextId == "" or state_.pendingRecoveryCheckpoint ~= nil then return end
+    local now = clockMs()
+    if state_.sessionStateLastCheckpointAtMs == 0
+        or now - state_.sessionStateLastCheckpointAtMs >= SESSION_STATE_CHECKPOINT_THROTTLE_MS then
+        persistSessionCheckpoint(false, { allowBeforeMinDuration = true })
+    end
+end
+
+--- Sets the current page/scene ID and optional standardized playerPhase for session_end exit analysis.
+--- Call BEFORE invoking ShowRewardVideoAd so backgrounding during ads attributes to the ad page.
+---@param pageId string Non-empty stable page/scene identifier (trimmed, max 64 chars).
+---@param options table|string|nil Optional `{ phase = "..." }` table or phase string.
+function GameAlgo.SetPage(pageId, options)
+    local normalizedPage = normalizePageId(pageId)
+    if not normalizedPage then
+        log("SetPage ignored: pageId must be a non-empty string")
+        return false
+    end
+
+    local hasPhase = false
+    local rawPhase
+    if type(options) == "table" then
+        if options.phase ~= nil then
+            hasPhase = true
+            rawPhase = options.phase
+        end
+    elseif type(options) == "string" then
+        hasPhase = true
+        rawPhase = options
+    end
+
+    local changed = false
+    local isPageChange = normalizedPage ~= state_.currentPage
+    if isPageChange then
+        state_.currentPage = normalizedPage
+        state_.pageEnteredForegroundMs = GameAlgo.GetForegroundTimeMs()
+        if state_.pageTrail[#state_.pageTrail] ~= normalizedPage then
+            state_.pageTrail[#state_.pageTrail + 1] = normalizedPage
+            while #state_.pageTrail > MAX_PAGE_TRAIL_LENGTH do
+                table.remove(state_.pageTrail, 1)
+            end
+        end
+        if hasPhase then
+            if rawPhase == "" or rawPhase == cjson.null then
+                state_.playerPhase = nil
+            else
+                local valid = normalizePlayerPhase(rawPhase)
+                if valid then
+                    state_.playerPhase = valid
+                else
+                    state_.playerPhase = nil
+                    log("SetPage ignored invalid playerPhase: " .. tostring(rawPhase))
+                end
+            end
+        else
+            state_.playerPhase = nil
+        end
+        changed = true
+    elseif hasPhase then
+        if rawPhase == "" or rawPhase == cjson.null then
+            changed = state_.playerPhase ~= nil
+            state_.playerPhase = nil
+        else
+            local valid = normalizePlayerPhase(rawPhase)
+            if valid then
+                changed = state_.playerPhase ~= valid
+                state_.playerPhase = valid
+            else
+                log("SetPage ignored invalid playerPhase: " .. tostring(rawPhase))
+            end
+        end
+    end
+
+    if changed then markSessionStateDirty() end
+    return changed
+end
+
+--- Shallow-merges bounded flat scalar values (string/number/boolean; cjson.null deletes) into customState.
+---@param patch table Key-value patch table.
+function GameAlgo.SetSessionState(patch)
+    if type(patch) ~= "table" then
+        log("SetSessionState ignored: patch must be a table")
+        return false
+    end
+
+    local changed = false
+    for k, v in pairs(patch) do
+        if v == cjson.null then
+            if state_.customState[k] ~= nil then
+                state_.customState[k] = nil
+                changed = true
+            end
+        end
+    end
+
+    for k, v in pairs(patch) do
+        if v ~= cjson.null then
+            if not isValidCustomStateKey(k) then
+                log("SetSessionState ignored invalid key: " .. tostring(k))
+            else
+                local normalized
+                if type(v) == "string" then
+                    normalized = truncateUtf8(v, MAX_CUSTOM_STATE_STRING_LENGTH)
+                elseif type(v) == "boolean" or isFiniteNumber(v) then
+                    normalized = v
+                else
+                    log("SetSessionState ignored non-scalar value for key: " .. tostring(k))
+                end
+
+                if normalized ~= nil then
+                    local exists = state_.customState[k] ~= nil
+                    if not exists and countTableKeys(state_.customState) >= MAX_CUSTOM_STATE_KEYS then
+                        log("SetSessionState ignored key " .. tostring(k) .. ": max keys exceeded")
+                    elseif not exists or state_.customState[k] ~= normalized then
+                        local previous = state_.customState[k]
+                        state_.customState[k] = normalized
+                        local ok, encoded = pcall(cjson.encode, state_.customState)
+                        if not ok or type(encoded) ~= "string" or #encoded > MAX_CUSTOM_STATE_BYTES then
+                            state_.customState[k] = previous
+                            log("SetSessionState ignored key " .. tostring(k) .. ": customState byte limit exceeded")
+                        else
+                            changed = true
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if changed then markSessionStateDirty() end
+    return changed
+end
+
+--- Clears specified keys from customState, or clears all customState when keys is nil.
+---@param keys table|string|nil Optional key name or array of key names to remove.
+function GameAlgo.ClearSessionState(keys)
+    if keys == nil then
+        if next(state_.customState) == nil then return false end
+        state_.customState = {}
+        markSessionStateDirty()
+        return true
+    end
+    local changed = false
+    if type(keys) == "string" then
+        if state_.customState[keys] ~= nil then
+            state_.customState[keys] = nil
+            changed = true
+        end
+    elseif type(keys) == "table" then
+        for _, key in ipairs(keys) do
+            if type(key) == "string" and state_.customState[key] ~= nil then
+                state_.customState[key] = nil
+                changed = true
+            end
+        end
+    end
+    if changed then markSessionStateDirty() end
+    return changed
+end
+
 --- Queues an explicit terminal end and marks any active local checkpoint ended.
 --- On a full queue it replaces heartbeat snapshots that have not been sent yet.
 ---@param payload table|nil Optional event fields; sessionDurationMs defaults to sampled foreground time.
@@ -2980,6 +3401,7 @@ end
 function GameAlgo.TrackSessionEnd(payload)
     local merged, payloadError = preparePayload(payload)
     if payloadError then return false, payloadError end
+    merged = mergeSessionStateIntoPayload(merged)
     if merged.sessionDurationMs == nil and state_.sessionStartMs then
         merged.sessionDurationMs = GameAlgo.GetForegroundTimeMs() - state_.sessionForegroundStartMs
     end
@@ -3475,10 +3897,10 @@ function GameAlgo.NewSession(sessionId, callback)
     local endedAt = clockMs()
     local previousDurationMs = GameAlgo.GetForegroundTimeMs() - state_.sessionForegroundStartMs
     if not state_.sessionHasEnd then
-        local accepted, error, endEvent = enqueueTrack("session_end", {
+        local accepted, error, endEvent = enqueueTrack("session_end", mergeSessionStateIntoPayload({
             reason = "new_session",
             sessionDurationMs = previousDurationMs,
-        }, nil, nil, false, nil, false, {
+        }), nil, nil, false, nil, false, {
             allowEvictHeartbeat = true,
         })
         if not accepted then
@@ -3522,6 +3944,7 @@ function GameAlgo.NewSession(sessionId, callback)
     state_.eventGuardDiagnosticCount = 0
     state_.sessionStartMs = endedAt
     state_.sessionForegroundStartMs = GameAlgo.GetForegroundTimeMs()
+    resetSessionState()
     state_.contextId = nil
     state_.sessionAttribution = sessionAttribution()
     state_.config = nil

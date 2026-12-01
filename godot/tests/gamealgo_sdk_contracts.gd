@@ -402,6 +402,7 @@ func _run() -> void:
 	await _test_device_version_override()
 	await _test_event_envelope_and_batching()
 	await _test_string_name_event_payloads()
+	await _test_session_state_and_exit_page()
 	await _test_registered_ad_placement()
 	await _test_event_batch_completion_policy()
 	await _test_native_event_backend_migration_and_recovery()
@@ -2537,6 +2538,62 @@ func _test_observability() -> void:
 		not _configure_result({"logger": "not a callable"})["ok"],
 		"a non-callable logger is rejected"
 	)
+
+
+func _test_session_state_and_exit_page() -> void:
+	var transport := TransportFixture.new()
+	var client := _make_client({"transport": transport})
+	if client == null:
+		_check(false, "session state fixture configures")
+		return
+	await client.refresh(true)
+	client.tracker.set_page("home", "lobby")
+	client.tracker.set_page("home", "onboarding")
+	client.tracker.set_page("battle", "gameplay")
+	client.tracker.set_page("ad_revive", "monetization")
+	client.tracker.set_session_state({
+		"gold": 420,
+		"is_vip": true,
+		"nested": {"bad": 1},
+		"1invalid": "no",
+	})
+	_check(client.tracker.track_level_start({"level_attempt_id": "a1"}), "session state level_start")
+	_check(client.tracker.track_level_end({"level_attempt_id": "a1", "result": "win"}), "session state level_end win")
+	_check(client.tracker.track_ad_placement("gap_0123456789abcdef0123456789abcdef", 0.1, "admob"), "session state ad_view")
+	_check(client.tracker.track_purchase("sku1", 6.0, "CNY"), "session state purchase")
+	await client.tracker.track_session_end({}, true)
+	var batches := transport.bodies_for("/v1/events/batch")
+	var found_end: Dictionary = {}
+	for batch: Dictionary in batches:
+		for ev: Dictionary in batch.get("events", []):
+			if String(ev.get("eventType", "")) == "session_end":
+				found_end = ev
+	_check(not found_end.is_empty(), "Godot session_end emitted with session state")
+	if not found_end.is_empty():
+		var p: Dictionary = found_end.get("payload", {})
+		_check(p.get("currentPage", "") == "ad_revive", "Godot session_end carries currentPage")
+		_check(p.get("playerPhase", "") == "monetization", "Godot session_end carries playerPhase")
+		_check(p.get("pageTrail", []) == ["home", "battle", "ad_revive"], "Godot session_end deduplicates pageTrail")
+		_check(p.get("customState", {}) == {"gold": 420, "is_vip": true}, "Godot customState filters invalid keys/values")
+		var counters: Dictionary = p.get("sessionCounters", {})
+		_check(int(counters.get("levelsStarted", 0)) == 1 and int(counters.get("levelsCompleted", 0)) == 1 \
+				and int(counters.get("adsViewed", 0)) == 1 and int(counters.get("purchases", 0)) == 1,
+			"Godot sessionCounters auto-aggregate standard events")
+	client.tracker.clear_session_state()
+	client.tracker.new_session("next-session")
+	await client.refresh(true)
+	await client.tracker.track_session_end({}, true)
+	var latest_batches := transport.bodies_for("/v1/events/batch")
+	var latest_end: Dictionary = {}
+	for batch: Dictionary in latest_batches:
+		for ev: Dictionary in batch.get("events", []):
+			if String(ev.get("eventType", "")) == "session_end" and String(ev.get("sessionId", "")) == "next-session":
+				latest_end = ev
+	var latest_payload: Dictionary = latest_end.get("payload", {})
+	_check(not latest_payload.has("currentPage") and not latest_payload.has("sessionCounters") \
+			and not latest_payload.has("customState"),
+		"Godot new_session resets page, counters, and customState")
+	client.free()
 
 
 func _script_assignment(url: String) -> Dictionary:

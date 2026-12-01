@@ -210,5 +210,5 @@ export { GamePropelDouyinStorage } from "./storage.ts";
 export { GamePropelDouyinTransport } from "./transport.ts";
 export type { DouyinHost } from "./host.ts";
 export type { RewardAdSpace as GamePropelDouyinRewardAdSpace, RewardAdSpaceOptions as GamePropelDouyinRewardAdSpaceOptions, RewardVideoAdCallbacks as GamePropelDouyinRewardVideoAdCallbacks, RewardVideoCloseResult as GamePropelDouyinRewardVideoCloseResult } from "../../rest-api/src/reward-video-manager.ts";
-export type { ConfigResponse, EventPayload, EventBatchResponse, JsonValue, TrackEventOptions, GameAlgoExecutionResult, GameAlgoUserIdentity } from "../../rest-api/src/types.ts";
+export type { ConfigResponse, EventPayload, EventBatchResponse, JsonValue, TrackEventOptions, GameAlgoExecutionResult, GameAlgoPlayerPhase, GameAlgoSessionCounters, GameAlgoSessionStatePatch, GameAlgoSessionStateSnapshot, GameAlgoSessionStateValue, GameAlgoSetPageOptions, GameAlgoUserIdentity } from "../../rest-api/src/types.ts";
 

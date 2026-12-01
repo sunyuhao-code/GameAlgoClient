@@ -111,6 +111,24 @@ final class UnityBridge: @unchecked Sendable {
         case "levelStart": return .bool(await sdk.tracker.trackLevelStart(payload: payload))
         case "levelEnd": return .bool(await sdk.tracker.trackLevelEnd(payload: payload))
         case "sessionEnd": return .bool(await sdk.tracker.trackSessionEnd(payload: payload))
+        case "setPage":
+            let pageId = try required(args, "pageId")
+            if args["phaseProvided"]?.boolValue == true {
+                await sdk.tracker.setPage(pageId, phase: args["phase"]?.stringValue)
+            } else {
+                await sdk.tracker.setPage(pageId)
+            }
+        case "setSessionState":
+            if let patch = args["patch"]?.objectValue {
+                await sdk.tracker.setSessionState(patch)
+            }
+        case "clearSessionState":
+            if let array = args["keys"]?.arrayValue {
+                let keys = array.compactMap(\.stringValue)
+                await sdk.tracker.clearSessionState(keys)
+            } else {
+                await sdk.tracker.clearSessionState(nil)
+            }
         case "milestone":
             return .bool(try await sdk.tracker.trackMilestone(milestoneType: required(args, "type"), milestonePoint: required(args, "point"), payload: payload))
         case "ad":

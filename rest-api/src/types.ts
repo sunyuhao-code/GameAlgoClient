@@ -93,8 +93,47 @@ export type GameEvent = {
   payload?: EventPayload;
 };
 
-export type EventPayloadValue = string | number | boolean | null;
+export type EventPayloadValue =
+  | string
+  | number
+  | boolean
+  | null
+  | EventPayloadValue[]
+  | { [key: string]: EventPayloadValue };
 export type EventPayload = Record<string, EventPayloadValue>;
+
+export type GameAlgoPlayerPhase =
+  | "loading"
+  | "onboarding"
+  | "lobby"
+  | "gameplay"
+  | "settlement"
+  | "monetization"
+  | "paused";
+
+export type GameAlgoSetPageOptions = {
+  phase?: GameAlgoPlayerPhase | string | null;
+};
+
+export type GameAlgoSessionStateValue = string | number | boolean;
+export type GameAlgoSessionStatePatch = Record<string, GameAlgoSessionStateValue | null | undefined>;
+
+export type GameAlgoSessionCounters = {
+  levelsStarted: number;
+  levelsCompleted: number;
+  levelsFailed: number;
+  adsViewed: number;
+  purchases: number;
+};
+
+export type GameAlgoSessionStateSnapshot = {
+  currentPage?: string;
+  currentPageDurationMs?: number;
+  playerPhase?: GameAlgoPlayerPhase;
+  pageTrail?: string[];
+  sessionCounters?: GameAlgoSessionCounters;
+  customState?: Record<string, GameAlgoSessionStateValue>;
+};
 
 export type EventBatchResponse = {
   ok: boolean;

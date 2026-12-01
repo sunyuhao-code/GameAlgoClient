@@ -107,3 +107,18 @@ test("Godot SDK reports a concrete SDK version", () => {
   assert.ok(match, "SDK_VERSION not found in the Godot SDK");
   assert.match(match[1], /^\d+\.\d+\.\d+$/, "SDK_VERSION must be semantic");
 });
+
+test("Godot session state phases, caps, and methods match the canonical client", () => {
+  const tracker = godotSource("gamealgo_tracker.gd");
+  const phases = gdscriptStringArray(tracker, "PLAYER_PHASES");
+  const canonical = readFileSync(new URL("./session-state.ts", import.meta.url), "utf8");
+  const canonicalMatch = canonical.match(/GAMEALGO_PLAYER_PHASES\s*=\s*\[([^\]]*)\]/);
+  assert.ok(canonicalMatch, "GAMEALGO_PLAYER_PHASES not found in session-state.ts");
+  const canonicalPhases = [...canonicalMatch[1].matchAll(/"([^"]*)"/g)].map((entry) => entry[1]);
+  assert.deepEqual(phases, canonicalPhases, "Godot PLAYER_PHASES diverged from canonical session-state.ts");
+  assert.match(tracker, /func set_page\(/);
+  assert.match(tracker, /func set_session_state\(/);
+  assert.match(tracker, /func clear_session_state\(/);
+  assert.match(tracker, /const MAX_CUSTOM_STATE_KEYS\s*:?=\s*16/);
+  assert.match(tracker, /const MAX_CUSTOM_STATE_BYTES\s*:?=\s*1024/);
+});

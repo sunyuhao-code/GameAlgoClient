@@ -80,6 +80,9 @@ public actor GameAlgoEventTracker {
     private var eventQuota: GameAlgoEventQuotaConfig?
     private var diagnosticKeys: Set<String> = []
     private var diagnosticCount = 0
+    private static let sessionStateCheckpointThrottleInterval: TimeInterval = 1.5
+    private var sessionState = GameAlgoSessionState()
+    private var sessionStateLastCheckpointDate: Date?
     private var reachedMilestoneKeys: Set<String> = []
     private var pendingMilestoneKeys: Set<String> = []
 
@@ -160,6 +163,8 @@ public actor GameAlgoEventTracker {
             eventQuota = nil
             sessionHasEnd = false
             sessionStartDate = now()
+            sessionState.reset(foregroundNowMs: currentForegroundMs())
+            sessionStateLastCheckpointDate = nil
         }
         if let platform {
             self.platform = platform
@@ -192,13 +197,15 @@ public actor GameAlgoEventTracker {
         let previousSessionId = self.sessionId
         let endedAt = now()
         if let userId = clean(userId), !sessionHasEnd {
+            var endPayload = sessionState.snapshot(foregroundNowMs: currentForegroundMs())
+            endPayload["reason"] = .string("new_session")
+            endPayload["sessionDurationMs"] = .number(lifecycleJournal.duration(sessionId: previousSessionId))
             enqueue(GameAlgoEvent(
                 eventId: UUID().uuidString, contextId: contextId ?? "", userId: userId,
                 sessionId: previousSessionId, eventType: "session_end", isDebug: isDebug,
                 timestamp: GameAlgoEventBatchUploader.isoTimestamp(endedAt),
                 createdLocalAt: GameAlgoEventBatchUploader.localTimestamp(endedAt), accountUserId: accountUserId,
-                payload: ["reason": .string("new_session"), "sessionDurationMs": .number(
-                    lifecycleJournal.duration(sessionId: previousSessionId))]
+                payload: endPayload
             ))
         }
         self.sessionId = nextSession
@@ -210,6 +217,8 @@ public actor GameAlgoEventTracker {
         contextId = nil
         eventQuota = nil
         sessionStartDate = endedAt
+        sessionState.reset(foregroundNowMs: currentForegroundMs())
+        sessionStateLastCheckpointDate = nil
         hasPersistedQueue = true
         persistPendingQueue()
         syncLifecycleSession()
@@ -219,6 +228,67 @@ public actor GameAlgoEventTracker {
     /// Pure memory read of the cumulative clock for this SDK instance.
     public nonisolated func getForegroundTimeMs() -> Int64 {
         Int64(lifecycleJournal.getForegroundTimeMs())
+    }
+
+    /// Record the current page/scene and optional playerPhase for `session_end` exit analysis.
+    /// Call BEFORE invoking an ad show API so backgrounding during ads attributes to the ad page.
+    public func setPage(_ pageId: String) {
+        if sessionState.setPage(pageId, foregroundNowMs: currentForegroundMs(), phase: nil, phaseProvided: false) {
+            syncSessionStateToLifecycle(allowPersist: true)
+        }
+    }
+
+    /// Record the current page/scene and optional standardized playerPhase for `session_end` exit analysis.
+    /// Call BEFORE invoking an ad show API so backgrounding during ads attributes to the ad page.
+    public func setPage(_ pageId: String, phase: String?) {
+        if sessionState.setPage(pageId, foregroundNowMs: currentForegroundMs(), phase: phase, phaseProvided: true) {
+            syncSessionStateToLifecycle(allowPersist: true)
+        }
+    }
+
+    /// Shallow-merge bounded flat scalar state (string/number/bool; `.null` deletes) into `session_end` `customState`.
+    public func setSessionState(_ patch: [String: JSONValue]) {
+        if sessionState.setSessionState(patch) {
+            syncSessionStateToLifecycle(allowPersist: true)
+        }
+    }
+
+    /// Clear specified keys from `customState`, or all keys when omitted.
+    public func clearSessionState(_ keys: [String]? = nil) {
+        if sessionState.clearSessionState(keys) {
+            syncSessionStateToLifecycle(allowPersist: true)
+        }
+    }
+
+    private func currentForegroundMs() -> Double {
+        if lifecycleEnabled {
+            return lifecycleJournal.getForegroundTimeMs()
+        }
+        guard let sessionStartDate else { return 0 }
+        return max(0, now().timeIntervalSince(sessionStartDate) * 1000)
+    }
+
+    private func syncSessionStateToLifecycle(allowPersist: Bool) {
+        guard lifecycleEnabled else { return }
+        let current = now()
+        var persistNow = false
+        if allowPersist && !sessionHasEnd {
+            if let last = sessionStateLastCheckpointDate {
+                if current.timeIntervalSince(last) >= Self.sessionStateCheckpointThrottleInterval {
+                    persistNow = true
+                    sessionStateLastCheckpointDate = current
+                }
+            } else {
+                persistNow = true
+                sessionStateLastCheckpointDate = current
+            }
+        }
+        lifecycleJournal.updateSessionState(
+            sessionState.snapshot(foregroundNowMs: currentForegroundMs()),
+            pageEnteredForegroundMs: sessionState.pageEnteredForegroundMs,
+            hasTrackedPage: sessionState.hasCurrentPage,
+            persistNow: persistNow
+        )
     }
 
     public func currentSessionId() -> String {
@@ -314,6 +384,12 @@ public actor GameAlgoEventTracker {
             createdLocalAt: GameAlgoEventBatchUploader.localTimestamp(start), accountUserId: accountUserId, payload: [:])
         lifecycleJournal.activate(template, startedAt: start, hasEnd: sessionHasEnd, foreground: initialForeground,
                                   pending: retryBatch + inflightBatch + queue)
+        lifecycleJournal.updateSessionState(
+            sessionState.snapshot(foregroundNowMs: currentForegroundMs()),
+            pageEnteredForegroundMs: sessionState.pageEnteredForegroundMs,
+            hasTrackedPage: sessionState.hasCurrentPage,
+            persistNow: false
+        )
         if lifecycleJournal.isDurable(), let persistenceKey { try? storage?.removeValue(cacheKey: persistenceKey) }
     }
 
@@ -348,7 +424,7 @@ public actor GameAlgoEventTracker {
         let resolvedContextId = clean(contextId ?? (resolvedSessionId == self.sessionId ? self.contextId : nil)) ?? ""
 
         let eventDate = now()
-        var normalizedPayload = normalizePayload(payload)
+        var normalizedPayload = normalizePayload(payload, eventType: eventType)
         let milestone = eventType == "milestone"
             ? prepareMilestone(
                 userId: resolvedUserId,
@@ -377,6 +453,9 @@ public actor GameAlgoEventTracker {
             payload: normalizedPayload
         )
         enqueue(event, at: eventDate)
+        if resolvedSessionId == self.sessionId, sessionState.recordStandardEvent(eventType, payload: normalizedPayload) {
+            syncSessionStateToLifecycle(allowPersist: false)
+        }
         if let milestone, let key = milestone.key {
             rememberMilestone(key, durable: milestone.durable)
         }
@@ -609,7 +688,10 @@ public actor GameAlgoEventTracker {
 
     @discardableResult
     public func trackSessionEnd(payload: JSONValue = .object([:])) async -> Bool {
-        var merged = payload.objectValue ?? [:]
+        var merged = sessionState.snapshot(foregroundNowMs: currentForegroundMs())
+        if let explicit = payload.objectValue {
+            for (k, v) in explicit { merged[k] = v }
+        }
         if sessionStartDate != nil {
             let durationMs = Int(lifecycleJournal.duration(sessionId: sessionId))
             merged["sessionDurationMs"] = .number(Double(durationMs))
@@ -846,13 +928,18 @@ public actor GameAlgoEventTracker {
         return trimmed.isEmpty ? nil : trimmed
     }
 
-    private func normalizePayload(_ payload: JSONValue) -> [String: JSONValue] {
+    private func normalizePayload(_ payload: JSONValue, eventType: String? = nil) -> [String: JSONValue] {
         guard let object = payload.objectValue else {
             return [:]
         }
 
+        let isSessionEnd = eventType == "session_end"
         var normalized: [String: JSONValue] = [:]
         for (key, value) in object where !key.isEmpty {
+            if isSessionEnd, let structured = GameAlgoSessionState.sanitizeStructuredSessionEndField(key, value: value) {
+                normalized[key] = structured
+                continue
+            }
             if let payloadValue = payloadValue(value) {
                 normalized[key] = payloadValue
             }

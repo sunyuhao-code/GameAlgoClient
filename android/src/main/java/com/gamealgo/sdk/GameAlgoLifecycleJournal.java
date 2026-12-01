@@ -26,6 +26,8 @@ final class GameAlgoLifecycleJournal {
     private long foregroundTimeMs;
     private long sessionForegroundStartMs;
     private long lastHeartbeatSnapshotDurationMs = -1L;
+    private long pageEnteredForegroundMs;
+    private boolean hasTrackedPage;
     private String activatedContextId;
     private final java.util.Set<String> dirtyEvents = new java.util.LinkedHashSet<>();
     private final java.util.Set<String> removedEvents = new java.util.LinkedHashSet<>();
@@ -168,6 +170,30 @@ final class GameAlgoLifecycleJournal {
         return emittedSnapshot;
     }
 
+    synchronized void updateSessionState(Map<String, Object> snapshot, long pageEnteredForegroundMs, boolean hasTrackedPage, boolean persistNow) {
+        this.pageEnteredForegroundMs = Math.max(0L, pageEnteredForegroundMs);
+        this.hasTrackedPage = hasTrackedPage;
+        if (!active || session == null) return;
+        if (snapshot == null || snapshot.isEmpty()) {
+            session.remove("sessionState");
+        } else {
+            session.put("sessionState", new LinkedHashMap<>(snapshot));
+        }
+        if (persistNow) persist();
+    }
+
+    @SuppressWarnings("unchecked")
+    private void refreshSessionStateDwellLocked() {
+        if (session == null || !hasTrackedPage) return;
+        Object raw = session.get("sessionState");
+        if (raw instanceof Map) {
+            Map<String, Object> state = (Map<String, Object>) raw;
+            if (state.containsKey("currentPage")) {
+                state.put("currentPageDurationMs", Math.max(0L, foregroundTimeMs - pageEnteredForegroundMs));
+            }
+        }
+    }
+
     /** Memory only; the caller reads current OS visibility on every tick. */
     synchronized void sample(boolean currentForeground, long now) {
         if (!active || session == null) return;
@@ -175,6 +201,7 @@ final class GameAlgoLifecycleJournal {
             foregroundTimeMs += Math.min(1000L, Math.max(0L, now - sampleAt));
         }
         session.put("durationMs", Math.max(0L, foregroundTimeMs - sessionForegroundStartMs));
+        refreshSessionStateDwellLocked();
         if (currentForeground) session.put("lastSeenMs", Math.max(now, number("startedAtMs")));
         sampleAt = now;
         sampleForeground = currentForeground;
@@ -224,8 +251,11 @@ final class GameAlgoLifecycleJournal {
 
     private GameAlgoEvent snapshotEnd(String reason, long at) {
         try {
+            refreshSessionStateDwellLocked();
             GameAlgoEvent template = GameAlgoEvent.fromJson(GameAlgoJson.asObject(session.get("event"), "session event"));
             Map<String, Object> payload = new LinkedHashMap<>();
+            Map<String, Object> state = GameAlgoSessionState.sanitizeRestoredSnapshot(session.get("sessionState"));
+            if (state != null) payload.putAll(state);
             payload.put("reason", reason);
             payload.put("recovered", false);
             payload.put("endTimeEstimated", false);
@@ -239,8 +269,11 @@ final class GameAlgoLifecycleJournal {
 
     private GameAlgoEvent end(String reason, long at, boolean recovered) {
         try {
+            if (!recovered) refreshSessionStateDwellLocked();
             GameAlgoEvent template = GameAlgoEvent.fromJson(GameAlgoJson.asObject(session.get("event"), "session event"));
             Map<String, Object> payload = new LinkedHashMap<>();
+            Map<String, Object> state = GameAlgoSessionState.sanitizeRestoredSnapshot(session.get("sessionState"));
+            if (state != null) payload.putAll(state);
             payload.put("reason", reason);
             payload.put("recovered", recovered);
             payload.put("endTimeEstimated", recovered);

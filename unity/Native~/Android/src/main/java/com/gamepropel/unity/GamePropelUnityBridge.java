@@ -96,7 +96,8 @@ public final class GamePropelUnityBridge {
 
     private static boolean isLocal(String method) {
         return method.equals("event") || method.equals("levelStart") || method.equals("levelEnd") || method.equals("sessionEnd")
-                || method.equals("milestone") || method.equals("ad") || method.equals("purchase");
+                || method.equals("milestone") || method.equals("ad") || method.equals("purchase")
+                || method.equals("setPage") || method.equals("setSessionState") || method.equals("clearSessionState");
     }
 
     private static Object local(GameAlgoClient client, String method, JSONObject args) throws Exception {
@@ -106,6 +107,28 @@ public final class GamePropelUnityBridge {
             case "levelStart": return client.tracker().trackLevelStart(payload);
             case "levelEnd": return client.tracker().trackLevelEnd(payload);
             case "sessionEnd": return client.tracker().trackSessionEnd(payload);
+            case "setPage":
+                if (args.optBoolean("phaseProvided", false)) {
+                    client.tracker().setPage(required(args, "pageId"), optional(args, "phase"));
+                } else {
+                    client.tracker().setPage(required(args, "pageId"));
+                }
+                return null;
+            case "setSessionState":
+                client.tracker().setSessionState(object(args.optJSONObject("patch")));
+                return null;
+            case "clearSessionState":
+                if (args.has("keys") && !args.isNull("keys")) {
+                    JSONArray array = args.getJSONArray("keys");
+                    List<String> keys = new ArrayList<>();
+                    for (int i = 0; i < array.length(); i++) {
+                        if (!array.isNull(i)) keys.add(array.optString(i));
+                    }
+                    client.tracker().clearSessionState(keys);
+                } else {
+                    client.tracker().clearSessionState();
+                }
+                return null;
             case "milestone": return client.tracker().trackMilestone(required(args, "type"), required(args, "point"), payload);
             case "ad": return client.tracker().trackAdPlacement(required(args, "adPlacementId"), args.getDouble("revenue"), optional(args, "network"), payload);
             case "purchase": return client.tracker().trackPurchase(required(args, "productId"), args.getDouble("revenue"), required(args, "currency"), payload);

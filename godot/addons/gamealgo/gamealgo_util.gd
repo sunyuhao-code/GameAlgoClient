@@ -202,15 +202,21 @@ static func valid_json_value(value: Variant, depth: int = 0) -> bool:
 	return false
 
 
-static func normalize_payload(payload: Variant) -> Dictionary:
+static func normalize_payload(payload: Variant, event_type: String = "") -> Dictionary:
 	if not payload is Dictionary:
 		return {}
 	var normalized: Dictionary = {}
+	var is_session_end := event_type == "session_end"
 	for raw_key: Variant in payload:
 		if not (raw_key is String or raw_key is StringName) or String(raw_key).is_empty():
 			continue
 		var key := String(raw_key)
 		var value: Variant = payload[raw_key]
+		if is_session_end and (key == "pageTrail" or key == "sessionCounters" or key == "customState"):
+			if (key == "pageTrail" and value is Array and valid_json_value(value)) \
+					or ((key == "sessionCounters" or key == "customState") and value is Dictionary and valid_json_value(value)):
+				normalized[key] = value.duplicate(true)
+				continue
 		if value is StringName:
 			normalized[key] = String(value)
 		elif value == null or value is String or value is bool or value is int:
