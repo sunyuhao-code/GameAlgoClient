@@ -2574,7 +2574,9 @@ func _test_session_state_and_exit_page() -> void:
 		_check(p.get("currentPage", "") == "ad_revive", "Godot session_end carries currentPage")
 		_check(p.get("playerPhase", "") == "monetization", "Godot session_end carries playerPhase")
 		_check(p.get("pageTrail", []) == ["home", "battle", "ad_revive"], "Godot session_end deduplicates pageTrail")
-		_check(p.get("customState", {}) == {"gold": 420, "is_vip": true}, "Godot customState filters invalid keys/values")
+		var custom: Dictionary = p.get("customState", {})
+		_check(custom.size() == 2 and int(custom.get("gold", 0)) == 420 and custom.get("is_vip") == true,
+			"Godot customState filters invalid keys/values")
 		var counters: Dictionary = p.get("sessionCounters", {})
 		_check(int(counters.get("levelsStarted", 0)) == 1 and int(counters.get("levelsCompleted", 0)) == 1 \
 				and int(counters.get("adsViewed", 0)) == 1 and int(counters.get("purchases", 0)) == 1,
