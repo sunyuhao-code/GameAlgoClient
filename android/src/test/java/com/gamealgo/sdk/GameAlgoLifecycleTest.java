@@ -23,6 +23,7 @@ final class GameAlgoLifecycleTest {
         sampledDurationDoesNotDependOnResumeCallbacks();
         foregroundClockOutlivesSessions();
         heartbeatCheckpointNeverReopensBackgroundedSession();
+        GameAlgoSessionStateTest.runAll();
         foregroundCheckpointEmitsPeriodicHeartbeatSnapshotsWithoutClosingSession();
         backgroundSkipsRedundantSyncWrite();
     }

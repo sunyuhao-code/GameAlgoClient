@@ -18,6 +18,9 @@ import type {
   GameAlgoRestClientOptions,
   GameAlgoScriptInput,
   GameAlgoScriptRuntime,
+  GameAlgoSessionStatePatch,
+  GameAlgoSessionStateSnapshot,
+  GameAlgoSetPageOptions,
   GameAlgoSnapshot,
   GameAlgoStorage,
   GameAlgoUserIdentity,
@@ -34,6 +37,11 @@ import { parseHttpBaseUrl, resolveHttpUrl, type HttpBaseUrl } from "./http-url.t
 import type { GameAlgoDDAOptions } from "./types.ts";
 import { GameAlgoDDAController } from "./dda.ts";
 import { IncrementalEventQueue } from "./event-queue-store.ts";
+import {
+  GameAlgoSessionStateStore,
+  sanitizeRestoredSessionStateSnapshot,
+  sanitizeStructuredSessionEndField,
+} from "./session-state.ts";
 
 type RefreshOptions = FetchConfigOptions & {
   preloadConfigFiles?: boolean | string[];
@@ -60,10 +68,12 @@ type ActiveSessionCheckpoint = {
   timestamp: string;
   createdLocalAt: string;
   ended: boolean;
+  sessionState?: GameAlgoSessionStateSnapshot;
 };
 
 const WEB_SESSION_CHECKPOINT_MIN_MS = 15_000;
 const WEB_SESSION_CHECKPOINT_INTERVAL_MS = 15_000;
+const WEB_SESSION_STATE_CHECKPOINT_THROTTLE_MS = 1_500;
 const WEB_SESSION_HEARTBEAT_INITIAL_MS = 30_000;
 const WEB_SESSION_HEARTBEAT_INTERVAL_MS = 120_000;
 const MAX_SYNC_SESSION_END_MIRROR = 5;
@@ -173,6 +183,7 @@ export class GameAlgoRestClient {
       autoSessionHeartbeat: internalOptions.autoSessionHeartbeat,
       now: this.now,
       storage: this.storage,
+      logger: this.logger,
       persistenceKey: `gamealgo:v1:event-queue:${baseCacheNamespace}:${gameKeyHash}:${userScope}`,
       onAdIdentityState: (state, count) => {
         try { this.log(`ad_view identity ${state}: count=${count}`); } catch { /* Diagnostics cannot block telemetry. */ }
@@ -570,7 +581,7 @@ export class GameAlgoRestClient {
       isDebug: Boolean(event.isDebug),
       timestamp: event.timestamp ?? new Date(this.now()).toISOString(),
       createdLocalAt: event.createdLocalAt ?? localTimestamp(event.timestamp ? Date.parse(event.timestamp) : this.now()),
-      payload: normalizePayload(event.payload ?? {}),
+      payload: normalizePayload(event.payload ?? {}, event.eventType),
     }));
 
     const response = await this.requestJson<EventBatchResponse>(this.url("/v1/events/batch"), {
@@ -925,6 +936,9 @@ export class GameAlgoEventTracker {
   private sessionCheckpointEnded = false;
   private sessionHeartbeatEmitted = false;
   private sessionHeartbeatLastForegroundMs = 0;
+  private readonly sessionState: GameAlgoSessionStateStore;
+  private sessionStateDirtyForCheckpoint = false;
+  private sessionStateLastCheckpointAt = 0;
 
   private userId?: string;
   private sessionId = randomId();
@@ -990,6 +1004,7 @@ export class GameAlgoEventTracker {
     autoSessionHeartbeat?: boolean;
     now: () => number;
     storage?: GameAlgoStorage;
+    logger?: (message: string) => void;
     persistenceKey?: string;
     onAdIdentityState?: (state: "buffered" | "released", count: number) => void;
   }) {
@@ -1010,6 +1025,9 @@ export class GameAlgoEventTracker {
     this.sessionHeartbeatEnabled = isBrowserHost(this.platform) && options.autoSessionHeartbeat !== false;
     this.now = options.now;
     this.onAdIdentityState = options.onAdIdentityState;
+    this.sessionState = new GameAlgoSessionStateStore(
+      options.logger ? (message) => options.logger!(`[GameAlgoSDK] ${message}`) : undefined,
+    );
     this.sessionStartMs = this.now();
     this.sessionDurationSampleAt = this.sessionStartMs;
     if (isBrowserHost(this.platform)) {
@@ -1046,6 +1064,7 @@ export class GameAlgoEventTracker {
       this.sessionHeartbeatLastForegroundMs = 0;
       this.sessionStartMs = this.now();
       this.resetSessionDuration(this.sessionStartMs);
+      this.resetSessionState(this.sessionStartMs);
     }
     if (clean(userCreatedAt)) this.userCreatedAt = userCreatedAt;
     if (clean(accountUserId)) this.accountUserId = accountUserId;
@@ -1092,17 +1111,21 @@ export class GameAlgoEventTracker {
     if (userId && !this.sessionHasEnd) {
       // SDK-owned boundaries bypass gameplay quotas, just like Godot's native
       // session marker. The envelope is captured before switching ownership.
+      const durationMs = this.sessionDuration(endedAt);
       const endEvent: GameEvent = {
         eventId: randomId(), contextId: this.contextId ?? "", userId,
         sessionId: previousSessionId, eventType: "session_end", isDebug: this.isDebug,
         timestamp: new Date(endedAt).toISOString(), createdLocalAt: localTimestamp(endedAt),
         accountUserId: this.accountUserId,
-        payload: { reason: "new_session", sessionDurationMs: this.sessionDuration(endedAt) },
+        payload: normalizePayload(
+          this.mergeSessionEndPayload({ reason: "new_session", sessionDurationMs: durationMs }, endedAt),
+          "session_end",
+        ),
       };
       this.enqueue(endEvent);
       this.mirrorSyncSessionEnd(endEvent);
     }
-    this.persistSessionCheckpoint(true);
+    this.persistSessionCheckpoint(true, endedAt);
     this.sessionId = sessionId;
     this.sessionHasEnd = false;
     this.sessionHasSnapshot = false;
@@ -1119,6 +1142,7 @@ export class GameAlgoEventTracker {
     this.eventQuota = undefined;
     this.sessionStartMs = endedAt;
     this.resetSessionDuration(endedAt);
+    this.resetSessionState(endedAt);
     this.hasPersistedQueue = true;
     void this.persistPendingQueue().catch(() => undefined);
     if (isBrowserHost(this.platform)) void this.flushUrgent().catch(() => undefined);
@@ -1153,7 +1177,7 @@ export class GameAlgoEventTracker {
     this.bindSyncSessionEnds(sessionId, resolved);
     if (sessionId === this.sessionId) {
       if (this.sessionHasEnd || this.hasQueuedSessionEnd(sessionId)) this.persistSessionCheckpoint(true);
-      else this.persistSessionCheckpoint(false);
+      else this.persistSessionCheckpoint(false, this.now(), this.sessionState.hasExplicitState());
     }
     this.rememberBoundMilestones(resolved);
     if (this.hasPersistedQueue) void this.persistPendingQueue().catch(() => undefined);
@@ -1198,6 +1222,53 @@ export class GameAlgoEventTracker {
     this.resetSessionDuration(this.sessionStartMs);
   }
 
+  /** Record the current page/scene and optional player phase for session_end exit analysis. */
+  setPage(pageId: string, options?: GameAlgoSetPageOptions): void {
+    const now = this.now();
+    if (isBrowserHost(this.platform)) this.sampleSessionDuration(now);
+    if (this.sessionState.setPage(pageId, this.currentForegroundClock(now), options)) {
+      this.markSessionStateDirty(now);
+    }
+  }
+
+  /** Shallow-merge bounded flat scalar state (string/number/boolean; null deletes) into session_end customState. */
+  setSessionState(patch: GameAlgoSessionStatePatch): void {
+    if (this.sessionState.setSessionState(patch)) {
+      this.markSessionStateDirty(this.now());
+    }
+  }
+
+  /** Clear specified keys from customState, or all customState keys when omitted. */
+  clearSessionState(keys?: readonly string[]): void {
+    if (this.sessionState.clearSessionState(keys)) {
+      this.markSessionStateDirty(this.now());
+    }
+  }
+
+  private currentForegroundClock(now: number): number {
+    if (isBrowserHost(this.platform)) return this.getForegroundTimeMs();
+    return Math.max(0, now - (this.sessionStartMs ?? now));
+  }
+
+  private resetSessionState(now: number): void {
+    this.sessionState.reset(this.currentForegroundClock(now));
+    this.sessionStateDirtyForCheckpoint = false;
+    this.sessionStateLastCheckpointAt = 0;
+  }
+
+  private mergeSessionEndPayload(base: Record<string, JsonValue>, now: number): Record<string, JsonValue> {
+    const state = this.sessionState.snapshot(this.currentForegroundClock(now));
+    return { ...(state as Record<string, JsonValue>), ...base };
+  }
+
+  private markSessionStateDirty(now: number): void {
+    this.sessionStateDirtyForCheckpoint = true;
+    if (!isBrowserHost(this.platform) || this.timersStopped || this.sessionHasEnd) return;
+    if (this.sessionStateLastCheckpointAt === 0 || now - this.sessionStateLastCheckpointAt >= WEB_SESSION_STATE_CHECKPOINT_THROTTLE_MS) {
+      this.persistSessionCheckpoint(false, now, true);
+    }
+  }
+
   /** Sampled web foreground milliseconds since tracker creation. Pure memory read. */
   getForegroundTimeMs(): number {
     return Math.round(this.sampledForegroundTimeMs);
@@ -1238,6 +1309,10 @@ export class GameAlgoEventTracker {
     const contextId = clean(this.contextId);
     if (!userId || !contextId) return;
     const durationMs = Math.max(0, this.getForegroundTimeMs() - this.sessionForegroundStartMs);
+    if (this.sessionStateDirtyForCheckpoint
+      && (this.sessionStateLastCheckpointAt === 0 || now - this.sessionStateLastCheckpointAt >= WEB_SESSION_STATE_CHECKPOINT_THROTTLE_MS)) {
+      this.persistSessionCheckpoint(false, now, true);
+    }
     if (durationMs < WEB_SESSION_CHECKPOINT_MIN_MS) return;
 
     if (this.sessionHeartbeatEnabled) {
@@ -1254,7 +1329,10 @@ export class GameAlgoEventTracker {
           timestamp: new Date(now).toISOString(),
           createdLocalAt: localTimestamp(now),
           accountUserId: this.accountUserId,
-          payload: { reason: "heartbeat", sessionDurationMs: durationMs },
+          payload: normalizePayload(
+            this.mergeSessionEndPayload({ reason: "heartbeat", sessionDurationMs: durationMs }, now),
+            "session_end",
+          ),
         };
         this.enqueue(heartbeat, true);
         this.mirrorSyncSessionEnd(heartbeat);
@@ -1301,7 +1379,7 @@ export class GameAlgoEventTracker {
 
     const eventTimeMs = options.timestamp ? Date.parse(options.timestamp) : this.now();
     const resolvedIsDebug = options.isDebug ?? this.isDebug;
-    const normalizedPayload = normalizePayload(payload);
+    const normalizedPayload = normalizePayload(payload, eventType);
     const milestone = eventType === "milestone"
       ? this.prepareMilestone(userId, contextId, resolvedIsDebug, normalizedPayload, eventTimeMs)
       : undefined;
@@ -1323,6 +1401,9 @@ export class GameAlgoEventTracker {
       payload: normalizedPayload,
     };
     this.enqueue(trackedEvent);
+    if (resolvedSessionId === this.sessionId) {
+      this.sessionState.recordStandardEvent(eventType, normalizedPayload);
+    }
     if (eventType === "session_end" && resolvedSessionId === this.sessionId) {
       this.mirrorSyncSessionEnd(trackedEvent);
       this.sessionHeartbeatEmitted = true;
@@ -1534,9 +1615,11 @@ export class GameAlgoEventTracker {
   }
 
   trackSessionEnd(payload: JsonValue = {}): boolean {
-    const merged = objectPayload(payload);
-    if (this.sessionStartMs !== undefined) {
-      merged.sessionDurationMs = this.sessionDuration(this.now());
+    const now = this.now();
+    const durationMs = this.sessionStartMs !== undefined ? this.sessionDuration(now) : undefined;
+    const merged = this.mergeSessionEndPayload(objectPayload(payload), now);
+    if (durationMs !== undefined) {
+      merged.sessionDurationMs = durationMs;
     }
     return this.track("session_end", merged);
   }
@@ -1546,14 +1629,15 @@ export class GameAlgoEventTracker {
     const userId = clean(this.userId);
     if (!userId && !isBrowserHost(this.platform)) return false;
     const occurredAt = this.now();
-    const merged = objectPayload(payload);
-    merged.sessionDurationMs = this.sessionDuration(occurredAt);
+    const durationMs = this.sessionDuration(occurredAt);
+    const merged = this.mergeSessionEndPayload(objectPayload(payload), occurredAt);
+    merged.sessionDurationMs = durationMs;
     this.sessionHasSnapshot = true;
     const event = {
       eventId: randomId(), contextId: this.contextId ?? "",
       sessionId: this.sessionId, eventType: "session_end", isDebug: this.isDebug,
       timestamp: new Date(occurredAt).toISOString(), createdLocalAt: localTimestamp(occurredAt),
-      accountUserId: this.accountUserId, payload: normalizePayload(merged),
+      accountUserId: this.accountUserId, payload: normalizePayload(merged, "session_end"),
     };
     if (!userId) {
       this.pendingIdentitySessionEnds.push(event);
@@ -1928,7 +2012,7 @@ export class GameAlgoEventTracker {
     if (remaining.length !== existing.length) this.writeSyncSessionEnds(remaining);
   }
 
-  private persistSessionCheckpoint(ended: boolean, now = this.now()): void {
+  private persistSessionCheckpoint(ended: boolean, now = this.now(), allowBeforeMinDuration = false): void {
     if (!this.sessionCheckpointKey || !this.storage) return;
     const userId = clean(this.userId);
     const contextId = clean(this.contextId);
@@ -1938,7 +2022,8 @@ export class GameAlgoEventTracker {
       this.sessionCheckpointEnded = true;
       return;
     }
-    if (!ended && durationMs < WEB_SESSION_CHECKPOINT_MIN_MS) return;
+    if (!ended && !allowBeforeMinDuration && durationMs < WEB_SESSION_CHECKPOINT_MIN_MS) return;
+    const sessionState = this.sessionState.snapshot(this.currentForegroundClock(now));
     const checkpoint: ActiveSessionCheckpoint = {
       sessionId: this.sessionId,
       contextId,
@@ -1949,6 +2034,7 @@ export class GameAlgoEventTracker {
       timestamp: new Date(now).toISOString(),
       createdLocalAt: localTimestamp(now),
       ended,
+      ...(Object.keys(sessionState).length > 0 ? { sessionState } : {}),
     };
     const encoded = JSON.stringify(checkpoint);
     const sync = this.syncStorage();
@@ -1957,12 +2043,16 @@ export class GameAlgoEventTracker {
         this.sessionCheckpointForegroundMs = durationMs;
         this.sessionCheckpointWritten = true;
         this.sessionCheckpointEnded = ended;
+        this.sessionStateDirtyForCheckpoint = false;
+        this.sessionStateLastCheckpointAt = now;
       }
       return;
     }
     this.sessionCheckpointForegroundMs = durationMs;
     this.sessionCheckpointWritten = true;
     this.sessionCheckpointEnded = ended;
+    this.sessionStateDirtyForCheckpoint = false;
+    this.sessionStateLastCheckpointAt = now;
     void Promise.resolve(this.storage.setItem(this.sessionCheckpointKey, encoded)).catch(() => undefined);
   }
 
@@ -1999,6 +2089,7 @@ export class GameAlgoEventTracker {
                 ? Math.max(0, Math.round(Number(parsed.sessionDurationMs)))
                 : 0;
               const now = this.now();
+              const restoredState = sanitizeRestoredSessionStateSnapshot(parsed.sessionState);
               const recovered: GameEvent = {
                 eventId: randomId(),
                 contextId: previousContextId,
@@ -2009,7 +2100,11 @@ export class GameAlgoEventTracker {
                 isDebug: Boolean(parsed.isDebug),
                 timestamp: clean(parsed.timestamp) ?? new Date(now).toISOString(),
                 createdLocalAt: clean(parsed.createdLocalAt) ?? localTimestamp(now),
-                payload: { reason: "crash_recovery", sessionDurationMs: durationMs },
+                payload: normalizePayload({
+                  ...((restoredState ?? {}) as Record<string, JsonValue>),
+                  reason: "crash_recovery",
+                  sessionDurationMs: durationMs,
+                }, "session_end"),
               };
               this.retryBatch = [recovered, ...this.retryBatch];
               this.mirrorSyncSessionEnd(recovered);
@@ -2300,7 +2395,7 @@ export function createEvent(input: Omit<GameEvent, "eventId" | "timestamp" | "cr
     eventId: input.eventId ?? randomId(),
     timestamp,
     createdLocalAt: input.createdLocalAt ?? localTimestamp(Date.parse(timestamp)),
-    payload: normalizePayload(input.payload ?? {}),
+    payload: normalizePayload(input.payload ?? {}, input.eventType),
   };
 }
 
@@ -2460,11 +2555,18 @@ function objectPayload(value: JsonValue): Record<string, JsonValue> {
   return {};
 }
 
-function normalizePayload(value: JsonValue): EventPayload {
+function normalizePayload(value: JsonValue, eventType?: string): EventPayload {
   const payload: EventPayload = {};
   const object = objectPayload(value);
   for (const [key, rawValue] of Object.entries(object)) {
     if (!key) continue;
+    if (eventType === "session_end") {
+      const structured = sanitizeStructuredSessionEndField(key, rawValue);
+      if (structured !== undefined) {
+        payload[key] = structured as EventPayloadValue;
+        continue;
+      }
+    }
     const normalized = payloadValue(rawValue);
     if (normalized !== undefined) {
       payload[key] = normalized;

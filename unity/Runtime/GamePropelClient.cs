@@ -61,6 +61,37 @@ namespace GamePropel
         public Task<bool> TrackLevelStartAsync(JsonObject payload = null) => Track("levelStart", new JsonObject { ["payload"] = Payload(payload) });
         public Task<bool> TrackLevelEndAsync(JsonObject payload = null) => Track("levelEnd", new JsonObject { ["payload"] = Payload(payload) });
         public Task<bool> TrackSessionEndAsync(JsonObject payload = null) => Track("sessionEnd", new JsonObject { ["payload"] = Payload(payload) });
+        /// <summary>Sets the current page/scene and optional playerPhase for session_end exit analysis. Call BEFORE showing ads.</summary>
+        public void SetPage(string pageId, string phase = null)
+        {
+            Observe(bridge.Send("setPage", new JsonObject {
+                ["pageId"] = Required(pageId, nameof(pageId)),
+                ["phase"] = phase,
+                ["phaseProvided"] = phase != null
+            }));
+        }
+        /// <summary>Shallow-merges bounded flat scalar state into session_end customState.</summary>
+        public void SetSessionState(JsonObject patch)
+        {
+            if (patch == null) return;
+            Observe(bridge.Send("setSessionState", new JsonObject { ["patch"] = Payload(patch) }));
+        }
+        /// <summary>Clears specified keys from customState, or all keys when keys is null.</summary>
+        public void ClearSessionState(IEnumerable<string> keys = null)
+        {
+            var args = new JsonObject();
+            if (keys != null)
+            {
+                var array = new JsonArray();
+                foreach (var key in keys) if (key != null) array.Add(key);
+                args["keys"] = array;
+            }
+            Observe(bridge.Send("clearSessionState", args));
+        }
+        private static void Observe(Task task)
+        {
+            _ = task.ContinueWith(t => { _ = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
+        }
         public Task<bool> TrackMilestoneAsync(string type, string point, JsonObject payload = null) => Track("milestone", new JsonObject {
             ["type"] = Required(type, nameof(type)), ["point"] = Required(point, nameof(point)), ["payload"] = Payload(payload)
         });

@@ -61,6 +61,26 @@ internal static class ManagedTests
 
         Check(client.GetConfig("difficulty", 2) == 2, "config fallback is read synchronously");
         Check(client.GetForegroundTimeMs() == 1234, "clock delegates to native without a second timer");
+        client.SetPage("ad_revive", "monetization");
+        var setPageRequest = native.Sent.Last();
+        Check(setPageRequest.Value<string>("method") == "setPage", "SetPage maps to native setPage");
+        Check(setPageRequest["args"].Value<string>("pageId") == "ad_revive", "SetPage passes pageId");
+        Check(setPageRequest["args"].Value<string>("phase") == "monetization", "SetPage passes phase");
+        Check(setPageRequest["args"].Value<bool>("phaseProvided"), "SetPage flags phaseProvided");
+        native.Reply(setPageRequest, JsonValue.Null); context.Drain();
+
+        client.SetSessionState(new JsonObject { ["gold"] = 120, ["vip"] = true });
+        var setStateRequest = native.Sent.Last();
+        Check(setStateRequest.Value<string>("method") == "setSessionState", "SetSessionState maps to native setSessionState");
+        Check(setStateRequest["args"]["patch"].Value<int>("gold") == 120, "SetSessionState copies patch");
+        native.Reply(setStateRequest, JsonValue.Null); context.Drain();
+
+        client.ClearSessionState(new[] { "gold" });
+        var clearRequest = native.Sent.Last();
+        Check(clearRequest.Value<string>("method") == "clearSessionState", "ClearSessionState maps to native clearSessionState");
+        Check(((JsonArray)clearRequest["args"]["keys"]).Count == 1, "ClearSessionState passes keys");
+        native.Reply(clearRequest, JsonValue.Null); context.Drain();
+
         Throws(() => client.RecordBehaviorAsync("strategy", "failure", double.NaN), "invalid behavior amounts rejected");
         Throws(() => client.TrackAdAsync("placement", double.PositiveInfinity), "nonfinite revenue rejected");
 

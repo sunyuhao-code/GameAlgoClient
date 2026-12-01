@@ -42,6 +42,22 @@ public actor GameAlgoSDK {
         tracker.getForegroundTimeMs()
     }
 
+    public func setPage(_ pageId: String) async {
+        await tracker.setPage(pageId)
+    }
+
+    public func setPage(_ pageId: String, phase: String?) async {
+        await tracker.setPage(pageId, phase: phase)
+    }
+
+    public func setSessionState(_ patch: [String: JSONValue]) async {
+        await tracker.setSessionState(patch)
+    }
+
+    public func clearSessionState(_ keys: [String]? = nil) async {
+        await tracker.clearSessionState(keys)
+    }
+
     private var cachedConfig: CachedConfig?
     private var didLogUserId = false
 

@@ -14,6 +14,8 @@ final class GameAlgoLifecycleJournal: @unchecked Sendable {
         var createdLocalAt: String
         // Optional so journals written before sampled timing remain readable.
         var durationMs: Double?
+        // Optional so journals written before session state tracking remain readable.
+        var sessionState: [String: JSONValue]?
     }
     private struct State: Codable {
         var version = 2
@@ -49,6 +51,8 @@ final class GameAlgoLifecycleJournal: @unchecked Sendable {
     private var sampleForeground = true
     private var foregroundTimeMs: Double = 0
     private var sessionForegroundStartMs: Double = 0
+    private var pageEnteredForegroundMs: Double = 0
+    private var hasTrackedPage = false
     private var lastSessionEnd: (userId: String, sessionId: String, isDebug: Bool, at: Date)?
 
     init(storage: (any GameAlgoCacheStorage)?, key: String?, queueLimit: Int = 1000) {
@@ -188,12 +192,30 @@ final class GameAlgoLifecycleJournal: @unchecked Sendable {
         return foregroundTimeMs.rounded(.down)
     }
 
+    func updateSessionState(_ snapshot: [String: JSONValue], pageEnteredForegroundMs: Double, hasTrackedPage: Bool, persistNow: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        self.pageEnteredForegroundMs = max(0, pageEnteredForegroundMs.rounded(.down))
+        self.hasTrackedPage = hasTrackedPage
+        guard active, state.session != nil else { return }
+        state.session?.sessionState = snapshot.isEmpty ? nil : snapshot
+        if persistNow { persist() }
+    }
+
+    private func refreshSessionStateDwellLocked() {
+        guard hasTrackedPage, var currentState = state.session?.sessionState, currentState["currentPage"] != nil else {
+            return
+        }
+        currentState["currentPageDurationMs"] = .number(max(0, foregroundTimeMs.rounded(.down) - pageEnteredForegroundMs))
+        state.session?.sessionState = currentState
+    }
+
     private func sampleLocked(foreground: Bool, at date: Date) {
         guard active, let previous = sampleAt else { return }
         if foreground && sampleForeground {
             foregroundTimeMs += min(1000, max(0, date.timeIntervalSince(previous) * 1000))
         }
         state.session?.durationMs = max(0, foregroundTimeMs.rounded(.down) - sessionForegroundStartMs)
+        refreshSessionStateDwellLocked()
         if foreground {
             let observed = max(date, state.session?.startedAt ?? date)
             state.session?.lastSeen = observed
@@ -265,8 +287,15 @@ final class GameAlgoLifecycleJournal: @unchecked Sendable {
         event.eventId = session.nextEventId
         event.timestamp = recovered ? session.timestamp : GameAlgoEventBatchUploader.isoTimestamp(date)
         event.createdLocalAt = recovered ? session.createdLocalAt : GameAlgoEventBatchUploader.localTimestamp(date)
-        event.payload = ["reason": .string(reason), "recovered": .bool(recovered), "endTimeEstimated": .bool(recovered),
-                         "sessionDurationMs": .number((session.durationMs ?? max(0, session.lastSeen.timeIntervalSince(session.startedAt) * 1000)).rounded(.down))]
+        var payload: [String: JSONValue] = GameAlgoSessionState.sanitizeRestoredSnapshot(session.sessionState) ?? [:]
+        if !recovered, hasTrackedPage, payload["currentPage"] != nil {
+            payload["currentPageDurationMs"] = .number(max(0, foregroundTimeMs.rounded(.down) - pageEnteredForegroundMs))
+        }
+        payload["reason"] = .string(reason)
+        payload["recovered"] = .bool(recovered)
+        payload["endTimeEstimated"] = .bool(recovered)
+        payload["sessionDurationMs"] = .number((session.durationMs ?? max(0, session.lastSeen.timeIntervalSince(session.startedAt) * 1000)).rounded(.down))
+        event.payload = payload
         return event
     }
     private func persist() {

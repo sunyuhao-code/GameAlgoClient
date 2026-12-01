@@ -180,4 +180,4 @@ export { GamePropelCrazyGamesStorage } from "./storage.ts";
 export type { GamePropelCrazyGamesStorageOptions } from "./storage.ts";
 export type { GamePropelCrazyGamesAdSpace, GamePropelCrazyGamesAdCallbacks } from "./ads.ts";
 export type { CrazyGamesHost, CrazyGamesAdType, CrazyGamesAdError } from "./host.ts";
-export type { ConfigResponse, EventPayload, EventBatchResponse, JsonValue, TrackEventOptions, GameAlgoStorage } from "../../rest-api/src/types.ts";
+export type { ConfigResponse, EventPayload, EventBatchResponse, JsonValue, TrackEventOptions, GameAlgoPlayerPhase, GameAlgoSessionCounters, GameAlgoSessionStatePatch, GameAlgoSessionStateSnapshot, GameAlgoSessionStateValue, GameAlgoSetPageOptions, GameAlgoStorage } from "../../rest-api/src/types.ts";

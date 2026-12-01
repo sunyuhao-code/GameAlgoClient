@@ -19,6 +19,15 @@ const QUOTA_PER_CONTEXT := 5000
 const QUOTA_DISTINCT_EVENT_TYPES := 100
 const QUOTA_DIAGNOSTIC_LIMIT := 10
 
+const PLAYER_PHASES := [
+	"loading", "onboarding", "lobby", "gameplay", "settlement", "monetization", "paused",
+]
+const MAX_PAGE_ID_LENGTH := 64
+const MAX_PAGE_TRAIL_LENGTH := 5
+const MAX_CUSTOM_STATE_KEYS := 16
+const MAX_CUSTOM_STATE_STRING_LENGTH := 64
+const MAX_CUSTOM_STATE_BYTES := 1024
+
 var _client: Object
 var _storage: Variant
 var _storage_key := ""
@@ -69,6 +78,18 @@ var _milestone_storage_key := ""
 var _reached_milestone_keys: Dictionary = {}
 ## Milestones retained while their original session is waiting for a context.
 var _pending_milestone_keys: Dictionary = {}
+var _current_page := ""
+var _page_entered_foreground_ms := 0
+var _player_phase := ""
+var _page_trail: Array[String] = []
+var _session_counters: Dictionary = {
+	"levelsStarted": 0,
+	"levelsCompleted": 0,
+	"levelsFailed": 0,
+	"adsViewed": 0,
+	"purchases": 0,
+}
+var _custom_state: Dictionary = {}
 
 
 func configure(client: Object, storage: Variant, options: Dictionary) -> bool:
@@ -104,6 +125,7 @@ func configure(client: Object, storage: Variant, options: Dictionary) -> bool:
 	_foreground_time_ms = 0
 	_session_foreground_start_ms = 0
 	_duration_sample_at = Time.get_ticks_msec()
+	_reset_session_state()
 	if _native_events:
 		var configured: Variant = _event_backend.call(
 			"event_backend_configure",
@@ -184,7 +206,10 @@ func identify(options: Dictionary) -> void:
 	if GameAlgoUtil.clean(options.get("user_id", "")) != "":
 		_user_id = GameAlgoUtil.clean(options["user_id"])
 	if GameAlgoUtil.clean(options.get("session_id", "")) != "":
-		_session_id = GameAlgoUtil.clean(options["session_id"])
+		var next_id := GameAlgoUtil.clean(options["session_id"])
+		if next_id != _session_id:
+			_session_id = next_id
+			_reset_session_state()
 	if GameAlgoUtil.clean(options.get("platform", "")) != "":
 		_platform = GameAlgoUtil.clean(options["platform"])
 	if GameAlgoUtil.clean(options.get("sdk_version", "")) != "":
@@ -230,6 +255,7 @@ func new_session(session_id: String = "") -> bool:
 	_diagnostic_keys.clear()
 	_diagnostic_count = 0
 	_ordinary_counts.erase("pending:" + previous_session_id)
+	_reset_session_state()
 	if _has_persisted_queue:
 		_persist_pending()
 	if _native_events and _measurement_allowed:
@@ -374,7 +400,7 @@ func track(event_type: String, payload: Variant = {}) -> bool:
 	if not _consume_ordinary_event_quota(event_type, false):
 		return false
 	var event_unix := Time.get_unix_time_from_system()
-	var normalized := GameAlgoUtil.normalize_payload(payload)
+	var normalized := GameAlgoUtil.normalize_payload(payload, event_type)
 	var milestone: Dictionary = {}
 	if event_type == "milestone":
 		milestone = _prepare_milestone(normalized, event_unix)
@@ -400,6 +426,7 @@ func track(event_type: String, payload: Variant = {}) -> bool:
 			return false
 		_consume_custom_event_quota(event_type)
 		_consume_ordinary_event_quota(event_type)
+		_record_standard_event_counter(event_type, normalized)
 		if not String(milestone.get("key", "")).is_empty():
 			_remember_milestone(String(milestone["key"]), bool(milestone.get("durable", false)))
 		if count_before >= _queue_limit and is_instance_valid(_client) \
@@ -427,6 +454,7 @@ func track(event_type: String, payload: Variant = {}) -> bool:
 	_queue.append(event)
 	_consume_custom_event_quota(event_type)
 	_consume_ordinary_event_quota(event_type)
+	_record_standard_event_counter(event_type, normalized)
 	var trimmed := _enforce_queue_limit()
 	if not String(milestone.get("key", "")).is_empty():
 		_remember_milestone(String(milestone["key"]), bool(milestone.get("durable", false)))
@@ -765,8 +793,192 @@ func track_purchase(
 	return track("purchase", merged)
 
 
+## Record the current page/scene and optional playerPhase for session_end exit analysis.
+## Call BEFORE invoking an ad show API so backgrounding during ads attributes to the ad page.
+func set_page(page_id: String, phase: Variant = null) -> void:
+	var normalized_page := _normalize_page_id(page_id)
+	if normalized_page.is_empty():
+		return
+	var phase_provided := false
+	var raw_phase: Variant = null
+	if phase is Dictionary:
+		if (phase as Dictionary).has("phase"):
+			phase_provided = true
+			raw_phase = (phase as Dictionary)["phase"]
+	elif phase != null:
+		phase_provided = true
+		raw_phase = phase
+
+	var is_page_change := normalized_page != _current_page
+	if is_page_change:
+		_current_page = normalized_page
+		_page_entered_foreground_ms = get_foreground_time_ms()
+		if _page_trail.is_empty() or _page_trail[-1] != normalized_page:
+			_page_trail.append(normalized_page)
+			while _page_trail.size() > MAX_PAGE_TRAIL_LENGTH:
+				_page_trail.remove_at(0)
+		if phase_provided:
+			_apply_player_phase(raw_phase, true)
+		else:
+			_player_phase = ""
+	elif phase_provided:
+		_apply_player_phase(raw_phase, false)
+
+
+## Shallow-merge bounded flat scalar values (String/int/float/bool; null deletes) into customState.
+func set_session_state(patch: Variant) -> void:
+	if not patch is Dictionary:
+		return
+	var dict := patch as Dictionary
+	for raw_key: Variant in dict:
+		if dict[raw_key] == null and (raw_key is String or raw_key is StringName):
+			_custom_state.erase(String(raw_key))
+	for raw_key: Variant in dict:
+		var raw_value: Variant = dict[raw_key]
+		if raw_value == null or not (raw_key is String or raw_key is StringName):
+			continue
+		var key := String(raw_key)
+		if not _is_valid_custom_state_key(key):
+			continue
+		var normalized: Variant = _normalize_custom_state_scalar(raw_value)
+		if normalized == null:
+			continue
+		var exists := _custom_state.has(key)
+		if not exists and _custom_state.size() >= MAX_CUSTOM_STATE_KEYS:
+			continue
+		var previous: Variant = _custom_state.get(key, null)
+		_custom_state[key] = normalized
+		var encoded := GameAlgoUtil.canonical_json(_custom_state)
+		if encoded.to_utf8_buffer().size() > MAX_CUSTOM_STATE_BYTES:
+			if exists:
+				_custom_state[key] = previous
+			else:
+				_custom_state.erase(key)
+
+
+## Clear specified customState keys, or all keys when omitted/null.
+func clear_session_state(keys: Variant = null) -> void:
+	if keys == null:
+		_custom_state.clear()
+		return
+	if keys is String or keys is StringName:
+		_custom_state.erase(String(keys))
+	elif keys is Array:
+		for item: Variant in (keys as Array):
+			if item is String or item is StringName:
+				_custom_state.erase(String(item))
+
+
+func _reset_session_state() -> void:
+	_current_page = ""
+	_page_entered_foreground_ms = get_foreground_time_ms()
+	_player_phase = ""
+	_page_trail.clear()
+	_session_counters = {
+		"levelsStarted": 0,
+		"levelsCompleted": 0,
+		"levelsFailed": 0,
+		"adsViewed": 0,
+		"purchases": 0,
+	}
+	_custom_state.clear()
+
+
+func _normalize_page_id(raw: Variant) -> String:
+	if not (raw is String or raw is StringName):
+		return ""
+	var trimmed := String(raw).strip_edges()
+	if trimmed.is_empty():
+		return ""
+	return trimmed.substr(0, MAX_PAGE_ID_LENGTH) if trimmed.length() > MAX_PAGE_ID_LENGTH else trimmed
+
+
+func _apply_player_phase(raw_phase: Variant, clear_on_invalid: bool) -> void:
+	if raw_phase == null:
+		_player_phase = ""
+		return
+	var candidate := String(raw_phase).strip_edges() if (raw_phase is String or raw_phase is StringName) else ""
+	if candidate.is_empty():
+		_player_phase = ""
+		return
+	if candidate in PLAYER_PHASES:
+		_player_phase = candidate
+	elif clear_on_invalid:
+		_player_phase = ""
+
+
+func _is_valid_custom_state_key(key: String) -> bool:
+	if key.is_empty() or key.length() > 32:
+		return false
+	var first := key.unicode_at(0)
+	var first_alpha := (first >= 65 and first <= 90) or (first >= 97 and first <= 122)
+	if not first_alpha:
+		return false
+	for i: int in range(1, key.length()):
+		var c := key.unicode_at(i)
+		var ok := (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95
+		if not ok:
+			return false
+	return true
+
+
+func _normalize_custom_state_scalar(value: Variant) -> Variant:
+	if value is StringName:
+		value = String(value)
+	if value is String:
+		var s := String(value)
+		return s.substr(0, MAX_CUSTOM_STATE_STRING_LENGTH) if s.length() > MAX_CUSTOM_STATE_STRING_LENGTH else s
+	if value is bool or value is int:
+		return value
+	if value is float:
+		return value if is_finite(float(value)) else null
+	return null
+
+
+func _record_standard_event_counter(event_type: String, payload: Dictionary) -> void:
+	if event_type == "level_start":
+		_session_counters["levelsStarted"] = int(_session_counters["levelsStarted"]) + 1
+	elif event_type == "level_end":
+		var result := String(payload.get("result", "")).strip_edges().to_lower()
+		if result == "win":
+			_session_counters["levelsCompleted"] = int(_session_counters["levelsCompleted"]) + 1
+		elif result == "lose":
+			_session_counters["levelsFailed"] = int(_session_counters["levelsFailed"]) + 1
+	elif event_type == "ad_view":
+		_session_counters["adsViewed"] = int(_session_counters["adsViewed"]) + 1
+	elif event_type == "purchase":
+		_session_counters["purchases"] = int(_session_counters["purchases"]) + 1
+
+
+func _session_state_snapshot() -> Dictionary:
+	var out: Dictionary = {}
+	if not _current_page.is_empty():
+		out["currentPage"] = _current_page
+		out["currentPageDurationMs"] = maxi(0, get_foreground_time_ms() - _page_entered_foreground_ms)
+	if not _player_phase.is_empty():
+		out["playerPhase"] = _player_phase
+	if not _page_trail.is_empty():
+		var trail: Array = []
+		for item: String in _page_trail:
+			trail.append(item)
+		out["pageTrail"] = trail
+	var counter_sum := int(_session_counters["levelsStarted"]) \
+		+ int(_session_counters["levelsCompleted"]) \
+		+ int(_session_counters["levelsFailed"]) \
+		+ int(_session_counters["adsViewed"]) \
+		+ int(_session_counters["purchases"])
+	if counter_sum > 0:
+		out["sessionCounters"] = _session_counters.duplicate(true)
+	if not _custom_state.is_empty():
+		out["customState"] = _custom_state.duplicate(true)
+	return out
+
+
 func track_session_end(payload: Variant = {}, flush_immediately: bool = true) -> bool:
-	var merged: Dictionary = payload.duplicate(true) if payload is Dictionary else {}
+	var merged: Dictionary = _session_state_snapshot()
+	if payload is Dictionary:
+		for key: Variant in (payload as Dictionary):
+			merged[key] = (payload as Dictionary)[key]
 	if _native_events and _event_backend.has_method("event_backend_session_duration_ms"):
 		merged["sessionDurationMs"] = int(_event_backend.call("event_backend_session_duration_ms"))
 	else:

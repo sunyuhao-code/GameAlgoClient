@@ -66,7 +66,17 @@ test("rotation keeps unbound old events and ends, and binding the new context ca
   const old = h.uploaded.filter(event => event.sessionId === "old");
   assert.deepEqual(old.map(event => event.eventType), ["level_start", "session_end"]);
   assert.ok(old.every(event => event.contextId === "old-context"));
-  assert.deepEqual(old[1].payload, { reason: "new_session", sessionDurationMs: 2000 });
+  assert.deepEqual(old[1].payload, {
+    reason: "new_session",
+    sessionDurationMs: 2000,
+    sessionCounters: {
+      levelsStarted: 1,
+      levelsCompleted: 0,
+      levelsFailed: 0,
+      adsViewed: 0,
+      purchases: 0,
+    },
+  });
   h.tracker.close();
 });
 

@@ -2,6 +2,7 @@ package com.gamealgo.sdk;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Date;
 import java.util.HashSet;
@@ -72,6 +73,9 @@ public final class GameAlgoEventTracker implements AutoCloseable {
     private GameAlgoEventQuotaConfig eventQuota;
     private final Set<String> diagnosticKeys = new HashSet<>();
     private int diagnosticCount;
+    private static final long SESSION_STATE_CHECKPOINT_THROTTLE_MS = 1500L;
+    private final GameAlgoSessionState sessionState = new GameAlgoSessionState();
+    private long sessionStateLastCheckpointMillis;
     private final Set<String> reachedMilestoneKeys = new HashSet<>();
     private final Set<String> pendingMilestoneKeys = new HashSet<>();
 
@@ -124,6 +128,8 @@ public final class GameAlgoEventTracker implements AutoCloseable {
             eventQuota = null;
             sessionHasEnd = false;
             sessionStartMillis = System.currentTimeMillis();
+            sessionState.reset(currentForegroundMillis());
+            sessionStateLastCheckpointMillis = 0L;
         }
         if (!isBlank(userCreatedAt)) {
             this.userCreatedAt = userCreatedAt;
@@ -144,7 +150,7 @@ public final class GameAlgoEventTracker implements AutoCloseable {
         String previousSessionId = sessionId;
         Date endedAt = new Date();
         if (!isBlank(userId) && !sessionHasEnd) {
-            Map<String, Object> payload = new LinkedHashMap<>();
+            Map<String, Object> payload = sessionState.snapshot(currentForegroundMillis());
             payload.put("reason", "new_session");
             payload.put("sessionDurationMs", sessionDurationMillis());
             enqueue(new GameAlgoEvent(isBlank(contextId) ? "" : contextId, userId, previousSessionId, "session_end")
@@ -161,6 +167,8 @@ public final class GameAlgoEventTracker implements AutoCloseable {
         contextId = null;
         eventQuota = null;
         sessionStartMillis = endedAt.getTime();
+        sessionState.reset(currentForegroundMillis());
+        sessionStateLastCheckpointMillis = 0L;
         hasPersistedQueue = true;
         persistPendingQueue();
         syncLifecycleSession();
@@ -170,6 +178,62 @@ public final class GameAlgoEventTracker implements AutoCloseable {
     /** Pure memory read; neither session rotation nor tracking resets this clock. */
     public synchronized long getForegroundTimeMs() {
         return lifecycleJournal == null ? 0L : lifecycleJournal.getForegroundTimeMs();
+    }
+
+    /** Record the current page/scene for session_end exit analysis. Call BEFORE showing ads. */
+    public synchronized void setPage(String pageId) {
+        if (sessionState.setPage(pageId, currentForegroundMillis(), null, false)) {
+            syncSessionStateToLifecycle(true);
+        }
+    }
+
+    /** Record the current page/scene and standardized playerPhase for session_end exit analysis. Call BEFORE showing ads. */
+    public synchronized void setPage(String pageId, String phase) {
+        if (sessionState.setPage(pageId, currentForegroundMillis(), phase, true)) {
+            syncSessionStateToLifecycle(true);
+        }
+    }
+
+    /** Shallow-merge bounded flat scalar state (String/Number/Boolean; null deletes) into session_end customState. */
+    public synchronized void setSessionState(Map<String, Object> patch) {
+        if (sessionState.setSessionState(patch)) {
+            syncSessionStateToLifecycle(true);
+        }
+    }
+
+    /** Clear all customState keys for the current session. */
+    public synchronized void clearSessionState() {
+        clearSessionState(null);
+    }
+
+    /** Clear specified customState keys, or all keys when keys is null. */
+    public synchronized void clearSessionState(Collection<String> keys) {
+        if (sessionState.clearSessionState(keys)) {
+            syncSessionStateToLifecycle(true);
+        }
+    }
+
+    private long currentForegroundMillis() {
+        if (lifecycleJournal != null) return lifecycleJournal.getForegroundTimeMs();
+        return Math.max(0L, System.currentTimeMillis() - sessionStartMillis);
+    }
+
+    private void syncSessionStateToLifecycle(boolean allowPersist) {
+        if (lifecycleJournal == null) return;
+        long now = System.currentTimeMillis();
+        boolean persistNow = false;
+        if (allowPersist && !sessionHasEnd
+                && (sessionStateLastCheckpointMillis == 0L
+                || now - sessionStateLastCheckpointMillis >= SESSION_STATE_CHECKPOINT_THROTTLE_MS)) {
+            persistNow = true;
+            sessionStateLastCheckpointMillis = now;
+        }
+        lifecycleJournal.updateSessionState(
+                sessionState.snapshot(currentForegroundMillis()),
+                sessionState.getPageEnteredForegroundMs(),
+                sessionState.hasCurrentPage(),
+                persistNow
+        );
     }
 
     public synchronized String currentSessionId() {
@@ -289,6 +353,12 @@ public final class GameAlgoEventTracker implements AutoCloseable {
         pending.addAll(inflightBatch);
         pending.addAll(queue);
         lifecycleJournal.activate(template, sessionStartMillis, sessionHasEnd, pending);
+        lifecycleJournal.updateSessionState(
+                sessionState.snapshot(currentForegroundMillis()),
+                sessionState.getPageEnteredForegroundMs(),
+                sessionState.hasCurrentPage(),
+                false
+        );
         if (lifecycleJournal.isDurable() && storage != null && persistenceKey != null) {
             try { storage.removeItem(persistenceKey); } catch (GameAlgoException ignored) { /* Retrying legacy rows is idempotent. */ }
         }
@@ -315,7 +385,7 @@ public final class GameAlgoEventTracker implements AutoCloseable {
 
     private boolean trackInternal(String eventType, Map<String, Object> payload) {
         Date eventDate = new Date();
-        Map<String, Object> normalizedPayload = normalizePayload(payload);
+        Map<String, Object> normalizedPayload = normalizePayload(payload, eventType);
         String resolvedUserId;
         String resolvedSessionId;
         String resolvedContextId;
@@ -348,6 +418,9 @@ public final class GameAlgoEventTracker implements AutoCloseable {
             }
             consumeOrdinaryEventQuota(eventType, quotaContextId, resolvedSessionId, true);
             if (milestone != null && milestone.key != null) rememberMilestone(milestone.key, milestone.durable);
+            if (resolvedSessionId.equals(sessionId) && sessionState.recordStandardEvent(eventType, normalizedPayload)) {
+                syncSessionStateToLifecycle(false);
+            }
         }
 
         GameAlgoEvent event = new GameAlgoEvent(resolvedContextId, resolvedUserId, resolvedSessionId, eventType)
@@ -564,8 +637,11 @@ public final class GameAlgoEventTracker implements AutoCloseable {
     }
 
     public boolean trackSessionEnd(Map<String, Object> payload) {
-        Map<String, Object> merged = copyPayload(payload);
+        Map<String, Object> explicit = copyPayload(payload);
+        Map<String, Object> merged;
         synchronized (this) {
+            merged = sessionState.snapshot(currentForegroundMillis());
+            merged.putAll(explicit);
             if (sessionStartMillis > 0L) {
                 merged.put("sessionDurationMs", sessionDurationMillis());
             }
@@ -911,15 +987,23 @@ public final class GameAlgoEventTracker implements AutoCloseable {
         return payload == null ? new LinkedHashMap<String, Object>() : new LinkedHashMap<>(payload);
     }
 
-    private static Map<String, Object> normalizePayload(Map<String, Object> payload) {
+    private static Map<String, Object> normalizePayload(Map<String, Object> payload, String eventType) {
         Map<String, Object> normalized = new LinkedHashMap<>();
         Map<String, Object> source = copyPayload(payload);
+        boolean isSessionEnd = "session_end".equals(eventType);
         for (Map.Entry<String, Object> entry : source.entrySet()) {
             String key = entry.getKey();
             if (isBlank(key)) {
                 continue;
             }
             Object value = entry.getValue();
+            if (isSessionEnd) {
+                Object structured = GameAlgoSessionState.sanitizeStructuredSessionEndField(key, value);
+                if (structured != null) {
+                    normalized.put(key, structured);
+                    continue;
+                }
+            }
             Object normalizedValue = payloadValue(value);
             if (normalizedValue != null || value == null) {
                 normalized.put(key, normalizedValue);
