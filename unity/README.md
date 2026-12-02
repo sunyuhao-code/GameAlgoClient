@@ -1,7 +1,7 @@
 # GameGrowth Unity SDK
 
 Unity 2022.3 or later; Android API 24+ and iOS 15+. Install the prepared
-`com.gamepropel.sdk-1.1.0.tgz` with **Package Manager → Add package from tarball**.
+`com.gamepropel.sdk-1.2.0.tgz` with **Package Manager → Add package from tarball**.
 A source checkout can also be added as a local package after building its native
 artifacts. JSON uses the SDK's small, dependency-free data parser; no Newtonsoft
 or System.Text.Json assembly is required. The SDK initializes only in Android/iOS players;

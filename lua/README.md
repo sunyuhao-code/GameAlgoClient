@@ -1,6 +1,6 @@
 # GameGrowth TapTap Maker / 小游戏 Lua SDK
 
-当前版本：`2.2.0-lua`。初始化参数 `experimentIntegrationVersion` 调整为必填正整数（`>= 1`），不再默认回退 `0`，与全平台 Optimization Commit 追踪闭环对齐；同时包含 `2.1.8-lua` 的活跃会话 checkpoint / `crash_recovery` / 前景心跳 / `isOldUser` 持久化加固。
+当前版本：`2.3.0-lua`。新增标准化会话状态与退出页面上报接口（`SetPage` / `SetSessionState` / `ClearSessionState`，自动汇总 `pageTrail` / `sessionCounters` / `currentPageDurationMs` 并支持 `crash_recovery` checkpoint）；延续 `2.2.0-lua` 起 `experimentIntegrationVersion` 为必填正整数（`>= 1`）的规范。
 
 GameGrowth 原名 GamePropel / GameAlgo，现有 `GameAlgo*` API、模块名和安装路径继续兼容。
 
