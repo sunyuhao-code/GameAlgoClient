@@ -146,6 +146,19 @@ func _test_native_session_recovery_for_platform(native: Object, platform: String
 		"Godot manual ends read the same sampled native clock")
 	_check(native.call("event_backend_bind_context", "old-session", "old-context"),
 		"context binding also persists the native session template")
+	_check(native.call("event_backend_set_session_state", JSON.stringify({
+		"currentPage": "ad_revive",
+		"playerPhase": "monetization",
+		"pageTrail": ["lobby", "ad_revive"],
+		"sessionCounters": {
+			"levelsStarted": 1,
+			"levelsCompleted": 1,
+			"levelsFailed": 0,
+			"adsViewed": 0,
+			"purchases": 0,
+		},
+		"customState": {"gold": 420, "is_vip": true},
+	}), 0), "Godot binding persists standardized session state on the active native session")
 	_check(configure.call(), "native session backend reloads its durable state")
 	event["sessionId"] = "new-session"
 	event["eventId"] = "new-end"
@@ -156,8 +169,14 @@ func _test_native_session_recovery_for_platform(native: Object, platform: String
 		and events[0]["sessionId"] == "old-session" and events[0]["contextId"] == "old-context",
 		"native recovery retains the previous session and context")
 	_check(events[0]["payload"]["reason"] == "process_restart" \
-		and events[0]["payload"]["endTimeEstimated"] == true,
-		"native recovery labels its estimated end time")
+		and events[0]["payload"]["endTimeEstimated"] == true \
+		and events[0]["payload"].get("currentPage", "") == "ad_revive" \
+		and events[0]["payload"].get("playerPhase", "") == "monetization" \
+		and events[0]["payload"].get("pageTrail", []) == ["lobby", "ad_revive"] \
+		and int(events[0]["payload"].get("sessionCounters", {}).get("levelsCompleted", 0)) == 1 \
+		and int(events[0]["payload"].get("customState", {}).get("gold", 0)) == 420 \
+		and events[0]["payload"].get("customState", {}).get("is_vip") == true,
+		"native recovery labels its estimated end time and preserves session state")
 	# In-process rotation must close the current session too, not only recover
 	# a marker from a previous process. Keep its original unbound context.
 	event["sessionId"] = "third-session"
@@ -172,8 +191,10 @@ func _test_native_session_recovery_for_platform(native: Object, platform: String
 		and events[1]["timestamp"] == event["timestamp"] \
 		and events[1]["payload"]["reason"] == "new_session" \
 		and events[1]["payload"]["sessionDurationMs"] == 0 \
-		and events[1]["payload"]["endTimeEstimated"] == false,
-		"live rotation preserves ownership without inventing unsampled duration")
+		and events[1]["payload"]["endTimeEstimated"] == false \
+		and not events[1]["payload"].has("currentPage") \
+		and not events[1]["payload"].has("customState"),
+		"live rotation preserves ownership without inventing unsampled duration or leaking prior state")
 	_check(native.call("event_backend_clear") and not FileAccess.file_exists(path),
 		"native clear deletes the recovered event and session marker")
 

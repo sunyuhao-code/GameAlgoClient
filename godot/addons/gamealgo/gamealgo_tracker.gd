@@ -44,7 +44,7 @@ var _user_id := ""
 var _session_id := ""
 var _context_id := ""
 var _platform := "rest"
-var _sdk_version := "2.1.6"
+var _sdk_version := "2.3.1"
 var _app_version := ""
 var _timezone := "UTC"
 var _user_created_at := ""
@@ -113,7 +113,7 @@ func configure(client: Object, storage: Variant, options: Dictionary) -> bool:
 	if _session_id.is_empty():
 		_session_id = GameAlgoUtil.uuid()
 	_platform = String(options.get("platform", "rest"))
-	_sdk_version = String(options.get("sdk_version", "2.1.6"))
+	_sdk_version = String(options.get("sdk_version", "2.3.1"))
 	_app_version = String(options.get("app_version", ""))
 	_timezone = String(options.get("timezone", GameAlgoUtil.timezone_name()))
 	_user_created_at = String(options.get("user_created_at", ""))
@@ -244,7 +244,7 @@ func new_session(session_id: String = "") -> bool:
 	_session_start_unix = Time.get_unix_time_from_system()
 	_session_foreground_start_ms = get_foreground_time_ms()
 	_duration_sample_at = Time.get_ticks_msec()
-	if not _start_native_session():
+	if not _start_native_session(false):
 		_session_id = previous_session_id
 		_context_id = previous_context_id
 		_session_start_unix = previous_start
@@ -266,7 +266,7 @@ func new_session(session_id: String = "") -> bool:
 	return true
 
 
-func _start_native_session() -> bool:
+func _start_native_session(sync_state: bool = true) -> bool:
 	if not _native_events or _platform not in ["android", "ios"] or not _measurement_allowed \
 			or not _event_backend.has_method("event_backend_start_session"):
 		return true
@@ -289,9 +289,25 @@ func _start_native_session() -> bool:
 	)
 	if not started is bool or not bool(started):
 		return false
+	if sync_state and not _session_state_snapshot().is_empty():
+		_sync_native_session_state()
 	if not _sync_native_queue(true):
 		_log("native session committed; queue mirror refresh will retry")
 	return true
+
+
+func _sync_native_session_state() -> void:
+	if not _native_events or _platform not in ["android", "ios"] or not _measurement_allowed \
+			or not is_instance_valid(_event_backend) \
+			or not _event_backend.has_method("event_backend_set_session_state"):
+		return
+	var snapshot := _session_state_snapshot()
+	var entered_ms := _page_entered_foreground_ms if not _current_page.is_empty() else -1
+	_event_backend.call(
+		"event_backend_set_session_state",
+		GameAlgoUtil.canonical_json(snapshot),
+		entered_ms
+	)
 
 
 ## Read-only cumulative foreground milliseconds. New sessions do not reset it.
@@ -809,6 +825,7 @@ func set_page(page_id: String, phase: Variant = null) -> void:
 		phase_provided = true
 		raw_phase = phase
 
+	var previous_phase := _player_phase
 	var is_page_change := normalized_page != _current_page
 	if is_page_change:
 		_current_page = normalized_page
@@ -823,6 +840,8 @@ func set_page(page_id: String, phase: Variant = null) -> void:
 			_player_phase = ""
 	elif phase_provided:
 		_apply_player_phase(raw_phase, false)
+	if is_page_change or _player_phase != previous_phase:
+		_sync_native_session_state()
 
 
 ## Shallow-merge bounded flat scalar values (String/int/float/bool; null deletes) into customState.
@@ -830,9 +849,13 @@ func set_session_state(patch: Variant) -> void:
 	if not patch is Dictionary:
 		return
 	var dict := patch as Dictionary
+	var changed := false
 	for raw_key: Variant in dict:
 		if dict[raw_key] == null and (raw_key is String or raw_key is StringName):
-			_custom_state.erase(String(raw_key))
+			var key := String(raw_key)
+			if _custom_state.has(key):
+				_custom_state.erase(key)
+				changed = true
 	for raw_key: Variant in dict:
 		var raw_value: Variant = dict[raw_key]
 		if raw_value == null or not (raw_key is String or raw_key is StringName):
@@ -854,19 +877,33 @@ func set_session_state(patch: Variant) -> void:
 				_custom_state[key] = previous
 			else:
 				_custom_state.erase(key)
+		elif not exists or typeof(previous) != typeof(normalized) or previous != normalized:
+			changed = true
+	if changed:
+		_sync_native_session_state()
 
 
 ## Clear specified customState keys, or all keys when omitted/null.
 func clear_session_state(keys: Variant = null) -> void:
+	var changed := false
 	if keys == null:
-		_custom_state.clear()
-		return
-	if keys is String or keys is StringName:
-		_custom_state.erase(String(keys))
+		if not _custom_state.is_empty():
+			_custom_state.clear()
+			changed = true
+	elif keys is String or keys is StringName:
+		var key := String(keys)
+		if _custom_state.has(key):
+			_custom_state.erase(key)
+			changed = true
 	elif keys is Array:
 		for item: Variant in (keys as Array):
 			if item is String or item is StringName:
-				_custom_state.erase(String(item))
+				var key := String(item)
+				if _custom_state.has(key):
+					_custom_state.erase(key)
+					changed = true
+	if changed:
+		_sync_native_session_state()
 
 
 func _reset_session_state() -> void:
@@ -936,18 +973,26 @@ func _normalize_custom_state_scalar(value: Variant) -> Variant:
 
 
 func _record_standard_event_counter(event_type: String, payload: Dictionary) -> void:
+	var updated := false
 	if event_type == "level_start":
 		_session_counters["levelsStarted"] = int(_session_counters["levelsStarted"]) + 1
+		updated = true
 	elif event_type == "level_end":
 		var result := String(payload.get("result", "")).strip_edges().to_lower()
 		if result == "win":
 			_session_counters["levelsCompleted"] = int(_session_counters["levelsCompleted"]) + 1
+			updated = true
 		elif result == "lose":
 			_session_counters["levelsFailed"] = int(_session_counters["levelsFailed"]) + 1
+			updated = true
 	elif event_type == "ad_view":
 		_session_counters["adsViewed"] = int(_session_counters["adsViewed"]) + 1
+		updated = true
 	elif event_type == "purchase":
 		_session_counters["purchases"] = int(_session_counters["purchases"]) + 1
+		updated = true
+	if updated:
+		_sync_native_session_state()
 
 
 func _session_state_snapshot() -> Dictionary:

@@ -112,6 +112,10 @@ struct Session {
     // when recovering that old record. All newly started sessions use Some(0).
     #[serde(default)]
     duration_ms: Option<u64>,
+    #[serde(default)]
+    session_state: Option<serde_json::Map<String, Value>>,
+    #[serde(default)]
+    page_entered_session_ms: Option<u64>,
     #[serde(skip)]
     sample_at_ms: u64,
     #[serde(skip)]
@@ -515,6 +519,8 @@ impl EventBackend {
                 open: inner.foreground,
                 has_end: false,
                 duration_ms: Some(0),
+                session_state: None,
+                page_entered_session_ms: None,
                 sample_at_ms: started_at_ms as u64,
                 sample_foreground: inner
                     .session
@@ -535,6 +541,71 @@ impl EventBackend {
                     reason == "process_restart"
                 ));
             }
+            Ok(())
+        })();
+        self.record(result)
+    }
+
+    /// Persists the active session's standardized state snapshot (`currentPage`,
+    /// `playerPhase`, `pageTrail`, `sessionCounters`, `customState`) so native
+    /// background, rotation, and crash-recovery `session_end` events carry it.
+    pub(crate) fn set_session_state(
+        &self,
+        state_json: &str,
+        page_entered_foreground_ms: i64,
+    ) -> bool {
+        let result = (|| {
+            let parsed: Value = serde_json::from_str(state_json)
+                .map_err(|_| "invalid_native_session_state_json".to_string())?;
+            let object = parsed
+                .as_object()
+                .ok_or_else(|| "invalid_native_session_state".to_string())?;
+            let mut filtered = serde_json::Map::new();
+            for key in [
+                "currentPage",
+                "currentPageDurationMs",
+                "playerPhase",
+                "pageTrail",
+                "sessionCounters",
+                "customState",
+            ] {
+                if let Some(value) = object.get(key) {
+                    if !value.is_null() {
+                        filtered.insert(key.to_string(), value.clone());
+                    }
+                }
+            }
+            let mut inner = self.lock()?;
+            if !inner.session_tracking {
+                return Ok(());
+            }
+            let config = inner
+                .config
+                .clone()
+                .ok_or_else(|| "native_event_backend_unconfigured".to_string())?;
+            let Some(mut session) = inner.session.clone() else {
+                return Ok(());
+            };
+            let current_session_ms = inner
+                .foreground_time_ms
+                .saturating_sub(session.foreground_start_ms);
+            session.duration_ms = Some(session.duration_ms.unwrap_or(0).max(current_session_ms));
+            session.page_entered_session_ms =
+                if filtered.contains_key("currentPage") && page_entered_foreground_ms >= 0 {
+                    Some(
+                        (page_entered_foreground_ms as u64)
+                            .saturating_sub(session.foreground_start_ms),
+                    )
+                } else {
+                    None
+                };
+            session.session_state = if filtered.is_empty() {
+                None
+            } else {
+                Some(filtered)
+            };
+            persist_incremental(&config, &inner.queue, Some(&session))?;
+            inner.session = Some(session);
             Ok(())
         })();
         self.record(result)
@@ -1303,12 +1374,28 @@ fn sample_duration(session: &mut Session, total: &mut u64, foreground: bool, now
 
 fn session_end(session: &Session, reason: &str, recovered: bool) -> Value {
     let mut event = session.event.clone();
-    event["payload"] = json!({
-        "reason": reason,
-        "recovered": recovered,
-        "endTimeEstimated": recovered,
-        "sessionDurationMs": session.duration_ms.unwrap_or_else(|| session.last_seen_ms.saturating_sub(session.started_at_ms)),
-    });
+    let duration_ms = session
+        .duration_ms
+        .unwrap_or_else(|| session.last_seen_ms.saturating_sub(session.started_at_ms));
+    let mut payload = serde_json::Map::new();
+    if let Some(state) = session.session_state.as_ref() {
+        for (key, value) in state {
+            payload.insert(key.clone(), value.clone());
+        }
+        if payload.contains_key("currentPage") {
+            if let Some(entered_ms) = session.page_entered_session_ms {
+                payload.insert(
+                    "currentPageDurationMs".to_string(),
+                    json!(duration_ms.saturating_sub(entered_ms)),
+                );
+            }
+        }
+    }
+    payload.insert("reason".to_string(), json!(reason));
+    payload.insert("recovered".to_string(), json!(recovered));
+    payload.insert("endTimeEstimated".to_string(), json!(recovered));
+    payload.insert("sessionDurationMs".to_string(), json!(duration_ms));
+    event["payload"] = Value::Object(payload);
     event
 }
 
@@ -3039,5 +3126,139 @@ mod tests {
         assert_eq!(accepted_connections.load(Ordering::SeqCst), 2);
         server.join().unwrap();
         assert!(backend.clear());
+    }
+
+    #[test]
+    fn native_background_session_end_carries_synced_session_state_and_foreground_page_dwell() {
+        let path = temporary_path("session-state-background");
+        let backend = configured(&path);
+        assert!(backend.start_session(&session_event("se-1", "s1", "c1").to_string(), 10_000));
+        backend.sample_duration(true, 11_000);
+        backend.sample_duration(true, 12_000);
+        assert_eq!(backend.foreground_time_ms(), 2_000);
+
+        let state = json!({
+            "currentPage": "ad_revive_popup",
+            "currentPageDurationMs": 0,
+            "playerPhase": "monetization",
+            "pageTrail": ["lobby", "battle", "ad_revive_popup"],
+            "sessionCounters": {
+                "levelsStarted": 2,
+                "levelsCompleted": 1,
+                "levelsFailed": 1,
+                "adsViewed": 1,
+                "purchases": 0
+            },
+            "customState": {
+                "gold": 420,
+                "is_vip": true,
+                "chapter": "c2"
+            },
+            "reason": "must_be_ignored",
+            "unknownKey": "must_be_ignored"
+        });
+        assert!(backend.set_session_state(&state.to_string(), 2_000));
+
+        // 3s foreground dwell on ad_revive_popup before native background transition
+        backend.sample_duration(true, 13_000);
+        backend.sample_duration(true, 14_000);
+        backend.sample_duration(true, 15_000);
+        assert!(backend.lifecycle(
+            false,
+            15_500,
+            "2026-12-02T10:00:15.500Z",
+            "2026-12-02T18:00:15.500+08:00",
+            "se-next"
+        ));
+
+        let queued: Vec<Value> = serde_json::from_str(&backend.snapshot_json()).unwrap();
+        let ended = queued
+            .iter()
+            .find(|event| event["eventType"] == "session_end")
+            .expect("background session_end should be queued");
+        let payload = ended["payload"].as_object().expect("payload object");
+        assert_eq!(payload.get("reason").and_then(Value::as_str), Some("background"));
+        assert_eq!(payload.get("recovered").and_then(Value::as_bool), Some(false));
+        assert_eq!(payload.get("sessionDurationMs").and_then(Value::as_u64), Some(5_000));
+        assert_eq!(payload.get("currentPage").and_then(Value::as_str), Some("ad_revive_popup"));
+        assert_eq!(payload.get("currentPageDurationMs").and_then(Value::as_u64), Some(3_000));
+        assert_eq!(payload.get("playerPhase").and_then(Value::as_str), Some("monetization"));
+        assert_eq!(
+            payload.get("pageTrail"),
+            Some(&json!(["lobby", "battle", "ad_revive_popup"]))
+        );
+        assert_eq!(
+            payload.get("sessionCounters"),
+            Some(&json!({
+                "levelsStarted": 2,
+                "levelsCompleted": 1,
+                "levelsFailed": 1,
+                "adsViewed": 1,
+                "purchases": 0
+            }))
+        );
+        assert_eq!(
+            payload.get("customState"),
+            Some(&json!({"gold": 420, "is_vip": true, "chapter": "c2"}))
+        );
+        assert!(!payload.contains_key("unknownKey"));
+        assert!(backend.clear());
+    }
+
+    #[test]
+    fn native_process_restart_and_new_session_preserve_and_reset_session_state() {
+        let path = temporary_path("session-state-recovery");
+        {
+            let backend = configured(&path);
+            assert!(backend.start_session(&session_event("se-crash", "s-crash", "c-crash").to_string(), 20_000));
+            backend.sample_duration(true, 21_000);
+            let state = json!({
+                "currentPage": "boss_stage",
+                "playerPhase": "gameplay",
+                "pageTrail": ["lobby", "boss_stage"],
+                "sessionCounters": {
+                    "levelsStarted": 1,
+                    "levelsCompleted": 0,
+                    "levelsFailed": 0,
+                    "adsViewed": 0,
+                    "purchases": 0
+                },
+                "customState": {"boss_hp": 50}
+            });
+            assert!(backend.set_session_state(&state.to_string(), 1_000));
+            backend.sample_duration(true, 22_000);
+            // Update state again so persisted session captures updated foreground duration too
+            assert!(backend.set_session_state(&state.to_string(), 1_000));
+        }
+
+        // Simulate process restart on next launch
+        let restarted = configured(&path);
+        assert!(restarted.start_session(&session_event("se-s2", "s2", "c2").to_string(), 30_000));
+        let queued: Vec<Value> = serde_json::from_str(&restarted.snapshot_json()).unwrap();
+        let recovered = queued
+            .iter()
+            .find(|event| event["sessionId"] == "s-crash" && event["eventType"] == "session_end")
+            .expect("process_restart session_end should be recovered");
+        let rec_payload = recovered["payload"].as_object().unwrap();
+        assert_eq!(rec_payload.get("reason").and_then(Value::as_str), Some("process_restart"));
+        assert_eq!(rec_payload.get("recovered").and_then(Value::as_bool), Some(true));
+        assert_eq!(rec_payload.get("currentPage").and_then(Value::as_str), Some("boss_stage"));
+        assert_eq!(rec_payload.get("currentPageDurationMs").and_then(Value::as_u64), Some(1_000));
+        assert_eq!(rec_payload.get("playerPhase").and_then(Value::as_str), Some("gameplay"));
+        assert_eq!(rec_payload.get("customState"), Some(&json!({"boss_hp": 50})));
+
+        // New session s2 starts clean (no leaked state from s-crash)
+        assert!(restarted.start_session(&session_event("se-s3", "s3", "c3").to_string(), 35_000));
+        let queued_after: Vec<Value> = serde_json::from_str(&restarted.snapshot_json()).unwrap();
+        let s2_end = queued_after
+            .iter()
+            .find(|event| event["sessionId"] == "s2" && event["eventType"] == "session_end")
+            .expect("new_session should close s2");
+        let s2_payload = s2_end["payload"].as_object().unwrap();
+        assert_eq!(s2_payload.get("reason").and_then(Value::as_str), Some("new_session"));
+        assert!(!s2_payload.contains_key("currentPage"));
+        assert!(!s2_payload.contains_key("customState"));
+        assert!(!s2_payload.contains_key("sessionCounters"));
+        assert!(restarted.clear());
     }
 }

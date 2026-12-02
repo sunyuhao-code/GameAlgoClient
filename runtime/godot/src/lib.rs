@@ -191,6 +191,16 @@ impl GameAlgoRuntime {
     }
 
     #[func]
+    fn event_backend_set_session_state(
+        &self,
+        state_json: GString,
+        page_entered_foreground_ms: i64,
+    ) -> bool {
+        self.event_backend
+            .set_session_state(&state_json.to_string(), page_entered_foreground_ms)
+    }
+
+    #[func]
     fn event_backend_session_duration_ms(&self) -> i64 {
         self.event_backend.duration_ms()
     }
