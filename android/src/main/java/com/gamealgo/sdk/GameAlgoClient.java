@@ -189,8 +189,8 @@ public final class GameAlgoClient {
     /** Cumulative sampled foreground milliseconds since SDK initialization. */
     public long getForegroundTimeMs() { return tracker.getForegroundTimeMs(); }
 
-    public void setPage(String pageId) { tracker.setPage(pageId); }
-    public void setPage(String pageId, String phase) { tracker.setPage(pageId, phase); }
+    public void setPage(String pageName) { tracker.setPage(pageName); }
+    public void setPage(String pageName, String phase) { tracker.setPage(pageName, phase); }
     public void setSessionState(Map<String, Object> patch) { tracker.setSessionState(patch); }
     public void clearSessionState() { tracker.clearSessionState(); }
     public void clearSessionState(java.util.Collection<String> keys) { tracker.clearSessionState(keys); }

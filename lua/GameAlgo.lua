@@ -1532,9 +1532,9 @@ local function truncateUtf8(str, maxChars)
     return str
 end
 
-local function normalizePageId(pageId)
-    if type(pageId) ~= "string" then return nil end
-    local trimmed = pageId:match("^%s*(.-)%s*$")
+local function normalizePageName(pageName)
+    if type(pageName) ~= "string" then return nil end
+    local trimmed = pageName:match("^%s*(.-)%s*$")
     if not trimmed or trimmed == "" then return nil end
     return truncateUtf8(trimmed, MAX_PAGE_ID_LENGTH)
 end
@@ -1663,7 +1663,7 @@ end
 local function sanitizeRestoredSessionState(raw)
     if type(raw) ~= "table" then return nil end
     local out = {}
-    local page = normalizePageId(raw.currentPage)
+    local page = normalizePageName(raw.currentPage)
     if page then out.currentPage = page end
     if isFiniteNumber(raw.currentPageDurationMs) and raw.currentPageDurationMs >= 0 then
         out.currentPageDurationMs = math.floor(raw.currentPageDurationMs + 0.5)
@@ -1673,7 +1673,7 @@ local function sanitizeRestoredSessionState(raw)
     if type(raw.pageTrail) == "table" then
         local trail = {}
         for i = 1, #raw.pageTrail do
-            local item = normalizePageId(raw.pageTrail[i])
+            local item = normalizePageName(raw.pageTrail[i])
             if item and trail[#trail] ~= item then
                 trail[#trail + 1] = item
             end
@@ -3241,14 +3241,14 @@ local function markSessionStateDirty()
     end
 end
 
---- Sets the current page/scene ID and optional standardized playerPhase for session_end exit analysis.
+--- Sets the current page/scene name (prefer short, stable Chinese business page names) and optional playerPhase for session_end exit analysis.
 --- Call BEFORE invoking ShowRewardVideoAd so backgrounding during ads attributes to the ad page.
----@param pageId string Non-empty stable page/scene identifier (trimmed, max 64 chars).
+---@param pageName string Non-empty stable business page name (trimmed, max 64 chars).
 ---@param options table|string|nil Optional `{ phase = "..." }` table or phase string.
-function GameAlgo.SetPage(pageId, options)
-    local normalizedPage = normalizePageId(pageId)
+function GameAlgo.SetPage(pageName, options)
+    local normalizedPage = normalizePageName(pageName)
     if not normalizedPage then
-        log("SetPage ignored: pageId must be a non-empty string")
+        log("SetPage ignored: pageName must be a non-empty string")
         return false
     end
 

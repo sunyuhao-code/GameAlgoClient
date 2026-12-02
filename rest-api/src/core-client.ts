@@ -1222,11 +1222,11 @@ export class GameAlgoEventTracker {
     this.resetSessionDuration(this.sessionStartMs);
   }
 
-  /** Record the current page/scene and optional player phase for session_end exit analysis. */
-  setPage(pageId: string, options?: GameAlgoSetPageOptions): void {
+  /** Record the current business page name (prefer short, stable Chinese names) and optional player phase for session_end exit analysis. */
+  setPage(pageName: string, options?: GameAlgoSetPageOptions): void {
     const now = this.now();
     if (isBrowserHost(this.platform)) this.sampleSessionDuration(now);
-    if (this.sessionState.setPage(pageId, this.currentForegroundClock(now), options)) {
+    if (this.sessionState.setPage(pageName, this.currentForegroundClock(now), options)) {
       this.markSessionStateDirty(now);
     }
   }

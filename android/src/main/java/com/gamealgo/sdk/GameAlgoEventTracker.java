@@ -180,16 +180,16 @@ public final class GameAlgoEventTracker implements AutoCloseable {
         return lifecycleJournal == null ? 0L : lifecycleJournal.getForegroundTimeMs();
     }
 
-    /** Record the current page/scene for session_end exit analysis. Call BEFORE showing ads. */
-    public synchronized void setPage(String pageId) {
-        if (sessionState.setPage(pageId, currentForegroundMillis(), null, false)) {
+    /** Record the current business page name (prefer short, stable Chinese names) for session_end exit analysis. Call BEFORE showing ads. */
+    public synchronized void setPage(String pageName) {
+        if (sessionState.setPage(pageName, currentForegroundMillis(), null, false)) {
             syncSessionStateToLifecycle(true);
         }
     }
 
-    /** Record the current page/scene and standardized playerPhase for session_end exit analysis. Call BEFORE showing ads. */
-    public synchronized void setPage(String pageId, String phase) {
-        if (sessionState.setPage(pageId, currentForegroundMillis(), phase, true)) {
+    /** Record the current business page name (prefer short, stable Chinese names) and standardized playerPhase for session_end exit analysis. Call BEFORE showing ads. */
+    public synchronized void setPage(String pageName, String phase) {
+        if (sessionState.setPage(pageName, currentForegroundMillis(), phase, true)) {
             syncSessionStateToLifecycle(true);
         }
     }

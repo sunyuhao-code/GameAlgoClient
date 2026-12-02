@@ -809,10 +809,10 @@ func track_purchase(
 	return track("purchase", merged)
 
 
-## Record the current page/scene and optional playerPhase for session_end exit analysis.
+## Record the current page/scene name (prefer short, stable Chinese business page names) and optional playerPhase for session_end exit analysis.
 ## Call BEFORE invoking an ad show API so backgrounding during ads attributes to the ad page.
-func set_page(page_id: String, phase: Variant = null) -> void:
-	var normalized_page := _normalize_page_id(page_id)
+func set_page(page_name: String, phase: Variant = null) -> void:
+	var normalized_page := _normalize_page_id(page_name)
 	if normalized_page.is_empty():
 		return
 	var phase_provided := false

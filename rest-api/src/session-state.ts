@@ -47,12 +47,14 @@ export function normalizePlayerPhase(phase: unknown): GameAlgoPlayerPhase | unde
   return PLAYER_PHASE_SET.has(normalized) ? (normalized as GameAlgoPlayerPhase) : undefined;
 }
 
-export function normalizePageId(pageId: unknown): string | undefined {
-  if (typeof pageId !== "string") return undefined;
-  const trimmed = pageId.trim();
+export function normalizePageName(pageName: unknown): string | undefined {
+  if (typeof pageName !== "string") return undefined;
+  const trimmed = pageName.trim();
   if (!trimmed) return undefined;
   return trimmed.length > MAX_PAGE_ID_LENGTH ? trimmed.slice(0, MAX_PAGE_ID_LENGTH) : trimmed;
 }
+
+export const normalizePageId = normalizePageName;
 
 export function isValidCustomStateKey(key: string): boolean {
   return CUSTOM_STATE_KEY_PATTERN.test(key);
@@ -76,10 +78,10 @@ export class GameAlgoSessionStateStore {
     this.warn = warn;
   }
 
-  setPage(pageId: string, foregroundNowMs: number, options?: GameAlgoSetPageOptions): boolean {
-    const normalizedPage = normalizePageId(pageId);
+  setPage(pageName: string, foregroundNowMs: number, options?: GameAlgoSetPageOptions): boolean {
+    const normalizedPage = normalizePageName(pageName);
     if (!normalizedPage) {
-      this.warn?.("setPage ignored: pageId must be a non-empty string");
+      this.warn?.("setPage ignored: pageName must be a non-empty string");
       return false;
     }
 

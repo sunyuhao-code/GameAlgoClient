@@ -57,8 +57,8 @@ struct GameAlgoSessionState: Sendable {
     }
 
     @discardableResult
-    mutating func setPage(_ pageId: String, foregroundNowMs: Double, phase: String?, phaseProvided: Bool) -> Bool {
-        guard let normalizedPage = Self.normalizePageId(pageId) else { return false }
+    mutating func setPage(_ pageName: String, foregroundNowMs: Double, phase: String?, phaseProvided: Bool) -> Bool {
+        guard let normalizedPage = Self.normalizePageId(pageName) else { return false }
         let safeForeground = foregroundNowMs.isFinite ? max(0, foregroundNowMs.rounded(.down)) : 0
         let isPageChange = normalizedPage != currentPage
 

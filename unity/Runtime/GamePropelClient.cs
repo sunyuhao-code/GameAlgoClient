@@ -61,11 +61,11 @@ namespace GamePropel
         public Task<bool> TrackLevelStartAsync(JsonObject payload = null) => Track("levelStart", new JsonObject { ["payload"] = Payload(payload) });
         public Task<bool> TrackLevelEndAsync(JsonObject payload = null) => Track("levelEnd", new JsonObject { ["payload"] = Payload(payload) });
         public Task<bool> TrackSessionEndAsync(JsonObject payload = null) => Track("sessionEnd", new JsonObject { ["payload"] = Payload(payload) });
-        /// <summary>Sets the current page/scene and optional playerPhase for session_end exit analysis. Call BEFORE showing ads.</summary>
-        public void SetPage(string pageId, string phase = null)
+        /// <summary>Sets the current business page name (prefer short, stable Chinese names) and optional playerPhase for session_end exit analysis. Call BEFORE showing ads.</summary>
+        public void SetPage(string pageName, string phase = null)
         {
             Observe(bridge.Send("setPage", new JsonObject {
-                ["pageId"] = Required(pageId, nameof(pageId)),
+                ["pageId"] = Required(pageName, nameof(pageName)),
                 ["phase"] = phase,
                 ["phaseProvided"] = phase != null
             }));

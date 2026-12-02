@@ -230,18 +230,18 @@ public actor GameAlgoEventTracker {
         Int64(lifecycleJournal.getForegroundTimeMs())
     }
 
-    /// Record the current page/scene and optional playerPhase for `session_end` exit analysis.
+    /// Record the current business page name (prefer short, stable Chinese names) and optional playerPhase for `session_end` exit analysis.
     /// Call BEFORE invoking an ad show API so backgrounding during ads attributes to the ad page.
-    public func setPage(_ pageId: String) {
-        if sessionState.setPage(pageId, foregroundNowMs: currentForegroundMs(), phase: nil, phaseProvided: false) {
+    public func setPage(_ pageName: String) {
+        if sessionState.setPage(pageName, foregroundNowMs: currentForegroundMs(), phase: nil, phaseProvided: false) {
             syncSessionStateToLifecycle(allowPersist: true)
         }
     }
 
-    /// Record the current page/scene and optional standardized playerPhase for `session_end` exit analysis.
+    /// Record the current business page name (prefer short, stable Chinese names) and optional standardized playerPhase for `session_end` exit analysis.
     /// Call BEFORE invoking an ad show API so backgrounding during ads attributes to the ad page.
-    public func setPage(_ pageId: String, phase: String?) {
-        if sessionState.setPage(pageId, foregroundNowMs: currentForegroundMs(), phase: phase, phaseProvided: true) {
+    public func setPage(_ pageName: String, phase: String?) {
+        if sessionState.setPage(pageName, foregroundNowMs: currentForegroundMs(), phase: phase, phaseProvided: true) {
             syncSessionStateToLifecycle(allowPersist: true)
         }
     }

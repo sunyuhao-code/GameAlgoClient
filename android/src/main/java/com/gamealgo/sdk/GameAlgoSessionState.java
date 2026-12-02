@@ -55,8 +55,8 @@ final class GameAlgoSessionState {
         return key != null && CUSTOM_STATE_KEY_PATTERN.matcher(key).matches();
     }
 
-    boolean setPage(String pageId, long foregroundNowMs, String phase, boolean phaseProvided) {
-        String normalizedPage = normalizePageId(pageId);
+    boolean setPage(String pageName, long foregroundNowMs, String phase, boolean phaseProvided) {
+        String normalizedPage = normalizePageId(pageName);
         if (normalizedPage == null) return false;
 
         long safeForeground = Math.max(0L, foregroundNowMs);
