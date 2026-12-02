@@ -286,7 +286,10 @@ test("crash recovery checkpoint preserves last page, phase, trail, counters, and
     assert.ok(recovered, "expected crash_recovery session_end");
     assert.equal(recovered.sessionId, "s1");
     assert.equal(recovered.payload?.currentPage, "boss_room");
+    assert.equal(recovered.payload?.previousPage, "home");
     assert.equal(recovered.payload?.playerPhase, "gameplay");
+    assert.equal(recovered.payload?.snapshotSeq, 1);
+    assert.equal(recovered.payload?.sessionSeq, 1);
     assert.deepEqual(recovered.payload?.pageTrail, ["home", "boss_room"]);
     assert.deepEqual(recovered.payload?.customState, { boss_hp: 45, revived: true });
     assert.deepEqual(recovered.payload?.sessionCounters, {
@@ -298,5 +301,48 @@ test("crash recovery checkpoint preserves last page, phase, trail, counters, and
     });
   } finally {
     second.tracker.close();
+  }
+});
+
+test("snapshotSeq increments monotonically per session and previousPage tracks the prior page", async () => {
+  const h = createHarness();
+  try {
+    h.tracker.setPage("首页", { phase: "lobby" });
+    h.advance(1000);
+    h.tracker.trackSessionEndSnapshot({ reason: "visibility_hidden" });
+
+    h.tracker.setPage("局内战斗", { phase: "gameplay" });
+    h.advance(2000);
+    h.tracker.setPage("复活广告", { phase: "monetization" });
+    h.advance(1000);
+    h.tracker.trackSessionEndSnapshot({ reason: "visibility_hidden" });
+
+    h.tracker.newSession("s2");
+    h.tracker.setContextId("ctx-2");
+    h.tracker.setPage("首页", { phase: "lobby" });
+    h.advance(1000);
+    h.tracker.trackSessionEnd({ reason: "manual" });
+
+    await h.tracker.flushUrgent();
+    await h.tracker.flush();
+
+    const ends = h.uploaded.filter((e) => e.eventType === "session_end");
+    const s1Snapshots = ends.filter((e) => e.sessionId === "s1" && e.payload?.reason === "visibility_hidden");
+    assert.equal(s1Snapshots.length, 2);
+    assert.equal(s1Snapshots[0].payload?.snapshotSeq, 1);
+    assert.equal(s1Snapshots[0].payload?.sessionSeq, 1);
+    assert.equal(s1Snapshots[0].payload?.previousPage, undefined);
+    assert.equal(s1Snapshots[1].payload?.snapshotSeq, 2);
+    assert.equal(s1Snapshots[1].payload?.sessionSeq, 1);
+    assert.equal(s1Snapshots[1].payload?.currentPage, "复活广告");
+    assert.equal(s1Snapshots[1].payload?.previousPage, "局内战斗");
+
+    const s2End = ends.find((e) => e.sessionId === "s2");
+    assert.ok(s2End);
+    assert.equal(s2End.payload?.snapshotSeq, 1);
+    assert.equal(s2End.payload?.sessionSeq, 2);
+    assert.equal(s2End.payload?.previousPage, undefined);
+  } finally {
+    h.tracker.close();
   }
 });

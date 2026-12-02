@@ -57,6 +57,8 @@ var _event_sequence: Dictionary = {}
 var _next_event_sequence := 0
 var _is_flushing := false
 var _session_start_unix := 0.0
+var _session_seq := 1
+var _session_snapshot_seq := 0
 var _foreground_time_ms := 0
 var _session_foreground_start_ms := 0
 var _duration_sample_at := 0
@@ -122,6 +124,8 @@ func configure(client: Object, storage: Variant, options: Dictionary) -> bool:
 	_measurement_allowed = bool(measurement_value)
 	_measurement_resolved = bool(measurement_resolved_value)
 	_session_start_unix = Time.get_unix_time_from_system()
+	_session_seq = maxi(1, int(options.get("session_seq", 1)))
+	_session_snapshot_seq = 0
 	_foreground_time_ms = 0
 	_session_foreground_start_ms = 0
 	_duration_sample_at = Time.get_ticks_msec()
@@ -233,6 +237,8 @@ func new_session(session_id: String = "") -> bool:
 	var previous_session_id := _session_id
 	var previous_context_id := _context_id
 	var previous_start := _session_start_unix
+	var previous_session_seq := _session_seq
+	var previous_snapshot_seq := _session_snapshot_seq
 	var previous_foreground_start := _session_foreground_start_ms
 	var previous_sample_at := _duration_sample_at
 	var previous_quota := _event_quota
@@ -242,16 +248,22 @@ func new_session(session_id: String = "") -> bool:
 	_context_id = ""
 	_event_quota = {}
 	_session_start_unix = Time.get_unix_time_from_system()
+	_session_seq = previous_session_seq + 1
+	_session_snapshot_seq = 0
 	_session_foreground_start_ms = get_foreground_time_ms()
 	_duration_sample_at = Time.get_ticks_msec()
 	if not _start_native_session(false):
 		_session_id = previous_session_id
 		_context_id = previous_context_id
 		_session_start_unix = previous_start
+		_session_seq = previous_session_seq
+		_session_snapshot_seq = previous_snapshot_seq
 		_session_foreground_start_ms = previous_foreground_start
 		_duration_sample_at = previous_sample_at
 		_event_quota = previous_quota
 		return false
+	if is_instance_valid(_client) and _client.has_method("_commit_session_seq"):
+		_client.call("_commit_session_seq", _session_seq)
 	_diagnostic_keys.clear()
 	_diagnostic_count = 0
 	_ordinary_counts.erase("pending:" + previous_session_id)
@@ -279,7 +291,7 @@ func _start_native_session(sync_state: bool = true) -> bool:
 		"isDebug": _is_debug,
 		"timestamp": GameAlgoUtil.utc_timestamp(_session_start_unix),
 		"createdLocalAt": GameAlgoUtil.local_timestamp(_session_start_unix),
-		"payload": {},
+		"payload": {"sessionSeq": _session_seq},
 	}
 	if not _account_user_id.is_empty():
 		event["accountUserId"] = _account_user_id
@@ -1000,6 +1012,8 @@ func _session_state_snapshot() -> Dictionary:
 	if not _current_page.is_empty():
 		out["currentPage"] = _current_page
 		out["currentPageDurationMs"] = maxi(0, get_foreground_time_ms() - _page_entered_foreground_ms)
+	if _page_trail.size() >= 2:
+		out["previousPage"] = _page_trail[_page_trail.size() - 2]
 	if not _player_phase.is_empty():
 		out["playerPhase"] = _player_phase
 	if not _page_trail.is_empty():
@@ -1028,6 +1042,9 @@ func track_session_end(payload: Variant = {}, flush_immediately: bool = true) ->
 		merged["sessionDurationMs"] = int(_event_backend.call("event_backend_session_duration_ms"))
 	else:
 		merged["sessionDurationMs"] = get_foreground_time_ms() - _session_foreground_start_ms
+	_session_snapshot_seq += 1
+	merged["snapshotSeq"] = _session_snapshot_seq
+	merged["sessionSeq"] = _session_seq
 	var accepted := track("session_end", merged)
 	if accepted and flush_immediately:
 		await flush()

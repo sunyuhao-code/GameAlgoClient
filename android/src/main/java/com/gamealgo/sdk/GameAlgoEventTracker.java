@@ -56,6 +56,10 @@ public final class GameAlgoEventTracker implements AutoCloseable {
     private boolean isDebug;
     private long sessionStartMillis;
     private boolean sessionHasEnd;
+    private int sessionSeq = 1;
+    private boolean sessionSeqAllocated;
+    private int sessionSnapshotSeq;
+    private long sessionIdleTimeoutMs = GameAlgoLifecycleJournal.DEFAULT_SESSION_IDLE_TIMEOUT_MS;
     private final List<GameAlgoEvent> queue = new ArrayList<>();
     private final List<GameAlgoEvent> retryBatch = new ArrayList<>();
     private final List<GameAlgoEvent> inflightBatch = new ArrayList<>();
@@ -108,7 +112,11 @@ public final class GameAlgoEventTracker implements AutoCloseable {
 
     public synchronized void identify(String userId) {
         if (!isBlank(userId)) {
+            boolean userChanged = !userId.equals(this.userId);
             this.userId = userId;
+            if (userChanged || !sessionSeqAllocated) {
+                allocateNextSessionSeq();
+            }
         }
     }
 
@@ -121,15 +129,23 @@ public final class GameAlgoEventTracker implements AutoCloseable {
     }
 
     public synchronized void identify(String userId, String sessionId, String userCreatedAt, String accountUserId) {
-        identify(userId);
-        if (!isBlank(sessionId) && !sessionId.equals(this.sessionId)) {
+        boolean userChanged = !isBlank(userId) && !userId.equals(this.userId);
+        if (!isBlank(userId)) {
+            this.userId = userId;
+        }
+        boolean sessionChanged = !isBlank(sessionId) && !sessionId.equals(this.sessionId);
+        if (sessionChanged) {
             this.sessionId = sessionId;
             contextId = null;
             eventQuota = null;
             sessionHasEnd = false;
+            sessionSnapshotSeq = 0;
             sessionStartMillis = System.currentTimeMillis();
             sessionState.reset(currentForegroundMillis());
             sessionStateLastCheckpointMillis = 0L;
+        }
+        if (!isBlank(this.userId) && (userChanged || sessionChanged || !sessionSeqAllocated)) {
+            allocateNextSessionSeq();
         }
         if (!isBlank(userCreatedAt)) {
             this.userCreatedAt = userCreatedAt;
@@ -145,14 +161,20 @@ public final class GameAlgoEventTracker implements AutoCloseable {
     }
 
     public synchronized void newSession(String nextSessionId) {
+        rotateSessionInternal(nextSessionId, false);
+    }
+
+    private void rotateSessionInternal(String nextSessionId, boolean skipEnd) {
         nextSessionId = isBlank(nextSessionId) ? UUID.randomUUID().toString() : nextSessionId.trim();
         if (nextSessionId.equals(sessionId)) return;
         String previousSessionId = sessionId;
         Date endedAt = new Date();
-        if (!isBlank(userId) && !sessionHasEnd) {
+        if (!isBlank(userId) && !sessionHasEnd && !skipEnd) {
             Map<String, Object> payload = sessionState.snapshot(currentForegroundMillis());
             payload.put("reason", "new_session");
             payload.put("sessionDurationMs", sessionDurationMillis());
+            payload.put("snapshotSeq", nextSnapshotSeq());
+            payload.put("sessionSeq", currentSessionSeq());
             enqueue(new GameAlgoEvent(isBlank(contextId) ? "" : contextId, userId, previousSessionId, "session_end")
                     .eventId(UUID.randomUUID().toString()).payload(payload).isDebug(isDebug)
                     .timestamp(GameAlgoClient.isoTimestamp(endedAt))
@@ -160,6 +182,8 @@ public final class GameAlgoEventTracker implements AutoCloseable {
         }
         sessionId = nextSessionId;
         sessionHasEnd = false;
+        sessionSnapshotSeq = 0;
+        allocateNextSessionSeq();
         ordinaryCounts.remove("pending:" + previousSessionId);
         diagnosticKeys.clear();
         diagnosticCount = 0;
@@ -173,6 +197,37 @@ public final class GameAlgoEventTracker implements AutoCloseable {
         persistPendingQueue();
         syncLifecycleSession();
         flushAsync();
+    }
+
+    private void allocateNextSessionSeq() {
+        if (client != null && !isBlank(userId)) {
+            sessionSeq = client.nextSessionSeq(userId);
+        } else {
+            sessionSeq = sessionSeqAllocated ? sessionSeq + 1 : Math.max(1, sessionSeq);
+        }
+        sessionSeqAllocated = true;
+    }
+
+    private int currentSessionSeq() {
+        if (!sessionSeqAllocated && !isBlank(userId)) {
+            allocateNextSessionSeq();
+        }
+        return Math.max(1, sessionSeq);
+    }
+
+    private int nextSnapshotSeq() {
+        sessionSnapshotSeq += 1;
+        if (lifecycleJournal != null) {
+            sessionSnapshotSeq = lifecycleJournal.advanceSnapshotSeq(sessionId, sessionSnapshotSeq);
+        }
+        return sessionSnapshotSeq;
+    }
+
+    synchronized void setSessionIdleTimeoutMs(long timeoutMs) {
+        this.sessionIdleTimeoutMs = timeoutMs > 0L ? timeoutMs : GameAlgoLifecycleJournal.DEFAULT_SESSION_IDLE_TIMEOUT_MS;
+        if (lifecycleJournal != null) {
+            lifecycleJournal.setIdleTimeoutMs(this.sessionIdleTimeoutMs);
+        }
     }
 
     /** Pure memory read; neither session rotation nor tracking resets this clock. */
@@ -238,6 +293,10 @@ public final class GameAlgoEventTracker implements AutoCloseable {
 
     public synchronized String currentSessionId() {
         return sessionId;
+    }
+
+    synchronized String currentUserId() {
+        return userId;
     }
 
     synchronized String[] contextIdentifierIdentity() {
@@ -308,18 +367,34 @@ public final class GameAlgoEventTracker implements AutoCloseable {
     synchronized void enableLifecycle(boolean foreground) {
         if (lifecycleClosed || lifecycleJournal != null) return;
         lifecycleJournal = new GameAlgoLifecycleJournal(storage, persistenceKey == null ? null : persistenceKey + ":lifecycle", foreground, queueLimit);
+        lifecycleJournal.setIdleTimeoutMs(sessionIdleTimeoutMs);
         syncLifecycleSession();
         importLifecycleEvents();
     }
 
-    synchronized void observeLifecycle(boolean foreground, long nowMillis) {
-        if (lifecycleClosed || lifecycleJournal == null) return;
-        if (foreground || !lifecycleJournal.isActivatedFor(sessionId, contextId)) {
-            syncLifecycleSession();
+    void observeLifecycle(boolean foreground, long nowMillis) {
+        observeLifecycle(foreground, nowMillis, nowMillis);
+    }
+
+    void observeLifecycle(boolean foreground, long nowMillis, long monotonicNowMillis) {
+        boolean shouldRefreshConfig = false;
+        synchronized (this) {
+            if (lifecycleClosed || lifecycleJournal == null) return;
+            if (foreground || !lifecycleJournal.isActivatedFor(sessionId, contextId)) {
+                syncLifecycleSession();
+            }
+            boolean idleExpired = lifecycleJournal.observe(foreground, nowMillis, monotonicNowMillis);
+            importLifecycleEvents();
+            if (!foreground) {
+                flushAsync();
+            } else if (idleExpired) {
+                rotateSessionInternal(UUID.randomUUID().toString(), true);
+                shouldRefreshConfig = true;
+            }
         }
-        lifecycleJournal.observe(foreground, nowMillis);
-        importLifecycleEvents();
-        if (!foreground) flushAsync();
+        if (shouldRefreshConfig && client != null) {
+            client.refreshConfigAfterSessionRotationAsync();
+        }
     }
 
     synchronized void checkpointLifecycle(long nowMillis) {
@@ -352,7 +427,7 @@ public final class GameAlgoEventTracker implements AutoCloseable {
         List<GameAlgoEvent> pending = new ArrayList<>(retryBatch);
         pending.addAll(inflightBatch);
         pending.addAll(queue);
-        lifecycleJournal.activate(template, sessionStartMillis, sessionHasEnd, pending);
+        lifecycleJournal.activate(template, sessionStartMillis, sessionHasEnd, pending, currentSessionSeq());
         lifecycleJournal.updateSessionState(
                 sessionState.snapshot(currentForegroundMillis()),
                 sessionState.getPageEnteredForegroundMs(),
@@ -640,11 +715,16 @@ public final class GameAlgoEventTracker implements AutoCloseable {
         Map<String, Object> explicit = copyPayload(payload);
         Map<String, Object> merged;
         synchronized (this) {
+            if (isBlank(userId)) {
+                return false;
+            }
             merged = sessionState.snapshot(currentForegroundMillis());
             merged.putAll(explicit);
             if (sessionStartMillis > 0L) {
                 merged.put("sessionDurationMs", sessionDurationMillis());
             }
+            merged.put("snapshotSeq", nextSnapshotSeq());
+            merged.put("sessionSeq", currentSessionSeq());
         }
         return track("session_end", merged);
     }

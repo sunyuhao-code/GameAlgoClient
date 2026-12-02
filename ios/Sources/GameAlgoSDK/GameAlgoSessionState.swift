@@ -189,6 +189,9 @@ struct GameAlgoSessionState: Sendable {
             let safeNow = foregroundNowMs.isFinite ? max(0, foregroundNowMs.rounded(.down)) : 0
             out["currentPageDurationMs"] = .number(max(0, safeNow - pageEnteredForegroundMs))
         }
+        if pageTrail.count >= 2 {
+            out["previousPage"] = .string(pageTrail[pageTrail.count - 2])
+        }
         if let playerPhase {
             out["playerPhase"] = .string(playerPhase)
         }
@@ -255,6 +258,9 @@ struct GameAlgoSessionState: Sendable {
         if let page = normalizePageId(raw["currentPage"]?.stringValue) {
             out["currentPage"] = .string(page)
         }
+        if let previousPage = normalizePageId(raw["previousPage"]?.stringValue) {
+            out["previousPage"] = .string(previousPage)
+        }
         if case let .number(duration) = raw["currentPageDurationMs"], duration.isFinite, duration >= 0 {
             out["currentPageDurationMs"] = .number(duration.rounded(.down))
         }
@@ -265,6 +271,9 @@ struct GameAlgoSessionState: Sendable {
            case let .array(trail) = sanitizeStructuredSessionEndField("pageTrail", value: rawTrail),
            !trail.isEmpty {
             out["pageTrail"] = .array(trail)
+            if out["previousPage"] == nil, trail.count >= 2, case let .string(prev) = trail[trail.count - 2] {
+                out["previousPage"] = .string(prev)
+            }
         }
         if let rawCounters = raw["sessionCounters"],
            case let .object(counters) = sanitizeStructuredSessionEndField("sessionCounters", value: rawCounters) {

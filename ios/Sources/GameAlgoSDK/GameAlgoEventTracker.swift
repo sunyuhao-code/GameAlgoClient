@@ -65,6 +65,11 @@ public actor GameAlgoEventTracker {
     private var flushWaiters: [CheckedContinuation<Void, Never>] = []
     private var sessionStartDate: Date?
     private var sessionHasEnd = false
+    private var sessionSeq = 1
+    private var sessionSeqAllocated = false
+    private var sessionSnapshotSeq = 0
+    private let sessionSeqAllocator: (@Sendable (String) -> Int)?
+    private var onIdleSessionRotated: (@Sendable () async -> Void)?
     private var currentAssignments: [GameAlgoExperimentAssignment] = []
     private var consecutiveFailures = 0
     private var nextAutoFlushDate: Date?
@@ -93,11 +98,13 @@ public actor GameAlgoEventTracker {
         flushInterval: TimeInterval = 30,
         isDebug: Bool = false,
         initialIdentity: GameAlgoUserIdentity? = nil,
+        initialSessionId: String? = nil,
         initialPlatform: GameAlgoPlatform? = nil,
         initialSDKVersion: String? = nil,
         initialAppVersion: String? = nil,
         storage: (any GameAlgoCacheStorage)? = nil,
         persistenceKey: String? = nil,
+        sessionSeqAllocator: (@Sendable (String) -> Int)? = nil,
         logger: GameAlgoLogHandler? = nil,
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
@@ -112,8 +119,16 @@ public actor GameAlgoEventTracker {
         self.storage = storage
         self.persistenceKey = persistenceKey
         self.milestonePersistenceKey = persistenceKey.map { "\($0):milestones" }
+        self.sessionSeqAllocator = sessionSeqAllocator
         self.lifecycleJournal = GameAlgoLifecycleJournal(storage: storage, key: persistenceKey.map { "\($0):lifecycle" }, queueLimit: max(queueLimit, maxBatchSize))
+        if let cleanedInitialSession = initialSessionId?.trimmingCharacters(in: .whitespacesAndNewlines), !cleanedInitialSession.isEmpty {
+            self.sessionId = cleanedInitialSession
+        }
         self.userId = initialIdentity?.userId
+        if let initialUserId = initialIdentity?.userId.trimmingCharacters(in: .whitespacesAndNewlines), !initialUserId.isEmpty {
+            self.sessionSeq = max(1, sessionSeqAllocator?(initialUserId) ?? 1)
+            self.sessionSeqAllocated = true
+        }
         self.userCreatedAt = initialIdentity?.userCreatedAt
         self.platform = initialPlatform
         self.sdkVersion = initialSDKVersion
@@ -156,15 +171,21 @@ public actor GameAlgoEventTracker {
         accountUserId: String? = nil,
         isDebug: Bool? = nil
     ) {
+        let userChanged = userId != self.userId
         self.userId = userId
-        if let sessionId, sessionId != self.sessionId {
+        let sessionChanged = sessionId != nil && sessionId != self.sessionId
+        if let sessionId, sessionChanged {
             self.sessionId = sessionId
             contextId = nil
             eventQuota = nil
             sessionHasEnd = false
+            sessionSnapshotSeq = 0
             sessionStartDate = now()
             sessionState.reset(foregroundNowMs: currentForegroundMs())
             sessionStateLastCheckpointDate = nil
+        }
+        if clean(self.userId) != nil && (userChanged || sessionChanged || !sessionSeqAllocated) {
+            allocateNextSessionSeq()
         }
         if let platform {
             self.platform = platform
@@ -191,15 +212,21 @@ public actor GameAlgoEventTracker {
     }
 
     public func newSession(_ sessionId: String = UUID().uuidString) {
+        rotateSessionInternal(sessionId, skipEnd: false)
+    }
+
+    private func rotateSessionInternal(_ sessionId: String, skipEnd: Bool) {
         importLifecycleEvents()
         let nextSession = clean(sessionId) ?? UUID().uuidString
         guard nextSession != self.sessionId else { return }
         let previousSessionId = self.sessionId
         let endedAt = now()
-        if let userId = clean(userId), !sessionHasEnd {
+        if let userId = clean(userId), !sessionHasEnd, !skipEnd {
             var endPayload = sessionState.snapshot(foregroundNowMs: currentForegroundMs())
             endPayload["reason"] = .string("new_session")
             endPayload["sessionDurationMs"] = .number(lifecycleJournal.duration(sessionId: previousSessionId))
+            endPayload["snapshotSeq"] = .number(Double(nextSnapshotSeq()))
+            endPayload["sessionSeq"] = .number(Double(currentSessionSeq()))
             enqueue(GameAlgoEvent(
                 eventId: UUID().uuidString, contextId: contextId ?? "", userId: userId,
                 sessionId: previousSessionId, eventType: "session_end", isDebug: isDebug,
@@ -210,6 +237,8 @@ public actor GameAlgoEventTracker {
         }
         self.sessionId = nextSession
         sessionHasEnd = false
+        sessionSnapshotSeq = 0
+        allocateNextSessionSeq()
         ordinaryCounts.removeValue(forKey: "pending:\(previousSessionId)")
         diagnosticKeys.removeAll()
         diagnosticCount = 0
@@ -223,6 +252,49 @@ public actor GameAlgoEventTracker {
         persistPendingQueue()
         syncLifecycleSession()
         Task { await self.flush() }
+    }
+
+    private func allocateNextSessionSeq() {
+        if let uid = clean(userId), let allocator = sessionSeqAllocator {
+            sessionSeq = max(1, allocator(uid))
+        } else {
+            sessionSeq = sessionSeqAllocated ? sessionSeq + 1 : max(1, sessionSeq)
+        }
+        sessionSeqAllocated = true
+    }
+
+    private func currentSessionSeq() -> Int {
+        if !sessionSeqAllocated && clean(userId) != nil {
+            allocateNextSessionSeq()
+        }
+        return max(1, sessionSeq)
+    }
+
+    private func nextSnapshotSeq() -> Int {
+        sessionSnapshotSeq += 1
+        if lifecycleEnabled {
+            sessionSnapshotSeq = lifecycleJournal.advanceSnapshotSeq(sessionId: sessionId, minSeq: sessionSnapshotSeq)
+        }
+        return sessionSnapshotSeq
+    }
+
+    func setSessionIdleTimeoutMs(_ timeoutMs: Double) {
+        lifecycleJournal.setIdleTimeoutMs(timeoutMs)
+    }
+
+    func setOnIdleSessionRotated(_ callback: @escaping @Sendable () async -> Void) {
+        onIdleSessionRotated = callback
+    }
+
+    func handleBackgroundIdleRotation() {
+        rotateSessionInternal(UUID().uuidString, skipEnd: true)
+        if let onIdleSessionRotated {
+            Task { await onIdleSessionRotated() }
+        }
+    }
+
+    func currentUserId() -> String? {
+        clean(userId)
     }
 
     /// Pure memory read of the cumulative clock for this SDK instance.
@@ -383,7 +455,7 @@ public actor GameAlgoEventTracker {
             timestamp: GameAlgoEventBatchUploader.isoTimestamp(start),
             createdLocalAt: GameAlgoEventBatchUploader.localTimestamp(start), accountUserId: accountUserId, payload: [:])
         lifecycleJournal.activate(template, startedAt: start, hasEnd: sessionHasEnd, foreground: initialForeground,
-                                  pending: retryBatch + inflightBatch + queue)
+                                  pending: retryBatch + inflightBatch + queue, sessionSeq: currentSessionSeq())
         lifecycleJournal.updateSessionState(
             sessionState.snapshot(foregroundNowMs: currentForegroundMs()),
             pageEnteredForegroundMs: sessionState.pageEnteredForegroundMs,
@@ -402,11 +474,18 @@ public actor GameAlgoEventTracker {
     }
 
     // Foundation-only entry point also permits deterministic core lifecycle tests.
-    func observeLifecycle(foreground: Bool, at date: Date) {
+    func observeLifecycle(foreground: Bool, at date: Date, monotonicNowMs: Double? = nil) {
         guard lifecycleEnabled else { return }
         syncLifecycleSession()
-        lifecycleJournal.observe(foreground: foreground, at: date)
+        let result = lifecycleJournal.observeLifecycle(
+            foreground: foreground,
+            at: date,
+            monotonicNowMs: monotonicNowMs ?? date.timeIntervalSince1970 * 1000.0
+        )
         importLifecycleEvents()
+        if foreground && result.shouldRotate {
+            handleBackgroundIdleRotation()
+        }
     }
 
     @discardableResult
@@ -688,6 +767,7 @@ public actor GameAlgoEventTracker {
 
     @discardableResult
     public func trackSessionEnd(payload: JSONValue = .object([:])) async -> Bool {
+        guard clean(userId) != nil else { return false }
         var merged = sessionState.snapshot(foregroundNowMs: currentForegroundMs())
         if let explicit = payload.objectValue {
             for (k, v) in explicit { merged[k] = v }
@@ -696,6 +776,8 @@ public actor GameAlgoEventTracker {
             let durationMs = Int(lifecycleJournal.duration(sessionId: sessionId))
             merged["sessionDurationMs"] = .number(Double(durationMs))
         }
+        merged["snapshotSeq"] = .number(Double(nextSnapshotSeq()))
+        merged["sessionSeq"] = .number(Double(currentSessionSeq()))
         let didTrack = track("session_end", payload: .object(merged))
         if didTrack {
             await flush()

@@ -128,6 +128,7 @@ export type GameAlgoSessionCounters = {
 
 export type GameAlgoSessionStateSnapshot = {
   currentPage?: string;
+  previousPage?: string;
   currentPageDurationMs?: number;
   playerPhase?: GameAlgoPlayerPhase;
   pageTrail?: string[];
@@ -217,6 +218,8 @@ export type GameAlgoRestClientOptions = {
   eventPersistOnEnqueue?: boolean;
   /** Emit periodic foreground session_end heartbeat snapshots on browser runtimes (default true). */
   autoSessionHeartbeat?: boolean;
+  /** Rotate to a fresh session on foreground resume after this many idle background ms (default 30 minutes). */
+  sessionIdleTimeoutMs?: number;
   fetchImpl?: GameAlgoFetch;
   now?: () => number;
   storage?: GameAlgoStorage;

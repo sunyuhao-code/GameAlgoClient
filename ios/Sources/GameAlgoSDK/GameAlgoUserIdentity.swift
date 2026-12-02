@@ -99,6 +99,15 @@ public final class GameAlgoUserIdentityStore: @unchecked Sendable {
         return value
     }
 
+    func nextSessionSeq(forKey key: String) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        let previous = max(0, userDefaults.integer(forKey: key))
+        let next = previous + 1
+        userDefaults.set(next, forKey: key)
+        return next
+    }
+
     func string(forKey key: String) -> String? {
         lock.lock()
         defer { lock.unlock() }

@@ -43,7 +43,7 @@ for (const platform of ["maker", "web", "android", "ios"] as const) {
     assert.equal(end.accountUserId, "old-account");
     assert.equal(end.isDebug, true);
     assert.equal(end.timestamp, new Date(4500).toISOString());
-    assert.deepEqual(end.payload, { reason: "new_session", sessionDurationMs: platform === "web" ? 1000 : 3500 });
+    assert.deepEqual(end.payload, { reason: "new_session", sessionDurationMs: platform === "web" ? 1000 : 3500, snapshotSeq: 1, sessionSeq: 1 });
     h.tracker.close();
   });
 }
@@ -69,6 +69,8 @@ test("rotation keeps unbound old events and ends, and binding the new context ca
   assert.deepEqual(old[1].payload, {
     reason: "new_session",
     sessionDurationMs: 2000,
+    snapshotSeq: 1,
+    sessionSeq: 1,
     sessionCounters: {
       levelsStarted: 1,
       levelsCompleted: 0,
@@ -92,7 +94,7 @@ test("manual endings and same-ID rotations do not duplicate ends or extend an al
   h.tracker.newSession("new");
   await h.tracker.flush();
   assert.equal(h.uploaded.length, 1);
-  assert.deepEqual(h.uploaded[0].payload, { reason: "manual", sessionDurationMs: 3000 });
+  assert.deepEqual(h.uploaded[0].payload, { reason: "manual", sessionDurationMs: 3000, snapshotSeq: 1, sessionSeq: 1 });
   h.tracker.close();
 });
 

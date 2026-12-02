@@ -57,6 +57,12 @@ local function triggerBackground()
     handler(nil, "AppWillEnterBackground", {})
 end
 
+local function triggerForeground()
+    local handler = subscribedHandlers["AppWillEnterForeground"]
+    assert(handler ~= nil, "expected AppWillEnterForeground handler")
+    handler(nil, "AppWillEnterForeground", {})
+end
+
 local function equal(actual, expected, message)
     assert(actual == expected, (message or "values differ")
         .. ": expected=" .. tostring(expected) .. ", actual=" .. tostring(actual))
@@ -291,12 +297,148 @@ do
     assert(recovered ~= nil, "expected crash_recovery session_end")
     equal(recovered.payload.reason, "crash_recovery")
     equal(recovered.payload.currentPage, "ad_revive")
+    equal(recovered.payload.previousPage, "home")
     equal(recovered.payload.playerPhase, "monetization")
     equal(recovered.payload.pageTrail[1], "home")
     equal(recovered.payload.pageTrail[2], "ad_revive")
     equal(recovered.payload.customState.hp, 12)
     equal(recovered.payload.customState.revived, false)
     equal(recovered.payload.sessionCounters.levelsStarted, 1)
+    equal(recovered.payload.snapshotSeq, 1)
+    equal(recovered.payload.sessionSeq, 1)
+end
+
+-- 5. previousPage, snapshotSeq, sessionSeq persistence across NewSession & cold restarts
+do
+    files = {}
+    subscribedHandlers = {}
+    local uploaded1 = {}
+    local sdk1, advanceTime1 = makeSdk(uploaded1, { sessionId = "s-seq-1", contextId = "ctx-seq-1", startTime = 1000 })
+    sdk1.SetPage("home", "lobby")
+    tickForeground(0.5)
+    triggerBackground()
+    local snap1 = findLastSessionEnd(uploaded1, "s-seq-1")
+    equal(snap1.payload.currentPage, "home")
+    equal(snap1.payload.previousPage, nil)
+    equal(snap1.payload.snapshotSeq, 1)
+    equal(snap1.payload.sessionSeq, 1)
+
+    -- Short background (< 30 min) keeps same session and advances snapshotSeq
+    advanceTime1(5 * 60 * 1000)
+    triggerForeground()
+    equal(sdk1.Snapshot().sessionId, "s-seq-1")
+    sdk1.SetPage("battle", "gameplay")
+    tickForeground(0.5)
+    sdk1.TrackSessionEnd()
+    sdk1.Flush()
+    local snap2 = findLastSessionEnd(uploaded1, "s-seq-1")
+    equal(snap2.payload.currentPage, "battle")
+    equal(snap2.payload.previousPage, "home")
+    equal(snap2.payload.snapshotSeq, 2)
+    equal(snap2.payload.sessionSeq, 1)
+
+    -- NewSession resets snapshotSeq to 1 and increments persisted sessionSeq to 2
+    sdk1.NewSession("s-seq-2")
+    sdk1.TrackSessionEnd()
+    sdk1.Flush()
+    local snap3 = findLastSessionEnd(uploaded1, "s-seq-2")
+    equal(snap3.payload.snapshotSeq, 1)
+    equal(snap3.payload.sessionSeq, 2)
+
+    -- Cold restart for same user continues sessionSeq at 3
+    local uploaded2 = {}
+    local sdk2 = makeSdk(uploaded2, { sessionId = "s-seq-3", contextId = "ctx-seq-3", startTime = 900000 })
+    sdk2.TrackSessionEnd()
+    sdk2.Flush()
+    local snap4 = findLastSessionEnd(uploaded2, "s-seq-3")
+    equal(snap4.payload.snapshotSeq, 1)
+    equal(snap4.payload.sessionSeq, 3)
+end
+
+-- 6. Background idle >= 30 min auto-rotates session without redundant new_session end, and ignores backward clock jump
+do
+    files = {}
+    subscribedHandlers = {}
+    local uploaded = {}
+    local configRequests = 0
+    local currentTime = 100000
+    local transport = {
+        Request = function(request, callback)
+            if request.url:match("/v1/config$") then
+                configRequests = configRequests + 1
+                callback(nil, {
+                    status = 200,
+                    body = cjson.encode({
+                        contextId = "ctx-idle-" .. tostring(configRequests),
+                        gameId = "game-idle",
+                        configVersion = "1",
+                        experiments = {},
+                        configFiles = {},
+                    }),
+                    headers = {},
+                })
+                return nil
+            end
+            local batch = cjson.decode(request.body).events
+            for _, event in ipairs(batch) do table.insert(uploaded, event) end
+            callback(nil, { status = 200, body = cjson.encode({ ok = true, accepted = #batch }), headers = {} })
+            return nil
+        end,
+        Cancel = function() return true end,
+        Update = function() end,
+    }
+    local sdk = dofile("lua/GameAlgo.lua")
+    sdk.Init({
+        gameKey = "ga_live_lua_idle",
+        userId = "u-lua-idle",
+        sessionId = "s-idle-1",
+        experimentIntegrationVersion = 1,
+        transport = transport,
+        autoFetch = false,
+        preloadConfigFiles = false,
+        flushIntervalMs = 5000,
+        nowMs = function() return currentTime end,
+        logger = function() end,
+    })
+    sdk.FetchConfig(function(err) assert(err == nil, tostring(err)) end)
+    equal(configRequests, 1)
+
+    -- Backward clock jump in background must NOT rotate
+    triggerBackground()
+    currentTime = currentTime - 60000
+    triggerForeground()
+    equal(sdk.Snapshot().sessionId, "s-idle-1")
+    equal(configRequests, 1)
+
+    -- Background >= 30 min rotates on foreground without emitting redundant new_session end
+    local endsBefore = 0
+    for _, e in ipairs(uploaded) do
+        if e.eventType == "session_end" and e.sessionId == "s-idle-1" then endsBefore = endsBefore + 1 end
+    end
+    triggerBackground()
+    currentTime = currentTime + (30 * 60 * 1000)
+    triggerForeground()
+    local nextSession = sdk.Snapshot().sessionId
+    assert(nextSession ~= "s-idle-1", "expected auto-rotated sessionId after 30 min background idle")
+    equal(configRequests, 2, "auto-rotation fetches a fresh config context")
+
+    -- Verify no redundant reason=new_session end was emitted for s-idle-1
+    local oldEndsAfter = 0
+    for _, e in ipairs(uploaded) do
+        if e.eventType == "session_end" and e.sessionId == "s-idle-1" then
+            oldEndsAfter = oldEndsAfter + 1
+            assert(e.payload.reason ~= "new_session", "must not emit redundant new_session end after background snapshot")
+        end
+    end
+    equal(oldEndsAfter, endsBefore + 1, "only the background snapshot was emitted for s-idle-1")
+
+    -- New session carries sessionSeq = 2 and snapshotSeq = 1
+    sdk.TrackSessionEnd()
+    sdk.Flush()
+    local newEnd = findLastSessionEnd(uploaded, nextSession)
+    assert(newEnd ~= nil, "expected session_end for auto-rotated session")
+    equal(newEnd.payload.sessionSeq, 2)
+    equal(newEnd.payload.snapshotSeq, 1)
 end
 
 print("Lua session state tests passed")

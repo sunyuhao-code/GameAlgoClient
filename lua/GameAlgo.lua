@@ -66,6 +66,7 @@ local SESSION_CHECKPOINT_RETRY_BASE_MS = 2000
 local SESSION_CHECKPOINT_RETRY_MAX_MS = 30000
 local SESSION_HEARTBEAT_INITIAL_MS = 30000
 local SESSION_HEARTBEAT_INTERVAL_MS = 120000
+local DEFAULT_SESSION_IDLE_TIMEOUT_MS = 30 * 60 * 1000
 local MAX_PAGE_ID_LENGTH = 64
 local MAX_PAGE_TRAIL_LENGTH = 5
 local MAX_CUSTOM_STATE_KEYS = 16
@@ -127,6 +128,11 @@ local state_ = {
     sessionHeartbeatEnabled = true,
     sessionHeartbeatEmitted = false,
     sessionHeartbeatLastForegroundMs = 0,
+    sessionIdleTimeoutMs = DEFAULT_SESSION_IDLE_TIMEOUT_MS,
+    sessionSnapshotSeq = 0,
+    sessionSeq = 1,
+    backgroundEnteredAtMs = nil,
+    sessionHasBackgroundSnapshot = false,
     sessionEndEventsThisRun = {},
     currentPage = nil,
     pageEnteredForegroundMs = 0,
@@ -505,6 +511,11 @@ local function ensureIdentity(explicitUserId, explicitUserCreatedAt, explicitUse
     end
     storageSet(identityStorageKey("last_user_id"), state_.userId)
     syncOldUserClassification()
+    local seqKey = userStorageNamespace() .. ":session_seq"
+    local savedSeq = tonumber(storageGet(seqKey))
+    local prevSeq = (savedSeq and savedSeq >= 1 and math.floor(savedSeq) == savedSeq) and savedSeq or 0
+    state_.sessionSeq = prevSeq + 1
+    storageSet(seqKey, state_.sessionSeq)
 end
 
 local function ensureAccountIdentity(explicitAccountUserId, explicitCreatedAt)
@@ -1602,6 +1613,9 @@ local function sessionStateSnapshot()
         out.currentPage = state_.currentPage
         out.currentPageDurationMs = math.max(0, GameAlgo.GetForegroundTimeMs() - (state_.pageEnteredForegroundMs or 0))
     end
+    if #state_.pageTrail >= 2 then
+        out.previousPage = state_.pageTrail[#state_.pageTrail - 1]
+    end
     if state_.playerPhase ~= nil then
         out.playerPhase = state_.playerPhase
     end
@@ -1634,6 +1648,9 @@ local function mergeSessionStateIntoPayload(basePayload)
             merged[k] = v
         end
     end
+    state_.sessionSnapshotSeq = (state_.sessionSnapshotSeq or 0) + 1
+    merged.snapshotSeq = state_.sessionSnapshotSeq
+    merged.sessionSeq = state_.sessionSeq or 1
     return merged
 end
 
@@ -1665,6 +1682,8 @@ local function sanitizeRestoredSessionState(raw)
     local out = {}
     local page = normalizePageName(raw.currentPage)
     if page then out.currentPage = page end
+    local prevPage = normalizePageName(raw.previousPage)
+    if prevPage then out.previousPage = prevPage end
     if isFiniteNumber(raw.currentPageDurationMs) and raw.currentPageDurationMs >= 0 then
         out.currentPageDurationMs = math.floor(raw.currentPageDurationMs + 0.5)
     end
@@ -1680,6 +1699,9 @@ local function sanitizeRestoredSessionState(raw)
         end
         while #trail > MAX_PAGE_TRAIL_LENGTH do table.remove(trail, 1) end
         if #trail > 0 then out.pageTrail = trail end
+    end
+    if out.previousPage == nil and out.pageTrail ~= nil and #out.pageTrail >= 2 then
+        out.previousPage = out.pageTrail[#out.pageTrail - 1]
     end
     if type(raw.sessionCounters) == "table" then
         local function counterVal(v)
@@ -1775,6 +1797,8 @@ local function persistSessionCheckpoint(ended, options)
         accountUserId = state_.accountUserId,
         isDebug = state_.isDebug == true,
         sessionDurationMs = durationMs,
+        snapshotSeq = (state_.sessionSnapshotSeq or 0) + 1,
+        sessionSeq = state_.sessionSeq or 1,
         coveredDurationMs = coveredMs,
         recoveryEventId = deterministicRecoveryEventId(state_.sessionId, state_.contextId, durationMs),
         timestamp = isoNow(),
@@ -1965,6 +1989,14 @@ local function recoverUnendedSessionCheckpoint()
     local recoveryPayload = sanitizeRestoredSessionState(checkpoint.sessionState) or {}
     recoveryPayload.reason = "crash_recovery"
     recoveryPayload.sessionDurationMs = durationMs
+    local cpSnapSeq = tonumber(checkpoint.snapshotSeq)
+    if cpSnapSeq and cpSnapSeq >= 1 and math.floor(cpSnapSeq) == cpSnapSeq then
+        recoveryPayload.snapshotSeq = cpSnapSeq
+    end
+    local cpSessSeq = tonumber(checkpoint.sessionSeq)
+    if cpSessSeq and cpSessSeq >= 1 and math.floor(cpSessSeq) == cpSessSeq then
+        recoveryPayload.sessionSeq = cpSessSeq
+    end
     local ok = enqueueTrack("session_end", recoveryPayload, timestamp, createdLocalAt, true, owner, true, {
         eventId = recoveryEventId,
         allowEvictHeartbeat = true,
@@ -2073,16 +2105,36 @@ end
 local sendEndSnapshot
 local sendAdBatch
 local startFlush
+local rotateSessionInternal
+
+local function handleLifecycleForeground()
+    local enteredAt = state_.backgroundEnteredAtMs
+    if enteredAt == nil then return end
+    local timeoutMs = state_.sessionIdleTimeoutMs or DEFAULT_SESSION_IDLE_TIMEOUT_MS
+    local elapsed = clockMs() - enteredAt
+    if timeoutMs <= 0 or elapsed < timeoutMs then
+        state_.backgroundEnteredAtMs = nil
+        state_.backgroundWillSnapshotPending = false
+        return
+    end
+    if not state_.storageReady then return end
+    state_.backgroundEnteredAtMs = nil
+    state_.backgroundWillSnapshotPending = false
+    rotateSessionInternal(nil, nil, state_.sessionHasBackgroundSnapshot == true)
+end
 
 local function handleLifecycleSessionEnd(eventName, reason)
     if not state_.sessionId or not state_.sessionStartMs then return end
+    local occurredAt = clockMs()
+    if reason == "app_background" and state_.backgroundEnteredAtMs == nil then
+        state_.backgroundEnteredAtMs = occurredAt
+    end
     -- A normal Will/Did pair needs one snapshot. Update clears this marker so
     -- a later Did-only background still works without foreground notifications.
     if eventName == "AppDidEnterBackground" and state_.backgroundWillSnapshotPending then
         state_.backgroundWillSnapshotPending = false
         return
     end
-    local occurredAt = clockMs()
     local payload = mergeSessionStateIntoPayload({
         reason = reason,
         lifecycleEvent = eventName,
@@ -2103,6 +2155,7 @@ local function handleLifecycleSessionEnd(eventName, reason)
             sessionEndSnapshot = true,
         })
         state_.backgroundWillSnapshotPending = eventName == "AppWillEnterBackground"
+        if reason == "app_background" then state_.sessionHasBackgroundSnapshot = true end
         state_.lifecycleFlushPending = true
         return
     end
@@ -2116,6 +2169,7 @@ local function handleLifecycleSessionEnd(eventName, reason)
     if not tracked then log("lifecycle session_end not queued: " .. tostring(error)) end
     if tracked then
         state_.backgroundWillSnapshotPending = eventName == "AppWillEnterBackground"
+        if reason == "app_background" then state_.sessionHasBackgroundSnapshot = true end
         state_.sessionHeartbeatEmitted = true
         state_.sessionHeartbeatLastForegroundMs = payload.sessionDurationMs
         finalizeSessionEndCheckpoint(event, false, payload.sessionDurationMs, true)
@@ -2174,6 +2228,15 @@ local function ensureAutomaticUpdateDriver()
                 log("lifecycle listener unavailable: " .. eventName .. " " .. tostring(lifecycleError))
             end
         end
+        local fgOk, fgError = pcall(function()
+            eventObject:SubscribeToEvent("AppWillEnterForeground", function()
+                local ok, error = pcall(handleLifecycleForeground)
+                if not ok then log("automatic foreground check failed: " .. tostring(error)) end
+            end)
+        end)
+        if not fgOk then
+            log("lifecycle listener unavailable: AppWillEnterForeground " .. tostring(fgError))
+        end
         log("automatic update driver ready")
         return true
     end
@@ -2205,6 +2268,9 @@ local function completeInitialization(options)
             pending.payload,
             pending.occurredAtMs
         )
+        if pending.eventType == "session_end" and type(prepared) == "table" then
+            prepared.sessionSeq = state_.sessionSeq or 1
+        end
         local tracked, trackError = false, "duplicate milestone"
         if not duplicate then
             tracked, trackError = enqueueTrack(pending.eventType, prepared, pending.timestamp,
@@ -2393,6 +2459,12 @@ function GameAlgo.Init(options)
     state_.pendingCheckpointReconcile = false
     state_.sessionHeartbeatEnabled = options.autoSessionHeartbeat ~= false
     state_.sessionHeartbeatEmitted = false
+    local idleTimeout = tonumber(options.sessionIdleTimeoutMs)
+    state_.sessionIdleTimeoutMs = (idleTimeout and idleTimeout > 0) and math.floor(idleTimeout) or DEFAULT_SESSION_IDLE_TIMEOUT_MS
+    state_.sessionSnapshotSeq = 0
+    state_.sessionSeq = 1
+    state_.backgroundEnteredAtMs = nil
+    state_.sessionHasBackgroundSnapshot = false
     state_.sessionHeartbeatLastForegroundMs = 0
     state_.sessionEndEventsThisRun = {}
     state_.userId = nil
@@ -3788,7 +3860,7 @@ local function recoverTimedOutFlush(currentTime)
 end
 
 function GameAlgo.Update()
-    state_.backgroundWillSnapshotPending = false
+    handleLifecycleForeground()
     if state_.scheduler and type(state_.scheduler.Update) == "function" then
         local schedulerOk, schedulerError = pcall(function() state_.scheduler:Update() end)
         if not schedulerOk then log("scheduler update failed: " .. tostring(schedulerError)) end
@@ -3883,7 +3955,7 @@ end
 ---@param callback function|nil Receives (error, config): the failure immediately, or the next session's config.
 ---@return string|nil sessionId Active session ID after the call, nil when the switch failed.
 ---@return string|nil error Failure reason.
-function GameAlgo.NewSession(sessionId, callback)
+rotateSessionInternal = function(sessionId, callback, skipEndIfSnapshot)
     local previousSessionId = state_.sessionId
     local nextSessionId = nonEmptyString(sessionId) or randomId("ga_session")
     if nextSessionId == previousSessionId then
@@ -3896,7 +3968,8 @@ function GameAlgo.NewSession(sessionId, callback)
     end
     local endedAt = clockMs()
     local previousDurationMs = GameAlgo.GetForegroundTimeMs() - state_.sessionForegroundStartMs
-    if not state_.sessionHasEnd then
+    local skipEnd = skipEndIfSnapshot == true and state_.sessionHasBackgroundSnapshot == true
+    if not state_.sessionHasEnd and not skipEnd then
         local accepted, error, endEvent = enqueueTrack("session_end", mergeSessionStateIntoPayload({
             reason = "new_session",
             sessionDurationMs = previousDurationMs,
@@ -3927,7 +4000,12 @@ function GameAlgo.NewSession(sessionId, callback)
     state_.ordinaryEventCounts["pending:" .. tostring(previousSessionId)] = nil
     state_.sessionId = nextSessionId
     state_.backgroundWillSnapshotPending = false
+    state_.backgroundEnteredAtMs = nil
+    state_.sessionHasBackgroundSnapshot = false
     state_.sessionHasEnd = false
+    state_.sessionSnapshotSeq = 0
+    state_.sessionSeq = (state_.sessionSeq or 1) + 1
+    storageSet(userStorageNamespace() .. ":session_seq", state_.sessionSeq)
     state_.sessionCheckpointForegroundMs = 0
     state_.sessionCheckpointWritten = false
     state_.sessionCheckpointEnded = false
@@ -3956,6 +4034,10 @@ function GameAlgo.NewSession(sessionId, callback)
     GameAlgo.Flush(nil)
     GameAlgo.FetchConfig(callback)
     return nextSessionId
+end
+
+function GameAlgo.NewSession(sessionId, callback)
+    return rotateSessionInternal(sessionId, callback, false)
 end
 
 --- Looks up the current assignment for an experiment strategy.

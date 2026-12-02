@@ -824,3 +824,76 @@ test("H5 foreground heartbeat emits at 30s and 150s while visible and respects o
   assert.equal(optedOut.events().length, 0);
   optedOut.client.close();
 });
+
+test("background idle >= 30 minutes rotates sessionId, increments persisted sessionSeq, and refreshes context without duplicate session_end", async (t) => {
+  let now = 1_700_000_000_000;
+  const page = browser(t);
+  const store = new Map<string, string>();
+  const storage = {
+    getItem: (key: string) => store.get(key),
+    setItem: (key: string, value: string) => { store.set(key, value); },
+    removeItem: (key: string) => { store.delete(key); },
+  };
+  const h = harness(t, { now: () => now, storage, autoSessionHeartbeat: false });
+  assert.equal(await h.client.waitForReady(), true);
+  const firstSessionId = h.client.tracker.currentSessionId();
+  assert.equal(h.contexts.length, 1);
+
+  h.client.tracker.setPage("首页", { phase: "lobby" });
+  now += 2_000;
+  h.client.tracker.setPage("局内战斗", { phase: "gameplay" });
+  now += 2_000;
+  page.hide();
+  await h.client.flush();
+
+  // Short background (< 30 min) keeps the same session.
+  now += 5 * 60 * 1000;
+  page.show();
+  assert.equal(h.client.tracker.currentSessionId(), firstSessionId);
+  assert.equal(h.contexts.length, 1);
+
+  // Backward clock jump does not falsely rotate.
+  page.hide();
+  await h.client.flush();
+  now -= 60 * 60 * 1000;
+  page.show();
+  assert.equal(h.client.tracker.currentSessionId(), firstSessionId);
+
+  // Idle >= 30 minutes rotates to a fresh session without emitting a redundant new_session end.
+  now += 2 * 60 * 60 * 1000;
+  page.hide();
+  await h.client.flush();
+  const countBeforeIdle = h.events().length;
+  now += 30 * 60 * 1000;
+  page.show();
+  const secondSessionId = h.client.tracker.currentSessionId();
+  assert.notEqual(secondSessionId, firstSessionId);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  await h.client.flush();
+  assert.equal(h.events().length, countBeforeIdle, "must not emit a redundant new_session end after hide snapshot");
+  assert.equal(h.contexts.length, 2, "rotated session must fetch a fresh context");
+
+  h.client.tracker.setPage("商店页", { phase: "monetization" });
+  now += 1_000;
+  page.hide();
+  await h.client.flush();
+  const secondEnds = h.events().filter((e) => e.sessionId === secondSessionId);
+  assert.equal(secondEnds.length, 1);
+  assert.equal(secondEnds[0].payload?.snapshotSeq, 1);
+  assert.equal(secondEnds[0].payload?.sessionSeq, 2);
+  assert.equal(secondEnds[0].payload?.currentPage, "商店页");
+  assert.equal(secondEnds[0].payload?.previousPage, undefined);
+  h.client.close();
+
+  // Cold restart with the same persistent storage continues sessionSeq at 3.
+  const h2 = harness(t, { now: () => now, storage, autoSessionHeartbeat: false });
+  assert.equal(await h2.client.waitForReady(), true);
+  now += 1_000;
+  page.hide();
+  await h2.client.flush();
+  const thirdEnd = h2.events().find((e) => e.eventType === "session_end");
+  assert.ok(thirdEnd);
+  assert.equal(thirdEnd.payload?.sessionSeq, 3);
+  assert.equal(thirdEnd.payload?.snapshotSeq, 1);
+  h2.client.close();
+});

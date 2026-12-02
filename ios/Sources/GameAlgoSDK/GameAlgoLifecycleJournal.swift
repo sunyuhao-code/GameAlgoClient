@@ -1,8 +1,26 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#endif
 
 /// Thread-safe journal shared with UIKit callbacks, which must persist before
 /// returning rather than waiting for an actor task to receive execution time.
 final class GameAlgoLifecycleJournal: @unchecked Sendable {
+    static let defaultSessionIdleTimeoutMs: Double = 30 * 60 * 1000
+
+    struct ObserveResult: Sendable {
+        let generatedEnd: Bool
+        let shouldRotate: Bool
+    }
+
+    static func monotonicNowMs() -> Double {
+        #if canImport(Darwin)
+        return Double(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1_000_000.0
+        #else
+        return ProcessInfo.processInfo.systemUptime * 1000.0
+        #endif
+    }
+
     private struct Session: Codable {
         var event: GameAlgoEvent
         var startedAt: Date
@@ -16,6 +34,9 @@ final class GameAlgoLifecycleJournal: @unchecked Sendable {
         var durationMs: Double?
         // Optional so journals written before session state tracking remain readable.
         var sessionState: [String: JSONValue]?
+        // Optional so journals written before snapshot/session sequence tracking remain readable.
+        var snapshotSeq: Int?
+        var sessionSeq: Int?
     }
     private struct State: Codable {
         var version = 2
@@ -53,6 +74,8 @@ final class GameAlgoLifecycleJournal: @unchecked Sendable {
     private var sessionForegroundStartMs: Double = 0
     private var pageEnteredForegroundMs: Double = 0
     private var hasTrackedPage = false
+    private var idleTimeoutMs: Double = GameAlgoLifecycleJournal.defaultSessionIdleTimeoutMs
+    private var backgroundEnteredMonotonicMs: Double?
     private var lastSessionEnd: (userId: String, sessionId: String, isDebug: Bool, at: Date)?
 
     init(storage: (any GameAlgoCacheStorage)?, key: String?, queueLimit: Int = 1000) {
@@ -88,23 +111,33 @@ final class GameAlgoLifecycleJournal: @unchecked Sendable {
         dirtyEvents.removeAll(); removedEvents.removeAll()
     }
 
-    func activate(_ template: GameAlgoEvent, startedAt: Date, hasEnd: Bool, foreground initialForeground: Bool?, pending: [GameAlgoEvent]) {
+    func setIdleTimeoutMs(_ timeoutMs: Double) {
+        lock.lock(); defer { lock.unlock() }
+        idleTimeoutMs = (timeoutMs.isFinite && timeoutMs > 0) ? timeoutMs : Self.defaultSessionIdleTimeoutMs
+    }
+
+    func activate(_ template: GameAlgoEvent, startedAt: Date, hasEnd: Bool, foreground initialForeground: Bool?, pending: [GameAlgoEvent], sessionSeq: Int = 1) {
         lock.lock(); defer { lock.unlock() }
         for event in pending { merge(event) }
         if !active, let previous = state.session, previous.open {
             merge(end(previous, reason: "process_restart", at: previous.lastSeen, recovered: true))
         }
+        let safeSessionSeq = max(1, sessionSeq)
         if !active || state.session?.event.sessionId != template.sessionId {
             if let initialForeground { foreground = initialForeground }
             state.session = Session(event: template, startedAt: startedAt, lastSeen: startedAt,
                                     open: foreground, hasEnd: hasEnd, nextEventId: UUID().uuidString,
                                     timestamp: GameAlgoEventBatchUploader.isoTimestamp(startedAt),
-                                    createdLocalAt: GameAlgoEventBatchUploader.localTimestamp(startedAt), durationMs: 0)
+                                    createdLocalAt: GameAlgoEventBatchUploader.localTimestamp(startedAt),
+                                    durationMs: 0, snapshotSeq: 0, sessionSeq: safeSessionSeq)
             sessionForegroundStartMs = foregroundTimeMs.rounded(.down)
             sampleAt = startedAt
             if !active { sampleForeground = foreground }
         } else {
             state.session?.event = template
+            if (state.session?.sessionSeq ?? 0) <= 0 {
+                state.session?.sessionSeq = safeSessionSeq
+            }
             if state.session?.startedAt != startedAt {
                 state.session?.durationMs = 0
                 sessionForegroundStartMs = foregroundTimeMs.rounded(.down)
@@ -116,6 +149,16 @@ final class GameAlgoLifecycleJournal: @unchecked Sendable {
         persist()
     }
 
+    func advanceSnapshotSeq(sessionId: String, minSeq: Int) -> Int {
+        lock.lock(); defer { lock.unlock() }
+        let safeMin = max(1, minSeq)
+        guard state.session?.event.sessionId == sessionId else { return safeMin }
+        let current = max(0, state.session?.snapshotSeq ?? 0)
+        let next = max(current + 1, safeMin)
+        state.session?.snapshotSeq = next
+        return next
+    }
+
     @discardableResult
     func record(_ event: GameAlgoEvent, at date: Date = Date(), persistEvent: Bool = true) -> Bool {
         lock.lock(); defer { lock.unlock() }
@@ -124,6 +167,12 @@ final class GameAlgoLifecycleJournal: @unchecked Sendable {
             markerChanged = state.session?.open == true || state.session?.hasEnd != true
             state.session?.open = false
             state.session?.hasEnd = true
+            if case let .number(rawSeq) = event.payload["snapshotSeq"], rawSeq.isFinite {
+                let recordedSeq = Int(rawSeq.rounded(.down))
+                if recordedSeq > (state.session?.snapshotSeq ?? 0) {
+                    state.session?.snapshotSeq = recordedSeq
+                }
+            }
         }
         let accepted = event.eventType != "session_end" || acceptSessionEnd(event, at: date)
         if persistEvent {
@@ -135,21 +184,42 @@ final class GameAlgoLifecycleJournal: @unchecked Sendable {
 
     @discardableResult
     func observe(foreground next: Bool, at date: Date) -> Bool {
+        observeLifecycle(foreground: next, at: date, monotonicNowMs: date.timeIntervalSince1970 * 1000.0).generatedEnd
+    }
+
+    @discardableResult
+    func observeLifecycle(foreground next: Bool, at date: Date, monotonicNowMs: Double) -> ObserveResult {
         lock.lock(); defer { lock.unlock() }
         sampleLocked(foreground: next, at: date)
         let changed = foreground != next
         foreground = next
-        guard active, var session = state.session else { return false }
+        if changed && !next {
+            backgroundEnteredMonotonicMs = monotonicNowMs
+        }
+        var idleExpired = false
+        if changed && next {
+            if let entered = backgroundEnteredMonotonicMs, idleTimeoutMs > 0 {
+                idleExpired = (monotonicNowMs - entered) >= idleTimeoutMs
+            }
+            backgroundEnteredMonotonicMs = nil
+        }
+        guard active, var session = state.session else {
+            return ObserveResult(generatedEnd: false, shouldRotate: idleExpired)
+        }
         var generatedEnd = false
         session.lastSeen = max(date, session.startedAt)
         session.timestamp = GameAlgoEventBatchUploader.isoTimestamp(session.lastSeen)
         session.createdLocalAt = GameAlgoEventBatchUploader.localTimestamp(session.lastSeen)
         if changed && next {
-            session.open = true
-            session.nextEventId = UUID().uuidString
+            if !idleExpired {
+                session.open = true
+                session.nextEventId = UUID().uuidString
+            }
         } else if changed {
+            let nextSeq = max(0, session.snapshotSeq ?? 0) + 1
             let event = end(session, reason: "background", at: session.lastSeen, recovered: false)
             if acceptSessionEnd(event, at: date) {
+                session.snapshotSeq = nextSeq
                 merge(event)
                 generatedEnd = true
             }
@@ -158,7 +228,7 @@ final class GameAlgoLifecycleJournal: @unchecked Sendable {
         }
         state.session = session
         persist()
-        return generatedEnd
+        return ObserveResult(generatedEnd: generatedEnd, shouldRotate: idleExpired)
     }
 
     // Shared by synchronous UIKit callbacks and actor/manual tracking. Do not
@@ -291,10 +361,15 @@ final class GameAlgoLifecycleJournal: @unchecked Sendable {
         if !recovered, hasTrackedPage, payload["currentPage"] != nil {
             payload["currentPageDurationMs"] = .number(max(0, foregroundTimeMs.rounded(.down) - pageEnteredForegroundMs))
         }
+        let nextSeq = max(0, session.snapshotSeq ?? 0) + 1
         payload["reason"] = .string(reason)
         payload["recovered"] = .bool(recovered)
         payload["endTimeEstimated"] = .bool(recovered)
         payload["sessionDurationMs"] = .number((session.durationMs ?? max(0, session.lastSeen.timeIntervalSince(session.startedAt) * 1000)).rounded(.down))
+        payload["snapshotSeq"] = .number(Double(nextSeq))
+        if let sessSeq = session.sessionSeq, sessSeq >= 1 {
+            payload["sessionSeq"] = .number(Double(sessSeq))
+        }
         event.payload = payload
         return event
     }

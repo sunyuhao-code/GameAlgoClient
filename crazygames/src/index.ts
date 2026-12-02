@@ -150,6 +150,7 @@ export class GamePropelCrazyGamesClient extends GameAlgoRestClient {
   private endSession(reason: string): void {
     if (this.closed) return;
     this.tracker.observeSessionDurationVisibility();
+    this.tracker.recordBackgroundEntered();
     const session = this.tracker.currentSessionId();
     if (this.autoSessionLifecycle && this.endedSessionId !== session && this.tracker.trackSessionEndSnapshot({ reason })) this.endedSessionId = session;
     this.flushInBackground();
@@ -159,8 +160,9 @@ export class GamePropelCrazyGamesClient extends GameAlgoRestClient {
     this.tracker.observeSessionDurationVisibility();
     const hadEnd = this.endedSessionId !== undefined;
     this.endedSessionId = undefined;
+    const rotated = this.autoSessionLifecycle && this.tracker.rotateSessionIfIdle(this.sessionIdleTimeoutMs);
     this.flushInBackground();
-    if (hadEnd && !this.snapshotValue().config) void this.refresh({ forceRefresh: true }).catch(() => undefined);
+    if (rotated || (hadEnd && !this.snapshotValue().config)) void this.refresh({ forceRefresh: true }).catch(() => undefined);
   }
   private flushInBackground(): void {
     if (this.closed) return;

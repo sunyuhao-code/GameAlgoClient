@@ -201,6 +201,9 @@ final class GameAlgoSessionState {
             out.put("currentPage", currentPage);
             out.put("currentPageDurationMs", Math.max(0L, foregroundNowMs - pageEnteredForegroundMs));
         }
+        if (pageTrail.size() >= 2) {
+            out.put("previousPage", pageTrail.get(pageTrail.size() - 2));
+        }
         if (playerPhase != null) {
             out.put("playerPhase", playerPhase);
         }
@@ -277,6 +280,8 @@ final class GameAlgoSessionState {
         Map<String, Object> out = new LinkedHashMap<>();
         String page = normalizePageId(input.get("currentPage"));
         if (page != null) out.put("currentPage", page);
+        String previousPage = normalizePageId(input.get("previousPage"));
+        if (previousPage != null) out.put("previousPage", previousPage);
         Object rawDur = input.get("currentPageDurationMs");
         if (rawDur instanceof Number) {
             double d = ((Number) rawDur).doubleValue();
@@ -285,7 +290,13 @@ final class GameAlgoSessionState {
         String phase = normalizePlayerPhase(input.get("playerPhase"));
         if (phase != null) out.put("playerPhase", phase);
         Object trail = sanitizeStructuredSessionEndField("pageTrail", input.get("pageTrail"));
-        if (trail instanceof List && !((List<?>) trail).isEmpty()) out.put("pageTrail", trail);
+        if (trail instanceof List && !((List<?>) trail).isEmpty()) {
+            out.put("pageTrail", trail);
+            if (!out.containsKey("previousPage") && ((List<?>) trail).size() >= 2) {
+                Object derived = ((List<?>) trail).get(((List<?>) trail).size() - 2);
+                if (derived instanceof String) out.put("previousPage", derived);
+            }
+        }
         Object counters = sanitizeStructuredSessionEndField("sessionCounters", input.get("sessionCounters"));
         if (counters instanceof Map) {
             Map<String, Object> c = (Map<String, Object>) counters;

@@ -2572,8 +2572,11 @@ func _test_session_state_and_exit_page() -> void:
 	if not found_end.is_empty():
 		var p: Dictionary = found_end.get("payload", {})
 		_check(p.get("currentPage", "") == "ad_revive", "Godot session_end carries currentPage")
+		_check(p.get("previousPage", "") == "battle", "Godot session_end carries previousPage")
 		_check(p.get("playerPhase", "") == "monetization", "Godot session_end carries playerPhase")
 		_check(p.get("pageTrail", []) == ["home", "battle", "ad_revive"], "Godot session_end deduplicates pageTrail")
+		_check(int(p.get("snapshotSeq", 0)) == 1, "Godot first session_end snapshotSeq is 1")
+		_check(int(p.get("sessionSeq", 0)) == 1, "Godot first session_end sessionSeq is 1")
 		var custom: Dictionary = p.get("customState", {})
 		_check(custom.size() == 2 and int(custom.get("gold", 0)) == 420 and custom.get("is_vip") == true,
 			"Godot customState filters invalid keys/values")
@@ -2593,8 +2596,25 @@ func _test_session_state_and_exit_page() -> void:
 				latest_end = ev
 	var latest_payload: Dictionary = latest_end.get("payload", {})
 	_check(not latest_payload.has("currentPage") and not latest_payload.has("sessionCounters") \
-			and not latest_payload.has("customState"),
-		"Godot new_session resets page, counters, and customState")
+			and not latest_payload.has("customState") and not latest_payload.has("previousPage"),
+		"Godot new_session resets page, previousPage, counters, and customState")
+	_check(int(latest_payload.get("snapshotSeq", 0)) == 1 and int(latest_payload.get("sessionSeq", 0)) == 2,
+		"Godot new_session resets snapshotSeq and increments sessionSeq")
+
+	# Background idle rotation: short pause does not rotate; >= 30 min rotates and increments sessionSeq
+	var before_idle_session := client.tracker.current_session_id()
+	client._notification(Node.NOTIFICATION_APPLICATION_PAUSED)
+	var paused_at := client._background_paused_ticks_ms
+	_check(not client._check_background_idle_rotation(paused_at + 5 * 60 * 1000),
+		"Godot short background pause does not rotate session")
+	_check(client.tracker.current_session_id() == before_idle_session,
+		"Godot sessionId stays unchanged after short pause")
+	client._notification(Node.NOTIFICATION_APPLICATION_PAUSED)
+	paused_at = client._background_paused_ticks_ms
+	_check(client._check_background_idle_rotation(paused_at + 30 * 60 * 1000),
+		"Godot >= 30 min background pause triggers automatic session rotation")
+	_check(client.tracker.current_session_id() != before_idle_session,
+		"Godot sessionId rotates after 30 min background idle")
 	client.free()
 
 

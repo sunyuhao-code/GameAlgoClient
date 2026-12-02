@@ -49,22 +49,48 @@ final class GameAlgoLifecycleObserver {
                 self.journal.sample(foreground: foreground, at: date)
                 if date.timeIntervalSince(self.lastCheckpoint) >= 10 {
                     self.lastCheckpoint = date
-                    self.journal.observe(foreground: foreground, at: date)
+                    let result = self.journal.observeLifecycle(
+                        foreground: foreground,
+                        at: date,
+                        monotonicNowMs: GameAlgoLifecycleJournal.monotonicNowMs()
+                    )
+                    if foreground && result.shouldRotate {
+                        Task { [weak tracker = self.tracker] in
+                            await tracker?.handleBackgroundIdleRotation()
+                        }
+                    }
                 }
             }
         }
         heartbeat = timer
         RunLoop.main.add(timer, forMode: .common)
-        journal.observe(foreground: UIApplication.shared.applicationState != .background, at: now())
+        _ = journal.observeLifecycle(
+            foreground: UIApplication.shared.applicationState != .background,
+            at: now(),
+            monotonicNowMs: GameAlgoLifecycleJournal.monotonicNowMs()
+        )
     }
 
     private func resume() {
-        journal.observe(foreground: true, at: now())
+        let result = journal.observeLifecycle(
+            foreground: true,
+            at: now(),
+            monotonicNowMs: GameAlgoLifecycleJournal.monotonicNowMs()
+        )
+        if result.shouldRotate {
+            Task { [weak tracker = self.tracker] in
+                await tracker?.handleBackgroundIdleRotation()
+            }
+        }
     }
 
     private func background() {
         // The durable end exists before scheduling any actor or network work.
-        let generatedEnd = journal.observe(foreground: false, at: now())
+        let generatedEnd = journal.observeLifecycle(
+            foreground: false,
+            at: now(),
+            monotonicNowMs: GameAlgoLifecycleJournal.monotonicNowMs()
+        ).generatedEnd
         // App and Scene callbacks may describe the same transition. Keep the
         // active upload instead of cancelling it to start an identical one.
         guard upload == nil || generatedEnd else { return }

@@ -262,6 +262,9 @@ export class GameAlgoSessionStateStore {
       const safeForegroundMs = Number.isFinite(foregroundNowMs) ? Math.max(0, foregroundNowMs) : 0;
       out.currentPageDurationMs = Math.max(0, Math.round(safeForegroundMs - this.pageEnteredForegroundMs));
     }
+    if (this.pageTrail.length >= 2) {
+      out.previousPage = this.pageTrail[this.pageTrail.length - 2];
+    }
     if (this.playerPhase !== undefined) {
       out.playerPhase = this.playerPhase;
     }
@@ -295,6 +298,9 @@ export function sanitizeRestoredSessionStateSnapshot(raw: unknown): GameAlgoSess
   const currentPage = normalizePageId(input.currentPage);
   if (currentPage) out.currentPage = currentPage;
 
+  const previousPage = normalizePageId(input.previousPage);
+  if (previousPage) out.previousPage = previousPage;
+
   if (typeof input.currentPageDurationMs === "number" && Number.isFinite(input.currentPageDurationMs) && input.currentPageDurationMs >= 0) {
     out.currentPageDurationMs = Math.round(input.currentPageDurationMs);
   }
@@ -311,6 +317,9 @@ export function sanitizeRestoredSessionStateSnapshot(raw: unknown): GameAlgoSess
       }
     }
     if (trail.length > 0) out.pageTrail = trail.slice(-MAX_PAGE_TRAIL_LENGTH);
+  }
+  if (!out.previousPage && out.pageTrail && out.pageTrail.length >= 2) {
+    out.previousPage = out.pageTrail[out.pageTrail.length - 2];
   }
 
   if (input.sessionCounters && typeof input.sessionCounters === "object" && !Array.isArray(input.sessionCounters)) {
