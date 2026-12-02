@@ -2602,19 +2602,25 @@ func _test_session_state_and_exit_page() -> void:
 		"Godot new_session resets snapshotSeq and increments sessionSeq")
 
 	# Background idle rotation: short pause does not rotate; >= 30 min rotates and increments sessionSeq
-	var before_idle_session := client.tracker.current_session_id()
+	var before_idle_session: String = String(client.tracker.current_session_id())
 	client._notification(Node.NOTIFICATION_APPLICATION_PAUSED)
-	var paused_at := client._background_paused_ticks_ms
+	var paused_at: int = int(client._background_paused_ticks_ms)
 	_check(not client._check_background_idle_rotation(paused_at + 5 * 60 * 1000),
 		"Godot short background pause does not rotate session")
-	_check(client.tracker.current_session_id() == before_idle_session,
+	_check(String(client.tracker.current_session_id()) == before_idle_session,
 		"Godot sessionId stays unchanged after short pause")
 	client._notification(Node.NOTIFICATION_APPLICATION_PAUSED)
-	paused_at = client._background_paused_ticks_ms
+	paused_at = int(client._background_paused_ticks_ms)
 	_check(client._check_background_idle_rotation(paused_at + 30 * 60 * 1000),
 		"Godot >= 30 min background pause triggers automatic session rotation")
-	_check(client.tracker.current_session_id() != before_idle_session,
+	_check(String(client.tracker.current_session_id()) != before_idle_session,
 		"Godot sessionId rotates after 30 min background idle")
+	_check(int(client._session_seq) == 3,
+		"Godot background idle rotation increments sessionSeq")
+	for _i in 50:
+		if not client._refreshing:
+			break
+		await process_frame
 	client.free()
 
 
