@@ -1393,15 +1393,18 @@ fn advance_enqueued_session_end_seq(session: &mut Session, event: &mut Value) {
         .get("payload")
         .and_then(|p| p.get("snapshotSeq"))
         .and_then(Value::as_u64)
-        .and_then(|v| u32::try_from(v).ok())
-        .unwrap_or(0);
-    let resolved = recorded.max(next_min);
+        .and_then(|v| u32::try_from(v).ok());
+    let resolved = recorded.unwrap_or(0).max(next_min);
     session.snapshot_seq = resolved;
-    if let Some(payload) = event.get_mut("payload").and_then(Value::as_object_mut) {
-        payload.insert("snapshotSeq".to_string(), json!(resolved));
-        if !payload.contains_key("sessionSeq") {
-            if let Some(sess_seq) = session.session_seq.filter(|&v| v >= 1) {
-                payload.insert("sessionSeq".to_string(), json!(sess_seq));
+    // Only adjust snapshotSeq on callers that already participate in snapshotSeq
+    // sequencing; raw enqueued events without snapshotSeq stay untouched.
+    if recorded.is_some() {
+        if let Some(payload) = event.get_mut("payload").and_then(Value::as_object_mut) {
+            payload.insert("snapshotSeq".to_string(), json!(resolved));
+            if !payload.contains_key("sessionSeq") {
+                if let Some(sess_seq) = session.session_seq.filter(|&v| v >= 1) {
+                    payload.insert("sessionSeq".to_string(), json!(sess_seq));
+                }
             }
         }
     }
