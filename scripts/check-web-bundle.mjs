@@ -12,31 +12,25 @@ const output = join(checkRoot, "dist");
 await mkdir(fixture, { recursive: true });
 await writeFile(join(fixture, "index.html"),
   '<html><body><script type="module" src="./main.js"></script></body></html>');
-// Keep both the client and the worker API reachable, as they are in a game.
-// Import the built package entry so its rewritten worker URL is tested too.
 await writeFile(join(fixture, "main.js"), `
-import { GamePropelTapTapH5Client, GamePropelTapTapH5ScriptRuntime } from "@gamepropel/sdk-taptap-h5";
+import { GamePropelTapTapH5Client } from "@gamepropel/sdk-taptap-h5";
 import { GameAlgoWebClient } from "@gamealgo/web";
-globalThis.__gameAlgoBundleProbe = { GamePropelTapTapH5Client, GameAlgoWebClient, GamePropelTapTapH5ScriptRuntime };
+globalThis.__gameAlgoBundleProbe = { GamePropelTapTapH5Client, GameAlgoWebClient };
 `);
 await build({
   configFile: false,
   root: fixture,
   logLevel: "error",
-  worker: { format: "es" },
   build: { outDir: output, emptyOutDir: true, sourcemap: false, minify: true },
 });
 
 const files = await collectFiles(output);
 const wasmFiles = files.filter((file) => file.endsWith(".wasm"));
-assert.equal(wasmFiles.length, 1,
-  `Expected one release-sync WASM asset, got ${wasmFiles.length}: ${wasmFiles.map((file) => basename(file)).join(", ")}`);
-const wasm = await readFile(wasmFiles[0]);
-const releaseSync = await readFile(new URL(import.meta.resolve("@jitl/quickjs-wasmfile-release-sync/wasm")));
-assert.ok(wasm.equals(releaseSync), "Bundled WASM must be the installed release-sync variant");
+assert.equal(wasmFiles.length, 0,
+  `Expected zero WASM assets, got ${wasmFiles.length}: ${wasmFiles.map((file) => basename(file)).join(", ")}`);
 const javascript = await Promise.all(files.filter((file) => file.endsWith(".js")).map((file) => readFile(file, "utf8")));
-assert.ok(javascript.some((source) => source.includes(basename(wasmFiles[0]))),
-  "The release-sync WASM must be referenced by a generated JavaScript chunk");
+assert.ok(javascript.every((source) => !/quickjs-emscripten|new Worker\(|script-worker/.test(source)),
+  "Production H5 bundle must not include QuickJS WASM or Web Worker runtime code");
 
 const assets = await Promise.all(files.map(async (file) => {
   const bytes = await readFile(file);
@@ -44,13 +38,12 @@ const assets = await Promise.all(files.map(async (file) => {
 }));
 const result = {
   wasmFiles: wasmFiles.length,
-  wasmBytes: wasm.length,
   totalBytes: assets.reduce((sum, asset) => sum + asset.bytes, 0),
   totalGzipBytes: assets.reduce((sum, asset) => sum + asset.gzipBytes, 0),
   assets,
 };
 await writeFile(join(checkRoot, "result.json"), JSON.stringify(result, null, 2) + "\n");
-console.log(`Web production bundle passed: release-sync WASM=${result.wasmBytes} bytes, `
+console.log(`Web production bundle passed: zero WASM/Worker assets, `
   + `total=${result.totalBytes} bytes, gzip=${result.totalGzipBytes} bytes`);
 
 async function collectFiles(directory) {

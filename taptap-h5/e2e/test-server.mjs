@@ -1,23 +1,9 @@
-import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 
 import { createServer } from "vite";
 
 const repositoryRoot = resolve(import.meta.dirname, "../..");
 const fixtureRoot = resolve(import.meta.dirname, "fixture");
-const strategyScript = `function execute(input) {
-  return {
-    payload: {
-      adjustment: "keep",
-      difficulty: input.config.difficulty,
-      level: input.state.level ?? input.state.context?.level ?? 0,
-      fetchType: typeof fetch,
-      documentType: typeof document
-    },
-    diagnostics: { worker: true }
-  };
-}`;
-const strategyHash = `sha256:${createHash("sha256").update(strategyScript).digest("hex")}`;
 
 export async function startGameAlgoE2EServer() {
   const configRequests = [];
@@ -43,11 +29,6 @@ export async function startGameAlgoE2EServer() {
       configureServer(server) {
         server.middlewares.use(async (request, response, next) => {
           const url = new URL(request.url ?? "/", "http://gamealgo.test");
-          if (url.pathname === "/v1/scripts/browser-strategy-v1") {
-            response.setHeader("content-type", "text/javascript; charset=utf-8");
-            response.end(strategyScript);
-            return;
-          }
           if (request.method !== "POST") {
             next();
             return;
@@ -66,13 +47,7 @@ export async function startGameAlgoE2EServer() {
                 key: "browser_strategy",
                 experimentId: "experiment-browser",
                 variant: "treatment",
-                config: { difficulty: "hard" },
-                script: {
-                  versionId: "browser-strategy-v1",
-                  name: "browser-strategy.js",
-                  url: "/v1/scripts/browser-strategy-v1",
-                  hash: strategyHash,
-                },
+                config: { adjustment: "keep", difficulty: "hard" },
               }],
               configFiles: [],
             });

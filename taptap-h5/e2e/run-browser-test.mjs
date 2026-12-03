@@ -24,11 +24,7 @@ try {
   assert.deepEqual(first?.execution?.payload, {
     adjustment: "keep",
     difficulty: "hard",
-    level: 7,
-    fetchType: "undefined",
-    documentType: "undefined",
   });
-  assert.equal(first?.execution?.diagnostics?.worker, true);
   assert.equal(first?.ddaDecision?.adjustment, "keep");
   assert.equal(first?.ddaDecision?.isFallback, false);
 
@@ -49,7 +45,7 @@ try {
     utm_source: "taptap",
     utm_campaign: "e2e",
   });
-  console.log("H5 browser E2E passed: QuickJS worker, DDA, IndexedDB identity, lifecycle, events, and URL attribution");
+  console.log("H5 browser E2E passed: parameter experiments, DDA, IndexedDB identity, lifecycle, events, and URL attribution");
 } finally {
   await browser?.close();
   await server.close();

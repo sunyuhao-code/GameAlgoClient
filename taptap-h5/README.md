@@ -452,23 +452,11 @@ storage write finishes before termination. Generated and durably stored events
 retry with their original ID, time and context on the next initialization. The
 SDK does not invent an end event for an exit that supplied no callback.
 
-## Remote strategies and DDA
+## Parameter experiments and DDA
 
-Remote strategy scripts run in a dedicated Web Worker containing an isolated
-QuickJS/WASM runtime. Scripts cannot access the page DOM, cookies, browser
-storage, network APIs, clocks, randomness, dynamic code generation, or host
-objects. Script source, input, output, memory, stack, and execution time are
-bounded; a stuck worker is terminated without blocking the game page.
+`@gamepropel/sdk-taptap-h5` ships with **zero runtime dependencies, no WASM, and no Web Worker**. Config-only parameter experiments work out of the box via `getAssignment(...)`, `executor(...).execute(...)`, and `dda(...)` (which persists its rolling state in the browser store).
 
-The runtime imports `quickjs-emscripten-core` with only
-`@jitl/quickjs-wasmfile-release-sync`, sharing one lazily initialized WASM module.
-It does not include debug or Asyncify variants. Avoid importing the
-`quickjs-emscripten` root or `/variants` entry in integrations: those entries
-can cause bundlers to emit unused WASM assets before tree-shaking.
-
-Config-only strategies and script-backed `executor(...).execute(...)` are both
-supported. `dda(...)` uses the same sandbox and persists its rolling state in
-the browser store.
+Remote strategy scripts are disabled by default to keep bundle size small and avoid Web Worker / WASM / CSP packaging issues across H5 engines (Cocos Creator, Laya, Vite, Webpack, WebViews). If an assignment carries a remote `script` without a custom runtime, `executor(...).execute(...)` rejects with an unsupported-remote-scripts error and `dda(...).decide(...)` falls back cleanly (`isFallback: true`). Advanced integrations that still need remote script execution can pass an explicit `scriptRuntime` implementation in `GamePropelTapTapH5Client.init({ scriptRuntime })`.
 
 ## 读取前台耗时
 
@@ -501,12 +489,10 @@ await gamePropel.syncUrlAttribution({
 `ga_live_*` is a browser client identifier and is visible to end users. Never
 embed a `ga_admin_*` key, persist the raw Client Key, or write it to logs.
 
-The npm package includes the worker entry and declares its QuickJS dependency.
-Use a modern bundler that supports `new Worker(new URL(..., import.meta.url))`,
-such as Vite, webpack, Rollup, Parcel, or an equivalent WebView build pipeline.
-For Vite production builds, configure `worker: { format: "es" }` for the module
-worker. `npm run check:web:pack` checks a minimal production build and asserts
-that it contains exactly one referenced WASM file matching release-sync.
+The npm package has zero runtime dependencies and requires no Web Worker or WASM
+loader configuration in Vite, webpack, Rollup, Parcel, Cocos Creator, or Laya.
+`npm run check:web:pack` verifies that a minimal production bundle contains zero
+WASM or Web Worker assets.
 
 ## Lightweight multiplayer
 
@@ -661,5 +647,5 @@ Run `npm run check:web:multiplayer` for a real two-page Chrome E2E, or see
 `npm run check:web:e2e` runs the packaged SDK in Chrome. On macOS with Xcode
 installed, `npm run check:web:webview` builds a minimal native iOS app and runs
 the same fixture twice inside a real iPhone Simulator `WKWebView`. The WebView
-check covers the QuickJS worker, DDA, IndexedDB identity persistence, session
+check covers parameter experiments, DDA, IndexedDB identity persistence, session
 lifecycle, event upload, and allow-listed URL attribution.

@@ -30,10 +30,6 @@
     "build": "node ../scripts/build-taptap-h5.mjs",
     "prepack": "npm run build && node ../scripts/check-web-package.mjs"
   },
-  "dependencies": {
-    "@jitl/quickjs-wasmfile-release-sync": "^0.32.0",
-    "quickjs-emscripten-core": "^0.32.0"
-  },
   "engines": {
     "node": ">=18"
   },
