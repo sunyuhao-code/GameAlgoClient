@@ -106,9 +106,9 @@ test("fetchConfig sends Protocol v1 headers and caches by ttl", async () => {
       assert.equal(request.url, "https://gamealgo.test/v1/config");
       const body = await request.json() as Record<string, unknown>;
       assert.equal(body.userId, "u1");
-      assert.equal(body.userCreatedAt, "1970-01-01T00:00:01.000Z");
-      assertLocalTimestamp(body.userCreatedLocalAt);
-      assert.equal(body.createdLocalAt, body.userCreatedLocalAt);
+      assert.equal(body.userCreatedAt, undefined);
+      assert.equal(body.userCreatedLocalAt, undefined);
+      assertLocalTimestamp(body.createdLocalAt);
       assert.equal(body.sessionId, client.tracker.currentSessionId());
       assert.equal(body.platform, "maker");
       assert.equal(body.sdkVersion, "1.0.0");
@@ -142,6 +142,7 @@ test("fetchConfig sends Protocol v1 headers and caches by ttl", async () => {
   assert.equal(second.configVersion, "v1");
   assert.equal(calls, 1);
   assert.equal(requests[0].url, "https://gamealgo.test/v1/config");
+  assert.equal((await client.userIdentity("u1")).userCreatedAt, "2026-05-28T10:00:00.000Z");
 });
 
 test("legacy rest input is emitted as the canonical Maker platform", async () => {
@@ -580,10 +581,120 @@ test("constructor backfills createdAt for persisted legacy user id", async () =>
   assert.equal(storage.getItem(`${identityPrefix}:created-local-at`), identity.userCreatedLocalAt);
   assert.equal(storage.getItem("gamealgo_user_id"), undefined);
   assert.equal(configRequest.userId, "legacy-user");
-  assert.equal(configRequest.userCreatedAt, "2026-05-28T10:00:00.000Z");
-  assert.equal(configRequest.userCreatedLocalAt, identity.userCreatedLocalAt);
+  assert.equal(configRequest.userCreatedAt, undefined);
+  assert.equal(configRequest.userCreatedLocalAt, undefined);
   assertLocalTimestamp(configRequest.createdLocalAt);
   client.tracker.close();
+});
+
+test("first-init registration calibrates from serverTime, ignores tampered device clocks, and defers while offline", async () => {
+  const storage = new MapStorage();
+  const configBodies: Array<Record<string, unknown>> = [];
+  let offline = true;
+  let serverTime = "2026-12-03T08:00:00.000Z";
+  const brokenClock = () => Date.parse("2008-01-01T00:00:00.000Z");
+
+  const first = createClient({
+    baseUrl: "https://gamealgo.test",
+    gameKey,
+    storage,
+    eventFlushIntervalMs: 0,
+    now: brokenClock,
+    fetchImpl: async (input, init) => {
+      const request = new Request(input, init);
+      configBodies.push(await request.json() as Record<string, unknown>);
+      if (offline) throw new Error("network unavailable");
+      return jsonResponse({
+        contextId: "ctx-calibrated",
+        gameId: "Mahjong",
+        environment: "live",
+        configVersion: "v1",
+        ttlSeconds: 60,
+        serverTime,
+        experiments: [],
+        configFiles: [],
+      });
+    },
+  });
+
+  // Offline first init does not persist broken device clock as registration time.
+  assert.equal(await first.waitForReady(), false);
+  const offlineIdentity = await first.userIdentity();
+  assert.equal(offlineIdentity.userCreatedAt, "");
+  assert.equal(offlineIdentity.userCreatedLocalAt, "");
+  assert.equal(configBodies[0].userCreatedAt, undefined);
+  assert.equal(configBodies[0].userCreatedLocalAt, undefined);
+
+  const preAdjustParams: Record<string, string> = {};
+  await first.configureAdjustServerCallbackParams((key, value) => { preAdjustParams[key] = value; });
+  assert.equal(preAdjustParams.gamealgo_user_id, offlineIdentity.userId);
+  assert.equal(preAdjustParams.gamealgo_user_created_at, undefined);
+  first.tracker.close();
+
+  // Next launch online calibrates registration from serverTime (not 2008 device clock).
+  offline = false;
+  const second = createClient({
+    baseUrl: "https://gamealgo.test",
+    gameKey,
+    storage,
+    eventFlushIntervalMs: 0,
+    now: brokenClock,
+    fetchImpl: async (input, init) => {
+      const request = new Request(input, init);
+      configBodies.push(await request.json() as Record<string, unknown>);
+      return jsonResponse({
+        contextId: "ctx-calibrated-2",
+        gameId: "Mahjong",
+        environment: "live",
+        configVersion: "v2",
+        ttlSeconds: 60,
+        serverTime,
+        experiments: [],
+        configFiles: [],
+      });
+    },
+  });
+  assert.equal(await second.waitForReady(), true);
+  assert.equal(configBodies[1].userCreatedAt, undefined);
+  const calibrated = await second.userIdentity();
+  assert.equal(calibrated.userId, offlineIdentity.userId);
+  assert.equal(calibrated.userCreatedAt, "2026-12-03T08:00:00.000Z");
+  assertLocalTimestamp(calibrated.userCreatedLocalAt);
+  assert.equal(Date.parse(calibrated.userCreatedLocalAt), Date.parse("2026-12-03T08:00:00.000Z"));
+
+  const postAdjustParams: Record<string, string> = {};
+  await second.configureAdjustServerCallbackParams((key, value) => { postAdjustParams[key] = value; });
+  assert.equal(postAdjustParams.gamealgo_user_created_at, "2026-12-03T08:00:00.000Z");
+  second.tracker.close();
+
+  // Third launch sends persisted calibrated registration and keeps it unchanged.
+  serverTime = "2026-12-04T09:00:00.000Z";
+  const third = createClient({
+    baseUrl: "https://gamealgo.test",
+    gameKey,
+    storage,
+    eventFlushIntervalMs: 0,
+    now: brokenClock,
+    fetchImpl: async (input, init) => {
+      const request = new Request(input, init);
+      configBodies.push(await request.json() as Record<string, unknown>);
+      return jsonResponse({
+        contextId: "ctx-calibrated-3",
+        gameId: "Mahjong",
+        environment: "live",
+        configVersion: "v3",
+        ttlSeconds: 60,
+        serverTime,
+        experiments: [],
+        configFiles: [],
+      });
+    },
+  });
+  assert.equal(await third.waitForReady(), true);
+  assert.equal(configBodies[2].userCreatedAt, "2026-12-03T08:00:00.000Z");
+  assert.equal(configBodies[2].userCreatedLocalAt, calibrated.userCreatedLocalAt);
+  assert.equal((await third.userIdentity()).userCreatedAt, "2026-12-03T08:00:00.000Z");
+  third.tracker.close();
 });
 
 test("configureAdjustServerCallbackParams uses GameAlgo identity", async () => {
@@ -658,7 +769,7 @@ test("setAttribution posts user attribution once until it changes", async () => 
       assert.equal(request.url, "https://gamealgo.test/v1/attribution");
       const body = await request.json() as Record<string, unknown>;
       assert.equal(body.userId, "u1");
-      assert.equal(body.userCreatedAt, "2026-05-28T10:00:00.000Z");
+      assert.equal(body.userCreatedAt, undefined);
       assert.equal(body.platform, "maker");
       assert.equal(body.provider, "adjust");
       assert.equal((body.attribution as Record<string, unknown>).network, "facebook");

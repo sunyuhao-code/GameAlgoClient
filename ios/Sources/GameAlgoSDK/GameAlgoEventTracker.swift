@@ -129,7 +129,10 @@ public actor GameAlgoEventTracker {
             self.sessionSeq = max(1, sessionSeqAllocator?(initialUserId) ?? 1)
             self.sessionSeqAllocated = true
         }
-        self.userCreatedAt = initialIdentity?.userCreatedAt
+        self.userCreatedAt = initialIdentity.flatMap { identity in
+            let trimmed = identity.userCreatedAt.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
         self.platform = initialPlatform
         self.sdkVersion = initialSDKVersion
         self.appVersion = initialAppVersion
@@ -199,7 +202,7 @@ public actor GameAlgoEventTracker {
         if let timezone = clean(timezone) {
             self.timezone = timezone
         }
-        if let userCreatedAt {
+        if let userCreatedAt = clean(userCreatedAt) {
             self.userCreatedAt = userCreatedAt
         }
         if let accountUserId = clean(accountUserId) {

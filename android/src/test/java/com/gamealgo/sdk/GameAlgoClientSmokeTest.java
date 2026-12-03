@@ -28,6 +28,7 @@ public final class GameAlgoClientSmokeTest {
         testConstructorRestoresPersistedSnapshotThenStillRefreshes();
         testConstructorGeneratesAndReusesAnonymousUserId();
         testConstructorBackfillsCreatedAtForPersistedLegacyUserId();
+        testFirstInitRegistrationCalibratesFromServerTime();
         testConfigureAdjustServerCallbackParamsUsesGameAlgoIdentity();
         testUploadEventsFillsDefaults();
         testSetAttributionPostsOnceUntilItChanges();
@@ -168,8 +169,9 @@ public final class GameAlgoClientSmokeTest {
         check("https://gamealgo.test/v1/config".equals(request.getUrl().toString()), "config URL should match Protocol v1");
         Map<String, Object> requestBody = requestBody(request);
         check("u1".equals(requestBody.get("userId")), "config body should include userId");
-        check(requestBody.get("userCreatedAt") instanceof String && ((String) requestBody.get("userCreatedAt")).length() > 0, "config body should include userCreatedAt");
-        check(isLocalTimestamp(requestBody.get("userCreatedLocalAt")), "config body should include userCreatedLocalAt with offset");
+        check(requestBody.get("userCreatedAt") == null, "first-init config body should omit userCreatedAt");
+        check(requestBody.get("userCreatedLocalAt") == null, "first-init config body should omit userCreatedLocalAt");
+        check("2026-05-28T10:00:00.000Z".equals(client.userIdentity().getUserCreatedAt()), "userIdentity should calibrate userCreatedAt from serverTime");
         check(isLocalTimestamp(requestBody.get("createdLocalAt")), "config body should include createdLocalAt with offset");
         check(requestBody.get("sessionId") instanceof String && ((String) requestBody.get("sessionId")).length() > 0, "config body should include sessionId");
         check("android".equals(requestBody.get("platform")), "config body should include platform");
@@ -968,12 +970,72 @@ public final class GameAlgoClientSmokeTest {
 
         client.ready().get();
         check("legacy-user".equals(client.userId()), "legacy user id should be reused");
-        check(cache.getItem("gamealgo_user_created_at") != null && cache.getItem("gamealgo_user_created_at").length() > 0, "legacy user createdAt should be backfilled");
+        check("2026-05-28T10:00:00.000Z".equals(cache.getItem("gamealgo_user_created_at")), "legacy user createdAt should be backfilled from serverTime");
         check(isLocalTimestamp(cache.getItem("gamealgo_user_created_local_at")), "legacy user local createdAt should be backfilled");
         Map<String, Object> requestBody = requestBody(httpClient.requests.get(0));
         check("legacy-user".equals(requestBody.get("userId")), "config should use legacy user id");
-        check(cache.getItem("gamealgo_user_created_at").equals(requestBody.get("userCreatedAt")), "config should include backfilled userCreatedAt");
-        check(cache.getItem("gamealgo_user_created_local_at").equals(requestBody.get("userCreatedLocalAt")), "config should include backfilled userCreatedLocalAt");
+        check(requestBody.get("userCreatedAt") == null, "initial config should omit userCreatedAt until calibrated");
+        check(requestBody.get("userCreatedLocalAt") == null, "initial config should omit userCreatedLocalAt until calibrated");
+    }
+
+    private static void testFirstInitRegistrationCalibratesFromServerTime() throws Exception {
+        MemoryCacheStorage cache = new MemoryCacheStorage();
+        FakeHttpClient failedHttp = new FakeHttpClient();
+        failedHttp.enqueueError(new java.io.IOException("offline"));
+        GameAlgoClient offlineClient = new GameAlgoClient(
+                "ga_live_test_key_0123456789abcdef",
+                "https://gamealgo.test",
+                "1.0.0",
+                null,
+                "android",
+                failedHttp,
+                new FakeScriptRuntime(),
+                cache,
+                "test-cache-server-time",
+                GameAlgoLogger.console(),
+                new GameAlgoFetchConfigRequest(null).experimentIntegrationVersion(1),
+                false
+        );
+        boolean threw = false;
+        try {
+            offlineClient.fetchConfig();
+        } catch (GameAlgoException expected) {
+            threw = true;
+        }
+        check(threw, "offline config fetch should throw");
+        check("".equals(offlineClient.userIdentity().getUserCreatedAt()), "offline first init must not lock device clock");
+        check(cache.getItem("gamealgo_user_created_at") == null, "offline first init must not persist userCreatedAt");
+        Map<String, String> preAdjust = new LinkedHashMap<>();
+        offlineClient.configureAdjustServerCallbackParams(preAdjust::put);
+        check(preAdjust.containsKey("gamealgo_user_id"), "pre-calibration Adjust params should include user id");
+        check(!preAdjust.containsKey("gamealgo_user_created_at"), "pre-calibration Adjust params should omit empty userCreatedAt");
+
+        FakeHttpClient onlineHttp = new FakeHttpClient();
+        onlineHttp.enqueue(jsonResponse(configJson("v1")));
+        onlineHttp.enqueue(jsonResponse(configJson("v2")));
+        GameAlgoClient onlineClient = new GameAlgoClient(
+                "ga_live_test_key_0123456789abcdef",
+                "https://gamealgo.test",
+                "1.0.0",
+                null,
+                "android",
+                onlineHttp,
+                new FakeScriptRuntime(),
+                cache,
+                "test-cache-server-time",
+                GameAlgoLogger.console(),
+                new GameAlgoFetchConfigRequest(null).experimentIntegrationVersion(1),
+                false
+        );
+        onlineClient.fetchConfig();
+        Map<String, Object> firstBody = requestBody(onlineHttp.requests.get(0));
+        check(firstBody.get("userCreatedAt") == null, "first online config should omit userCreatedAt");
+        check("2026-05-28T10:00:00.000Z".equals(onlineClient.userIdentity().getUserCreatedAt()), "online config should calibrate userCreatedAt from serverTime");
+        check("2026-05-28T10:00:00.000Z".equals(cache.getItem("gamealgo_user_created_at")), "calibrated userCreatedAt should be persisted");
+
+        onlineClient.fetchConfig(new GameAlgoFetchConfigRequest(null).experimentIntegrationVersion(1).forceRefresh(true));
+        Map<String, Object> secondBody = requestBody(onlineHttp.requests.get(1));
+        check("2026-05-28T10:00:00.000Z".equals(secondBody.get("userCreatedAt")), "subsequent config should send persisted serverTime registration");
     }
 
     private static void testTrackerQueuesAndFlushesEvents() throws Exception {

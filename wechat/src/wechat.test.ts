@@ -150,6 +150,26 @@ test("OpenID resolution restores the original registration time on another insta
   assert.deepEqual(await client.userIdentity(), { userId: "openid-existing-player", userCreatedAt: "2026-11-20T01:00:00.000Z", userCreatedLocalAt: "2026-11-20T09:00:00.000+08:00" });
 });
 
+test("first-init WeChat config omits userCreatedAt and calibrates from serverTime for both OpenID and anonymous fallback", async t => {
+  const serverTime = "2026-12-03T08:00:00.000Z";
+  const openidFixture = fixture();
+  openidFixture.wx.login = options => options.success({ code: "fresh-openid-code" });
+  openidFixture.setConfig({ contextId: "fresh-openid-ctx", configVersion: "1", ttlSeconds: 60, serverTime, experiments: [], configFiles: [],
+    userIdentity: { userId: "openid-brand-new", source: "wechat_openid" } });
+  const openidClient = new GameAlgoWechatClient(openidFixture.options); t.after(() => openidClient.close());
+  assert.equal(await openidClient.waitForReady(), true);
+  assert.equal(openidFixture.requests[0].body.userCreatedAt, undefined);
+  assert.equal((await openidClient.userIdentity()).userCreatedAt, serverTime);
+
+  const anonFixture = fixture();
+  anonFixture.wx.login = options => options.fail({ errMsg: "login:fail" });
+  anonFixture.setConfig({ contextId: "fresh-anon-ctx", configVersion: "1", ttlSeconds: 60, serverTime, experiments: [], configFiles: [] });
+  const anonClient = new GameAlgoWechatClient(anonFixture.options); t.after(() => anonClient.close());
+  assert.equal(await anonClient.waitForReady(), true);
+  assert.equal(anonFixture.requests[0].body.userCreatedAt, undefined);
+  assert.equal((await anonClient.userIdentity()).userCreatedAt, serverTime);
+});
+
 test("a failed first config never reuses its code or upgrades the persisted candidate", async t => {
   const f = fixture(); let logins = 0;
   f.wx.login = options => { logins++; options.success({ code: "one-time" }); };

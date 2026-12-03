@@ -52,41 +52,62 @@ public final class GameAlgoUserIdentityStore: @unchecked Sendable {
 
         if let explicitUserId = clean(explicitUserId) {
             let existingUserId = clean(userDefaults.string(forKey: userIdKey))
-            let existingCreatedAt = clean(userDefaults.string(forKey: userCreatedAtKey))
-            let existingCreatedLocalAt = clean(userDefaults.string(forKey: userCreatedLocalAtKey))
-            if existingUserId == explicitUserId, let existingCreatedAt {
+            let sameUser = existingUserId == explicitUserId
+            let existingCreatedAt = sameUser ? clean(userDefaults.string(forKey: userCreatedAtKey)) : nil
+            let existingCreatedLocalAt = sameUser ? clean(userDefaults.string(forKey: userCreatedLocalAtKey)) : nil
+            if let existingCreatedAt {
                 let localAt = existingCreatedLocalAt ?? localTimestamp(for: existingCreatedAt, fallback: now)
                 userDefaults.set(localAt, forKey: userCreatedLocalAtKey)
                 return GameAlgoUserIdentity(userId: explicitUserId, userCreatedAt: existingCreatedAt, userCreatedLocalAt: localAt)
             }
 
-            let createdAt = GameAlgoEventBatchUploader.isoTimestamp(now)
-            let createdLocalAt = GameAlgoEventBatchUploader.localTimestamp(now)
             userDefaults.set(explicitUserId, forKey: userIdKey)
-            userDefaults.set(createdAt, forKey: userCreatedAtKey)
-            userDefaults.set(createdLocalAt, forKey: userCreatedLocalAtKey)
-            return GameAlgoUserIdentity(userId: explicitUserId, userCreatedAt: createdAt, userCreatedLocalAt: createdLocalAt)
+            if !sameUser {
+                userDefaults.removeObject(forKey: userCreatedAtKey)
+                userDefaults.removeObject(forKey: userCreatedLocalAtKey)
+            }
+            return GameAlgoUserIdentity(userId: explicitUserId, userCreatedAt: "", userCreatedLocalAt: "")
         }
 
         if let existing = clean(userDefaults.string(forKey: userIdKey)) {
-            let createdAt = clean(userDefaults.string(forKey: userCreatedAtKey)) ?? GameAlgoEventBatchUploader.isoTimestamp(now)
-            let createdLocalAt = clean(userDefaults.string(forKey: userCreatedLocalAtKey)) ?? localTimestamp(for: createdAt, fallback: now)
-            userDefaults.set(createdAt, forKey: userCreatedAtKey)
-            userDefaults.set(createdLocalAt, forKey: userCreatedLocalAtKey)
-            return GameAlgoUserIdentity(
-                userId: existing,
-                userCreatedAt: createdAt,
-                userCreatedLocalAt: createdLocalAt
-            )
+            if let createdAt = clean(userDefaults.string(forKey: userCreatedAtKey)) {
+                let createdLocalAt = clean(userDefaults.string(forKey: userCreatedLocalAtKey)) ?? localTimestamp(for: createdAt, fallback: now)
+                userDefaults.set(createdLocalAt, forKey: userCreatedLocalAtKey)
+                return GameAlgoUserIdentity(
+                    userId: existing,
+                    userCreatedAt: createdAt,
+                    userCreatedLocalAt: createdLocalAt
+                )
+            }
+            return GameAlgoUserIdentity(userId: existing, userCreatedAt: "", userCreatedLocalAt: "")
         }
 
         let newId = UUID().uuidString
-        let createdAt = GameAlgoEventBatchUploader.isoTimestamp(now)
-        let createdLocalAt = GameAlgoEventBatchUploader.localTimestamp(now)
         userDefaults.set(newId, forKey: userIdKey)
-        userDefaults.set(createdAt, forKey: userCreatedAtKey)
-        userDefaults.set(createdLocalAt, forKey: userCreatedLocalAtKey)
-        return GameAlgoUserIdentity(userId: newId, userCreatedAt: createdAt, userCreatedLocalAt: createdLocalAt)
+        return GameAlgoUserIdentity(userId: newId, userCreatedAt: "", userCreatedLocalAt: "")
+    }
+
+    func calibrateRegistration(userId expectedUserId: String, serverTime: String?) -> GameAlgoUserIdentity {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let currentUserId = clean(userDefaults.string(forKey: userIdKey))
+        let existingCreatedAt = clean(userDefaults.string(forKey: userCreatedAtKey))
+        let existingCreatedLocalAt = clean(userDefaults.string(forKey: userCreatedLocalAtKey))
+        if currentUserId != expectedUserId {
+            return GameAlgoUserIdentity(userId: expectedUserId, userCreatedAt: "", userCreatedLocalAt: "")
+        }
+        if let existingCreatedAt {
+            let localAt = existingCreatedLocalAt ?? localTimestamp(for: existingCreatedAt, fallback: Date())
+            return GameAlgoUserIdentity(userId: expectedUserId, userCreatedAt: existingCreatedAt, userCreatedLocalAt: localAt)
+        }
+        guard let cleanServerTime = clean(serverTime), let parsedDate = parseISOTimestamp(cleanServerTime) else {
+            return GameAlgoUserIdentity(userId: expectedUserId, userCreatedAt: "", userCreatedLocalAt: "")
+        }
+        let localAt = GameAlgoEventBatchUploader.localTimestamp(parsedDate)
+        userDefaults.set(cleanServerTime, forKey: userCreatedAtKey)
+        userDefaults.set(localAt, forKey: userCreatedLocalAtKey)
+        return GameAlgoUserIdentity(userId: expectedUserId, userCreatedAt: cleanServerTime, userCreatedLocalAt: localAt)
     }
 
     func firstBoolean(_ value: Bool?, forKey key: String) -> Bool? {
@@ -126,10 +147,19 @@ public final class GameAlgoUserIdentityStore: @unchecked Sendable {
         return trimmed.isEmpty ? nil : trimmed
     }
 
+    private func parseISOTimestamp(_ value: String) -> Date? {
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = fractional.date(from: value) {
+            return date
+        }
+        let wholeSeconds = ISO8601DateFormatter()
+        wholeSeconds.formatOptions = [.withInternetDateTime]
+        return wholeSeconds.date(from: value)
+    }
+
     private func localTimestamp(for utcTimestamp: String, fallback: Date) -> String {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let date = formatter.date(from: utcTimestamp) ?? fallback
+        let date = parseISOTimestamp(utcTimestamp) ?? fallback
         return GameAlgoEventBatchUploader.localTimestamp(date)
     }
 }

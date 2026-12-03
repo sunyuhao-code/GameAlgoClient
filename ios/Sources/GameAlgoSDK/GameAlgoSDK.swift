@@ -295,7 +295,9 @@ public actor GameAlgoSDK {
     public nonisolated func configureAdjustServerCallbackParams(_ setCallbackParam: (_ key: String, _ value: String) -> Void) {
         let identity = userIdentity
         setCallbackParam("gamealgo_user_id", identity.userId)
-        setCallbackParam("gamealgo_user_created_at", identity.userCreatedAt)
+        if !identity.userCreatedAt.isEmpty {
+            setCallbackParam("gamealgo_user_created_at", identity.userCreatedAt)
+        }
     }
 
     public nonisolated func executor(_ key: String) -> GameAlgoExperimentExecutor {
@@ -473,8 +475,8 @@ public actor GameAlgoSDK {
             let requestBody = ConfigRequest(
                 userId: identity.userId,
                 isOldUser: resolvedIsOldUser,
-                userCreatedAt: resolvedUserCreatedAt,
-                userCreatedLocalAt: identity.userCreatedLocalAt,
+                userCreatedAt: Self.clean(resolvedUserCreatedAt),
+                userCreatedLocalAt: Self.clean(identity.userCreatedLocalAt),
                 accountUserId: resolvedAccountUserId,
                 accountUserCreatedAt: resolvedAccountUserCreatedAt,
                 createdLocalAt: GameAlgoEventBatchUploader.localTimestamp(now()),
@@ -498,10 +500,41 @@ public actor GameAlgoSDK {
                     body: encodedRequest
                 )
             )
+            let calibratedIdentity = userIdentityStore.calibrateRegistration(
+                userId: identity.userId,
+                serverTime: response.serverTime
+            )
+            let finalUserCreatedAt = calibratedIdentity.userCreatedAt.isEmpty
+                ? resolvedUserCreatedAt
+                : calibratedIdentity.userCreatedAt
+            if !finalUserCreatedAt.isEmpty && finalUserCreatedAt != resolvedUserCreatedAt {
+                await tracker.identify(
+                    userId: identity.userId,
+                    userCreatedAt: finalUserCreatedAt,
+                    accountUserId: resolvedAccountUserId
+                )
+            }
             await tracker.bindSessionContext(resolvedSessionId, contextId: response.contextId)
             guard resolvedSessionId == (await tracker.currentSessionId()) else { return response }
+            let resolvedCacheKey = finalUserCreatedAt == resolvedUserCreatedAt
+                ? cacheKey
+                : ConfigCacheKey(
+                    userId: identity.userId,
+                    isOldUser: resolvedIsOldUser,
+                    userCreatedAt: finalUserCreatedAt,
+                    accountUserId: resolvedAccountUserId,
+                    accountUserCreatedAt: resolvedAccountUserCreatedAt,
+                    sessionId: resolvedSessionId,
+                    platform: resolvedPlatform,
+                    sdkVersion: resolvedSDKVersion,
+                    appVersion: resolvedAppVersion,
+                    experimentIntegrationVersion: experimentIntegrationVersion,
+                    timezone: resolvedTimezone,
+                    device: resolvedDevice,
+                    isDebug: resolvedIsDebug
+                )
             cachedConfig = CachedConfig(
-                key: cacheKey,
+                key: resolvedCacheKey,
                 value: response,
                 expiresAt: now().addingTimeInterval(TimeInterval(max(response.ttlSeconds, 0)))
             )
@@ -619,7 +652,7 @@ public actor GameAlgoSDK {
 
         let requestBody = AttributionRequest(
             userId: identity.userId,
-            userCreatedAt: Self.clean(attribution.userCreatedAt) ?? identity.userCreatedAt,
+            userCreatedAt: Self.clean(attribution.userCreatedAt) ?? Self.clean(identity.userCreatedAt),
             sessionId: resolvedSessionId,
             contextId: Self.clean(attribution.contextId) ?? snapshotStore.snapshot().config?.contextId,
             platform: platform,
@@ -958,8 +991,8 @@ private struct ConfigCacheKey: Sendable, Equatable {
 private struct ConfigRequest: Encodable {
     let userId: String
     let isOldUser: Bool?
-    let userCreatedAt: String
-    let userCreatedLocalAt: String
+    let userCreatedAt: String?
+    let userCreatedLocalAt: String?
     let accountUserId: String?
     let accountUserCreatedAt: String?
     let createdLocalAt: String
@@ -975,7 +1008,7 @@ private struct ConfigRequest: Encodable {
 
 private struct AttributionRequest: Encodable {
     let userId: String
-    let userCreatedAt: String
+    let userCreatedAt: String?
     let sessionId: String
     let contextId: String?
     let platform: GameAlgoPlatform

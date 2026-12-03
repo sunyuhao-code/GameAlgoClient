@@ -284,7 +284,9 @@ public final class GameAlgoClient {
         }
         GameAlgoUserIdentity identity = userIdentity(null);
         setter.set("gamealgo_user_id", identity.getUserId());
-        setter.set("gamealgo_user_created_at", identity.getUserCreatedAt());
+        if (!isBlank(identity.getUserCreatedAt())) {
+            setter.set("gamealgo_user_created_at", identity.getUserCreatedAt());
+        }
     }
 
     public synchronized GameAlgoConfigResponse fetchConfig() throws GameAlgoException {
@@ -341,8 +343,16 @@ public final class GameAlgoClient {
             Map<String, Object> body = new LinkedHashMap<>();
             body.put("userId", resolvedRequest.getUserId());
             if (isOldUser != null) body.put("isOldUser", isOldUser);
-            body.put("userCreatedAt", resolvedRequest.getUserCreatedAt());
-            body.put("userCreatedLocalAt", userIdentity.getUserCreatedLocalAt());
+            boolean hasExplicitUserCreatedAt = !isBlank(request.getUserCreatedAt());
+            if (!isBlank(resolvedRequest.getUserCreatedAt())) {
+                body.put("userCreatedAt", resolvedRequest.getUserCreatedAt());
+                String createdLocalAt = hasExplicitUserCreatedAt
+                        ? localTimestamp(parseTimestamp(resolvedRequest.getUserCreatedAt(), new Date()))
+                        : userIdentity.getUserCreatedLocalAt();
+                if (!isBlank(createdLocalAt)) {
+                    body.put("userCreatedLocalAt", createdLocalAt);
+                }
+            }
             if (!isBlank(resolvedRequest.getAccountUserId())) {
                 body.put("accountUserId", resolvedRequest.getAccountUserId());
             }
@@ -369,10 +379,35 @@ public final class GameAlgoClient {
                             GameAlgoJson.stringify(body).getBytes(StandardCharsets.UTF_8)
                     )
             );
+            String resolvedUserCreatedAt = resolvedRequest.getUserCreatedAt();
+            if (!hasExplicitUserCreatedAt) {
+                GameAlgoUserIdentity calibrated = calibrateIdentityFromServerTime(resolvedRequest.getUserId(), response.getServerTime());
+                if (calibrated != null && !isBlank(calibrated.getUserCreatedAt())
+                        && !calibrated.getUserCreatedAt().equals(resolvedUserCreatedAt)) {
+                    resolvedUserCreatedAt = calibrated.getUserCreatedAt();
+                    tracker.identify(calibrated.getUserId(), null, resolvedUserCreatedAt, resolvedRequest.getAccountUserId());
+                }
+            }
             tracker.bindSessionContext(sessionId, response.getContextId());
             if (!sessionId.equals(tracker.currentSessionId())) return response;
+            ConfigCacheKey resolvedCacheKey = ConfigCacheKey.equalsNullable(resolvedUserCreatedAt, resolvedRequest.getUserCreatedAt())
+                    ? cacheKey
+                    : new ConfigCacheKey(
+                            resolvedRequest.getUserId(),
+                            resolvedUserCreatedAt,
+                            resolvedRequest.getAccountUserId(),
+                            resolvedRequest.getAccountUserCreatedAt(),
+                            sessionId,
+                            platform,
+                            sdkVersion,
+                            appVersion,
+                            experimentIntegrationVersion,
+                            timezone,
+                            device,
+                            isDebug
+                    );
             cachedConfig = new CachedConfig(
-                    cacheKey,
+                    resolvedCacheKey,
                     response,
                     System.currentTimeMillis() + Math.max(response.getTtlSeconds(), 0) * 1000L
             );
@@ -550,7 +585,12 @@ public final class GameAlgoClient {
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("userId", identity.getUserId());
         String userCreatedAt = clean(attribution.getUserCreatedAt());
-        body.put("userCreatedAt", userCreatedAt == null ? identity.getUserCreatedAt() : userCreatedAt);
+        if (userCreatedAt == null) {
+            userCreatedAt = clean(identity.getUserCreatedAt());
+        }
+        if (userCreatedAt != null) {
+            body.put("userCreatedAt", userCreatedAt);
+        }
         String sessionId = clean(attribution.getSessionId());
         body.put("sessionId", sessionId == null ? tracker.currentSessionId() : sessionId);
         String contextId = clean(attribution.getContextId());
@@ -838,10 +878,14 @@ public final class GameAlgoClient {
 
     private synchronized GameAlgoFetchConfigRequest requestWithResolvedUser(GameAlgoFetchConfigRequest request) throws GameAlgoException {
         GameAlgoUserIdentity identity = userIdentity(request.getUserId());
+        String resolvedUserCreatedAt = clean(request.getUserCreatedAt());
+        if (resolvedUserCreatedAt == null) {
+            resolvedUserCreatedAt = clean(identity.getUserCreatedAt());
+        }
         logUserId(identity.getUserId());
-        tracker.identify(identity.getUserId(), request.getSessionId(), identity.getUserCreatedAt(), request.getAccountUserId());
+        tracker.identify(identity.getUserId(), request.getSessionId(), resolvedUserCreatedAt, request.getAccountUserId());
         GameAlgoFetchConfigRequest resolved = new GameAlgoFetchConfigRequest(identity.getUserId())
-                .userCreatedAt(identity.getUserCreatedAt())
+                .userCreatedAt(resolvedUserCreatedAt)
                 .accountUserId(request.getAccountUserId())
                 .accountUserCreatedAt(request.getAccountUserCreatedAt())
                 .sessionId(request.getSessionId())
@@ -860,33 +904,62 @@ public final class GameAlgoClient {
         return resolved;
     }
 
+    private synchronized GameAlgoUserIdentity calibrateIdentityFromServerTime(String expectedUserId, String serverTime) throws GameAlgoException {
+        if (userIdentity == null || !expectedUserId.equals(userIdentity.getUserId()) || !isBlank(userIdentity.getUserCreatedAt())) {
+            return userIdentity;
+        }
+        String cleanServerTime = clean(serverTime);
+        Date parsed = parseIsoTimestamp(cleanServerTime);
+        if (cleanServerTime == null || parsed == null) {
+            return userIdentity;
+        }
+        String createdLocalAt = localTimestamp(parsed);
+        userIdentity = new GameAlgoUserIdentity(expectedUserId, cleanServerTime, createdLocalAt);
+        if (cacheStorage != null) {
+            cacheStorage.setItem(USER_ID_KEY, expectedUserId);
+            cacheStorage.setItem(USER_CREATED_AT_KEY, cleanServerTime);
+            cacheStorage.setItem(USER_CREATED_LOCAL_AT_KEY, createdLocalAt);
+        }
+        return userIdentity;
+    }
+
     private synchronized GameAlgoUserIdentity userIdentity(String explicitUserId) throws GameAlgoException {
         if (!isBlank(explicitUserId)) {
             if (userIdentity != null && explicitUserId.equals(userIdentity.getUserId())) {
                 return userIdentity;
             }
 
+            boolean sameUser = false;
             String createdAt = null;
             String createdLocalAt = null;
             if (cacheStorage != null) {
                 String existing = cacheStorage.getItem(USER_ID_KEY);
                 if (explicitUserId.equals(existing)) {
-                    createdAt = cacheStorage.getItem(USER_CREATED_AT_KEY);
-                    createdLocalAt = cacheStorage.getItem(USER_CREATED_LOCAL_AT_KEY);
+                    sameUser = true;
+                    createdAt = clean(cacheStorage.getItem(USER_CREATED_AT_KEY));
+                    createdLocalAt = clean(cacheStorage.getItem(USER_CREATED_LOCAL_AT_KEY));
                 }
             }
-            if (isBlank(createdAt)) {
-                createdAt = isoTimestamp(new Date());
-            }
-            if (isBlank(createdLocalAt)) {
-                createdLocalAt = localTimestamp(parseTimestamp(createdAt, new Date()));
+            if (createdAt != null) {
+                if (createdLocalAt == null) {
+                    createdLocalAt = localTimestamp(parseTimestamp(createdAt, new Date()));
+                }
+                userIdentity = new GameAlgoUserIdentity(explicitUserId, createdAt, createdLocalAt);
+                if (cacheStorage != null) {
+                    cacheStorage.setItem(USER_ID_KEY, userIdentity.getUserId());
+                    cacheStorage.setItem(USER_CREATED_AT_KEY, createdAt);
+                    cacheStorage.setItem(USER_CREATED_LOCAL_AT_KEY, createdLocalAt);
+                }
+                return userIdentity;
             }
 
-            userIdentity = new GameAlgoUserIdentity(explicitUserId, createdAt, createdLocalAt);
+            userIdentity = new GameAlgoUserIdentity(explicitUserId, "", "");
             if (cacheStorage != null) {
                 cacheStorage.setItem(USER_ID_KEY, userIdentity.getUserId());
-                cacheStorage.setItem(USER_CREATED_AT_KEY, createdAt);
-                cacheStorage.setItem(USER_CREATED_LOCAL_AT_KEY, createdLocalAt);
+                if (!sameUser) {
+                    cacheStorage.removeItem(USER_CREATED_AT_KEY);
+                    cacheStorage.removeItem(USER_CREATED_LOCAL_AT_KEY);
+                }
             }
             return userIdentity;
         }
@@ -897,28 +970,24 @@ public final class GameAlgoClient {
         if (cacheStorage != null) {
             String existing = cacheStorage.getItem(USER_ID_KEY);
             if (!isBlank(existing)) {
-                String createdAt = cacheStorage.getItem(USER_CREATED_AT_KEY);
-                String createdLocalAt = cacheStorage.getItem(USER_CREATED_LOCAL_AT_KEY);
-                if (isBlank(createdAt)) {
-                    createdAt = isoTimestamp(new Date());
-                    cacheStorage.setItem(USER_CREATED_AT_KEY, createdAt);
+                String createdAt = clean(cacheStorage.getItem(USER_CREATED_AT_KEY));
+                if (createdAt != null) {
+                    String createdLocalAt = clean(cacheStorage.getItem(USER_CREATED_LOCAL_AT_KEY));
+                    if (createdLocalAt == null) {
+                        createdLocalAt = localTimestamp(parseTimestamp(createdAt, new Date()));
+                        cacheStorage.setItem(USER_CREATED_LOCAL_AT_KEY, createdLocalAt);
+                    }
+                    userIdentity = new GameAlgoUserIdentity(existing, createdAt, createdLocalAt);
+                    return userIdentity;
                 }
-                if (isBlank(createdLocalAt)) {
-                    createdLocalAt = localTimestamp(parseTimestamp(createdAt, new Date()));
-                    cacheStorage.setItem(USER_CREATED_LOCAL_AT_KEY, createdLocalAt);
-                }
-                userIdentity = new GameAlgoUserIdentity(existing, createdAt, createdLocalAt);
+                userIdentity = new GameAlgoUserIdentity(existing, "", "");
                 return userIdentity;
             }
         }
 
-        String createdAt = isoTimestamp(new Date());
-        String createdLocalAt = localTimestamp(new Date());
-        userIdentity = new GameAlgoUserIdentity(java.util.UUID.randomUUID().toString(), createdAt, createdLocalAt);
+        userIdentity = new GameAlgoUserIdentity(java.util.UUID.randomUUID().toString(), "", "");
         if (cacheStorage != null) {
             cacheStorage.setItem(USER_ID_KEY, userIdentity.getUserId());
-            cacheStorage.setItem(USER_CREATED_AT_KEY, createdAt);
-            cacheStorage.setItem(USER_CREATED_LOCAL_AT_KEY, createdLocalAt);
         }
         return userIdentity;
     }
@@ -1278,14 +1347,23 @@ public final class GameAlgoClient {
         return formatter.format(date);
     }
 
-    private static Date parseTimestamp(String value, Date fallback) {
-        if (isBlank(value)) return fallback;
-        try {
-            SimpleDateFormat formatter = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSX", Locale.US);
-            return formatter.parse(value);
-        } catch (Exception ignored) {
-            return fallback;
+    private static Date parseIsoTimestamp(String value) {
+        if (isBlank(value)) return null;
+        for (String pattern : new String[] { "yyyy-MM-dd'T'HH:mm:ss.SSSX", "yyyy-MM-dd'T'HH:mm:ssX" }) {
+            try {
+                SimpleDateFormat formatter = new SimpleDateFormat(pattern, Locale.US);
+                formatter.setLenient(false);
+                return formatter.parse(value);
+            } catch (Exception ignored) {
+                // Try the next supported ISO-8601 shape.
+            }
         }
+        return null;
+    }
+
+    private static Date parseTimestamp(String value, Date fallback) {
+        Date parsed = parseIsoTimestamp(value);
+        return parsed == null ? fallback : parsed;
     }
 
     private static String trimTrailingSlash(String value) {
@@ -1409,10 +1487,7 @@ public final class GameAlgoClient {
             String existing = storage.getItem(USER_ID_KEY);
             if (!isBlank(existing)) return existing;
             String generated = java.util.UUID.randomUUID().toString();
-            Date now = new Date();
             storage.setItem(USER_ID_KEY, generated);
-            storage.setItem(USER_CREATED_AT_KEY, isoTimestamp(now));
-            storage.setItem(USER_CREATED_LOCAL_AT_KEY, localTimestamp(now));
             return generated;
         } catch (GameAlgoException error) {
             throw new IllegalStateException("Unable to initialize GameAlgo user identity", error);

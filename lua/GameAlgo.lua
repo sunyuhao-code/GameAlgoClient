@@ -503,11 +503,16 @@ local function ensureIdentity(explicitUserId, explicitUserCreatedAt, explicitUse
     if explicitUserCreatedAt and explicitUserCreatedAt ~= "" then
         utc, localTime = tostring(explicitUserCreatedAt), nil
     end
-    state_.userCreatedAt = utc or isoNow()
-    state_.userCreatedLocalAt = explicitUserCreatedLocalAt and explicitUserCreatedLocalAt ~= "" and tostring(explicitUserCreatedLocalAt)
-        or localTime or localIsoFromUtc(state_.userCreatedAt) or localIsoNow()
-    if saved.utc ~= state_.userCreatedAt or saved.localTime ~= state_.userCreatedLocalAt then
-        storageSet(key, { utc = state_.userCreatedAt, localTime = state_.userCreatedLocalAt })
+    if utc and utc ~= "" then
+        state_.userCreatedAt = utc
+        state_.userCreatedLocalAt = explicitUserCreatedLocalAt and explicitUserCreatedLocalAt ~= "" and tostring(explicitUserCreatedLocalAt)
+            or localTime or localIsoFromUtc(state_.userCreatedAt) or localIsoNow()
+        if saved.utc ~= state_.userCreatedAt or saved.localTime ~= state_.userCreatedLocalAt then
+            storageSet(key, { utc = state_.userCreatedAt, localTime = state_.userCreatedLocalAt })
+        end
+    else
+        state_.userCreatedAt = nil
+        state_.userCreatedLocalAt = nil
     end
     storageSet(identityStorageKey("last_user_id"), state_.userId)
     syncOldUserClassification()
@@ -516,6 +521,18 @@ local function ensureIdentity(explicitUserId, explicitUserCreatedAt, explicitUse
     local prevSeq = (savedSeq and savedSeq >= 1 and math.floor(savedSeq) == savedSeq) and savedSeq or 0
     state_.sessionSeq = prevSeq + 1
     storageSet(seqKey, state_.sessionSeq)
+end
+
+local function calibrateRegistrationFromServerTime(serverTime)
+    if state_.userCreatedAt and state_.userCreatedAt ~= "" then return end
+    if type(serverTime) ~= "string" or serverTime == "" then return end
+    if not epochMsFromIso(serverTime) then return end
+    state_.userCreatedAt = serverTime
+    state_.userCreatedLocalAt = localIsoFromUtc(serverTime) or localIsoNow()
+    storageSet(userStorageNamespace() .. ":registration", {
+        utc = state_.userCreatedAt,
+        localTime = state_.userCreatedLocalAt,
+    })
 end
 
 local function ensureAccountIdentity(explicitAccountUserId, explicitCreatedAt)
@@ -2741,6 +2758,9 @@ performConfigFetchAttempt = function()
             return
         end
         local contextId = config.contextId
+        if requestBody.userId == state_.userId then
+            calibrateRegistrationFromServerTime(config.serverTime)
+        end
         config.experiments = configReferences(config.experiments, "key")
         config.configFiles = configReferences(config.configFiles, "name")
         owner.contextId = contextId
@@ -2853,7 +2873,14 @@ end
 
 beginNextConfigFetch = function()
     if state_.configFetchInFlight or #state_.configFetchBodies == 0 then return end
-    state_.configFetchBody = table.remove(state_.configFetchBodies, 1)
+    local nextRequest = table.remove(state_.configFetchBodies, 1)
+    if nextRequest.body and nextRequest.body.userCreatedAt == nil
+        and nextRequest.body.userId == state_.userId
+        and state_.userCreatedAt ~= nil then
+        nextRequest.body.userCreatedAt = state_.userCreatedAt
+        nextRequest.body.userCreatedLocalAt = state_.userCreatedLocalAt
+    end
+    state_.configFetchBody = nextRequest
     state_.configFetchInFlight = true
     state_.configFetchAttempt = 0
     performConfigFetchAttempt()
