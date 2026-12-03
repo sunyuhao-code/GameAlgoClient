@@ -2,20 +2,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { GameAlgoBrowserStorage, GameAlgoWebClient } from "./index.ts";
-import { runQuickJSSandbox } from "./quickjs-sandbox.ts";
-
-const SCRIPT_INPUT = {
-  state: { level: 3 },
-  config: { difficulty: "hard" },
-  meta: {
-    gameId: "web-game",
-    userId: "web-user",
-    environment: "live" as const,
-    strategy: "difficulty",
-    experimentId: "experiment-1",
-    variant: "treatment",
-  },
-};
 
 test("H5 client always reports the web platform and flushes events", async () => {
   const requests: Array<{ url: string; body: Record<string, unknown>; keepalive: boolean }> = [];
@@ -220,105 +206,125 @@ test("H5 event batches stay within the keepalive byte budget", async () => {
   client.close();
 });
 
-// A strategy script runs before its input is frozen, so it can replace any
-// global the freeze relies on. Mirrors deep_freeze_survives_tampered_intrinsics
-// in runtime/rust/src/lib.rs.
-test("H5 QuickJS sandbox freezes input against tampered intrinsics", async () => {
-  const tampering = [
-    "Object.freeze = function (value) { return value; };",
-    "Object.keys = function () { return []; };",
-    "Array.prototype[Symbol.iterator] = function* () {};",
-    "globalThis.Set = function () { throw new Error('denied'); };",
-  ];
-  for (const prologue of [...tampering, tampering.join("")]) {
-    const output = await runQuickJSSandbox(
-      "execute",
-      `${prologue} function execute(input) {
-        try { input.state.level = 99; } catch (error) {}
-        return { payload: { level: input.state.level, frozen: Object.isFrozen(input.state) }, diagnostics: {} };
-      }`,
-      SCRIPT_INPUT,
+test("H5 client supports parameter experiments without QuickJS and rejects remote scripts by default", async () => {
+  const { createHash } = await import("node:crypto");
+  const scriptSource = `function execute(input) { return { payload: { level: input.state.level }, diagnostics: {} }; }`;
+  const scriptHash = `sha256:${createHash("sha256").update(scriptSource).digest("hex")}`;
+  const fetchImpl: typeof fetch = async (input) => {
+    const url = String(input);
+    if (url.endsWith("/v1/config")) {
+      return Response.json({
+        contextId: "ctx-web-experiments",
+        gameId: "web-game",
+        environment: "live",
+        configVersion: "1",
+        ttlSeconds: 60,
+        serverTime: "2026-09-16T00:00:00.000Z",
+        experiments: [
+          {
+            key: "difficulty_param",
+            experimentId: "exp-param",
+            variant: "treatment",
+            config: { adjustment: "keep", difficulty: "hard" },
+          },
+          {
+            key: "remote_script",
+            experimentId: "exp-script",
+            variant: "treatment",
+            config: { difficulty: "hard" },
+            script: {
+              versionId: "v1",
+              name: "remote.js",
+              url: "/v1/scripts/remote",
+              hash: scriptHash,
+            },
+          },
+        ],
+        configFiles: [],
+      });
+    }
+    if (url.endsWith("/v1/scripts/remote")) return new Response(scriptSource);
+    return Response.json({ ok: true, accepted: 1 });
+  };
+  const client = new GameAlgoWebClient({
+    baseUrl: "https://gamealgo.example.com",
+    gameKey: "ga_live_test",
+    userId: "web-experiment-user",
+    experimentIntegrationVersion: 1,
+    fetchImpl,
+    autoLifecycle: false,
+    preloadConfigFiles: true,
+  });
+  try {
+    assert.equal(await client.waitForReady(), true);
+    const paramExecution = await client.executor("difficulty_param").execute({ level: 3 });
+    assert.deepEqual(paramExecution?.payload, { adjustment: "keep", difficulty: "hard" });
+    const ddaDecision = await client.dda("difficulty_param").decide({ level: 3 });
+    assert.equal(ddaDecision.adjustment, "keep");
+    assert.equal(ddaDecision.isFallback, false);
+
+    await assert.rejects(
+      client.executor("remote_script").execute({ level: 3 }),
+      /TapTap H5 SDK .* does not support remote scripts/,
     );
-    assert.deepEqual(
-      (output as { payload: unknown }).payload,
-      { level: 3, frozen: true },
-      `input stayed mutable after: ${prologue}`,
-    );
+    const scriptDda = await client.dda("remote_script").decide({ level: 3 });
+    assert.equal(scriptDda.isFallback, true);
+  } finally {
+    client.close();
   }
 });
 
-test("H5 QuickJS sandbox leaves no enumerable globals behind", async () => {
-  const output = await runQuickJSSandbox(
-    "execute",
-    `function execute() {
-      return { payload: { globals: Object.keys(globalThis), performance: typeof performance }, diagnostics: {} };
-    }`,
-    SCRIPT_INPUT,
-  );
-  assert.deepEqual((output as { payload: unknown }).payload, {
-    globals: ["execute"],
-    performance: "undefined",
-  });
-});
-
-test("H5 QuickJS sandbox executes strategies without browser host access", async () => {
-  const output = await runQuickJSSandbox(
-    "execute",
-    `function execute(input) {
-      return {
-        payload: {
-          level: input.state.level,
-          difficulty: input.config.difficulty,
-          fetchType: typeof fetch,
-          documentType: typeof document,
-          randomType: typeof Math.random
-        },
-        diagnostics: { isolated: true }
-      };
-    }`,
-    SCRIPT_INPUT,
-  );
-  assert.deepEqual(output, {
-    payload: {
-      level: 3,
-      difficulty: "hard",
-      fetchType: "undefined",
-      documentType: "undefined",
-      randomType: "undefined",
-    },
-    diagnostics: { isolated: true },
-  });
-});
-
-test("H5 QuickJS sandbox blocks dynamic code generation and infinite loops", async () => {
-  await assert.rejects(
-    runQuickJSSandbox(
-      "execute",
-      `function execute() {
-        return { payload: (function() {}).constructor("return 7")(), diagnostics: {} };
-      }`,
-      SCRIPT_INPUT,
-    ),
-    /not a function|undefined|execution failed/i,
-  );
-
-  await assert.rejects(
-    runQuickJSSandbox(
-      "execute",
-      "function execute() { while (true) {} }",
-      SCRIPT_INPUT,
-      {
-        scriptBytes: 10 * 1024 * 1024,
-        inputBytes: 256 * 1024,
-        outputBytes: 256 * 1024,
-        memoryBytes: 64 * 1024 * 1024,
-        stackBytes: 512 * 1024,
-        timeoutMs: 50,
-        interruptPolls: 5_000,
+test("H5 client allows opting into a custom scriptRuntime", async () => {
+  const { createHash } = await import("node:crypto");
+  const scriptSource = "function execute() { return { payload: { custom: true } }; }";
+  const scriptHash = `sha256:${createHash("sha256").update(scriptSource).digest("hex")}`;
+  let executedInput: unknown;
+  const fetchImpl: typeof fetch = async (input) => {
+    const url = String(input);
+    if (url.endsWith("/v1/config")) {
+      return Response.json({
+        contextId: "ctx-web-custom-runtime",
+        gameId: "web-game",
+        environment: "live",
+        configVersion: "1",
+        ttlSeconds: 60,
+        serverTime: "2026-09-16T00:00:00.000Z",
+        experiments: [{
+          key: "custom_script",
+          experimentId: "exp-custom",
+          variant: "treatment",
+          config: { difficulty: "hard" },
+          script: { versionId: "v1", name: "custom.js", url: "/v1/scripts/custom", hash: scriptHash },
+        }],
+        configFiles: [],
+      });
+    }
+    if (url.endsWith("/v1/scripts/custom")) return new Response(scriptSource);
+    return Response.json({ ok: true, accepted: 1 });
+  };
+  const client = new GameAlgoWebClient({
+    baseUrl: "https://gamealgo.example.com",
+    gameKey: "ga_live_test",
+    userId: "web-custom-runtime-user",
+    experimentIntegrationVersion: 1,
+    fetchImpl,
+    autoLifecycle: false,
+    preloadConfigFiles: true,
+    scriptRuntime: {
+      async execute(_script, input) {
+        executedInput = input;
+        return { payload: { custom: true, level: (input.state as { level: number }).level }, diagnostics: {} };
       },
-    ),
-    /resource limit|interrupted/i,
-  );
+    },
+  });
+  try {
+    assert.equal(await client.waitForReady(), true);
+    const execution = await client.executor("custom_script").execute({ level: 9 });
+    assert.deepEqual(execution?.payload, { custom: true, level: 9 });
+    assert.ok(executedInput);
+  } finally {
+    client.close();
+  }
 });
 
 test("H5 URL attribution uploads only allow-listed campaign fields", async () => {

@@ -37,10 +37,8 @@
     "yaml": "^2.8.1"
   },
   "devDependencies": {
-    "@jitl/quickjs-wasmfile-release-sync": "^0.32.0",
     "@types/node": "^24.3.0",
     "playwright-core": "^1.63.0",
-    "quickjs-emscripten-core": "^0.32.0",
     "typescript": "^5.9.3",
     "vite": "^8.3.0"
   },

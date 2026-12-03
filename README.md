@@ -112,7 +112,7 @@ Protocol v1 有五份客户端实现，都在本仓库：iOS / Android / Web / L
 
 Godot SDK 是 GDScript，进不了 Node 和 Swift 的测试套件，所以它的协议常量由 `rest-api/src/godot-sdk-drift.test.ts` 直接读源码校验，`npm run check` 就会跑，不需要装 Godot。GDScript 自身的契约测试用 `npm run check:godot`。
 
-策略脚本运行时只有一份实现：`runtime/rust/`（rquickjs）。iOS 和 Android 走它的 C ABI，Godot 走 `runtime/godot/`（gdext 绑定，同一个 crate），Web 走 quickjs-emscripten 加载同一套语义。沙箱预算和 prelude 因此不存在需要人工对齐的副本：
+策略脚本运行时只有一份实现：`runtime/rust/`（rquickjs）。iOS 和 Android 走它的 C ABI，Godot 走 `runtime/godot/`（gdext 绑定，同一个 crate），H5 小游戏包（TapTap H5 / 微信 / 抖音 / CrazyGames）默认不内置 QuickJS WASM，只做参数实验与本地默认值（TapTap H5 可选通过 `scriptRuntime` 参数自行注入运行时）。沙箱预算和 prelude 因此不存在需要人工对齐的副本：
 
 | | 值 |
 | --- | --- |

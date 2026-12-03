@@ -62,7 +62,7 @@ try {
     utm_source: "taptap",
     utm_campaign: "e2e",
   });
-  console.log(`H5 iOS WKWebView E2E passed on ${device.name}: QuickJS worker, DDA, IndexedDB identity, lifecycle, events, and URL attribution`);
+  console.log(`H5 iOS WKWebView E2E passed on ${device.name}: parameter experiments, DDA, IndexedDB identity, lifecycle, events, and URL attribution`);
 } finally {
   await run("xcrun", ["simctl", "terminate", device.udid, bundleId], { allowFailure: true });
   await server.close();
@@ -78,11 +78,7 @@ function assertResult(result) {
   assert.deepEqual(result?.execution?.payload, {
     adjustment: "keep",
     difficulty: "hard",
-    level: 7,
-    fetchType: "undefined",
-    documentType: "undefined",
   });
-  assert.equal(result?.execution?.diagnostics?.worker, true);
   assert.equal(result?.ddaDecision?.adjustment, "keep");
   assert.equal(result?.ddaDecision?.isFallback, false);
 }

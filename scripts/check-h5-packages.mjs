@@ -18,6 +18,10 @@ try {
     // npm 12 keys JSON results by package name; npm 11 returns an array.
     const [packed] = Array.isArray(result) ? result : Object.values(result);
     dependencies[packed.name] = `file:${join(directory, packed.filename)}`;
+    if (name === "taptap-h5") {
+      assert.ok(packed.files.every(({ path }) => !/\.(?:wasm|node)$|quickjs|script-worker|script-runtime|rust-script-runtime/.test(path)),
+        "The TapTap H5 package must not contain WASM or QuickJS worker runtime files");
+    }
     if (name === "web") {
       assert.ok(packed.unpackedSize < 16 * 1024, "The compatibility package must not contain a second SDK runtime");
       assert.ok(packed.files.every(({ path }) => !path.startsWith("dist/")));

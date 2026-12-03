@@ -11,7 +11,6 @@ import type {
   UserAttributionResponse,
 } from "../../rest-api/src/types.ts";
 import { GameAlgoBrowserStorage, type GameAlgoBrowserStorageOptions } from "./browser-storage.ts";
-import { GameAlgoWebScriptRuntime } from "./script-runtime.ts";
 import { GameAlgoMatchmakingClient } from "./multiplayer.ts";
 import { RewardVideoManager } from "../../rest-api/src/reward-video-manager.ts";
 import type { RewardVideoHost } from "../../rest-api/src/reward-video-ad.ts";
@@ -78,7 +77,7 @@ export type GameAlgoWebUrlAttributionOptions = {
 
 export type GameAlgoWebClientOptions = Omit<
   GameAlgoRestClientOptions,
-  "fetchImpl" | "platform" | "scriptRuntime" | "scriptRuntimeBinaryPath" | "storage" | "sdkVersion"
+  "fetchImpl" | "platform" | "scriptRuntimeBinaryPath" | "storage" | "sdkVersion"
 > & {
   fetchImpl?: typeof fetch;
   sdkVersion?: string;
@@ -88,8 +87,6 @@ export type GameAlgoWebClientOptions = Omit<
   autoSessionLifecycle?: boolean;
   autoSessionHeartbeat?: boolean;
   autoUrlAttribution?: boolean | GameAlgoWebUrlAttributionOptions;
-  scriptPrepareTimeoutMs?: number;
-  scriptExecutionTimeoutMs?: number;
   multiplayerControllerUrl?: string;
 };
 
@@ -97,7 +94,6 @@ export type GameAlgoWebClientOptions = Omit<
 export class GameAlgoWebClient extends GameAlgoRestClient {
   private readonly lifecycleTarget?: Pick<Window, "addEventListener" | "removeEventListener">;
   private readonly documentTarget?: Pick<Document, "addEventListener" | "removeEventListener" | "visibilityState">;
-  private readonly webScriptRuntime: GameAlgoWebScriptRuntime;
   private readonly deviceOverrides: Record<string, JsonValue>;
   private readonly onVisibilityChange: () => void;
   private readonly onPageHide: () => void;
@@ -142,15 +138,19 @@ export class GameAlgoWebClient extends GameAlgoRestClient {
         ? fetchWithDeadline(browserFetch, input, request, isConfig ? 12_000 : 15_000, isConfig)
         : browserFetch(input, request);
     };
-    const scriptRuntime = new GameAlgoWebScriptRuntime({
-      prepareTimeoutMs: options.scriptPrepareTimeoutMs,
-      executionTimeoutMs: options.scriptExecutionTimeoutMs,
-    });
+    const sdkVersion = options.sdkVersion ?? GAMEALGO_WEB_SDK_VERSION;
+    const scriptRuntime = options.scriptRuntime ?? {
+      execute() {
+        throw new Error(
+          `TapTap H5 SDK ${sdkVersion} does not support remote scripts; use parameter experiments or local defaults`,
+        );
+      },
+    };
 
     super({
       ...options,
       platform: "web",
-      sdkVersion: options.sdkVersion ?? GAMEALGO_WEB_SDK_VERSION,
+      sdkVersion,
       storage,
       fetchImpl,
       scriptRuntime,
@@ -166,7 +166,6 @@ export class GameAlgoWebClient extends GameAlgoRestClient {
       device: withoutRuntimeIdentity(options.device),
     });
 
-    this.webScriptRuntime = scriptRuntime;
     this.webLogger = typeof options.logger === "function" ? options.logger : undefined;
     this.rewardVideos = new RewardVideoManager({
       host: () => (globalThis as { tap?: RewardVideoHost }).tap,
@@ -489,7 +488,6 @@ export class GameAlgoWebClient extends GameAlgoRestClient {
     // Closed guards also make retained callbacks inert in those hosts.
     try { if (this.tapHideAttached) this.tapLifecycle?.offHide?.(this.onTapHide); } catch { /* Host API is optional. */ }
     try { if (this.tapShowAttached) this.tapLifecycle?.offShow?.(this.onPageShow); } catch { /* Host API is optional. */ }
-    this.webScriptRuntime.close();
     this.tracker.close();
   }
 
@@ -732,7 +730,6 @@ function requestBodyBytes(body: BodyInit | null | undefined): number {
 }
 
 export { GameAlgoBrowserStorage } from "./browser-storage.ts";
-export { GameAlgoWebScriptRuntime } from "./script-runtime.ts";
 export { defineMultiplayerProtocol } from "./multiplayer-protocol.ts";
 export {
   connectRoom,
@@ -744,7 +741,6 @@ export {
   MultiplayerRoom,
 } from "./multiplayer.ts";
 export type { GameAlgoBrowserStorageOptions } from "./browser-storage.ts";
-export type { GameAlgoWebScriptRuntimeOptions } from "./script-runtime.ts";
 export type { MultiplayerFieldSchema, MultiplayerPrimitive, MultiplayerProtocol, MultiplayerProtocolDefinition, MultiplayerStructSchema } from "./multiplayer-protocol.ts";
 export type {
   ConnectRoomOptions,
@@ -771,6 +767,8 @@ export type {
   FetchConfigOptions,
   GameAlgoExecutionResult,
   GameAlgoPlayerPhase,
+  GameAlgoScriptInput,
+  GameAlgoScriptRuntime,
   GameAlgoSessionCounters,
   GameAlgoSessionStatePatch,
   GameAlgoSessionStateSnapshot,
@@ -792,7 +790,6 @@ export const GAMEALGO_TAPTAP_H5_SDK_VERSION = GAMEALGO_WEB_SDK_VERSION;
 /** GamePropel is the current brand; aliases preserve one runtime and storage namespace. */
 export { GameAlgoWebClient as GamePropelTapTapH5Client };
 export { GameAlgoBrowserStorage as GamePropelBrowserStorage } from "./browser-storage.ts";
-export { GameAlgoWebScriptRuntime as GamePropelTapTapH5ScriptRuntime } from "./script-runtime.ts";
 export type GamePropelTapTapH5ClientOptions = GameAlgoWebClientOptions;
 export type GamePropelTapTapH5UrlAttributionOptions = GameAlgoWebUrlAttributionOptions;
 export const initGamePropelTapTapH5 = initGameAlgoWeb;

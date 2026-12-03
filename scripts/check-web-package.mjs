@@ -13,20 +13,37 @@ if (packageJson.name !== "@gamepropel/sdk-taptap-h5"
   || compatibilityPackage.dependencies?.[packageJson.name] !== packageJson.version) {
   throw new Error("TapTap H5 and legacy Web packages must publish matching, pinned versions");
 }
+if (packageJson.dependencies && Object.keys(packageJson.dependencies).length > 0) {
+  throw new Error(`TapTap H5 package must have zero runtime dependencies, got: ${Object.keys(packageJson.dependencies).join(", ")}`);
+}
 if (sdk.GameAlgoTapTapH5Client !== sdk.GameAlgoWebClient
   || sdk.GamePropelTapTapH5Client !== sdk.GameAlgoWebClient
   || sdk.GamePropelBrowserStorage !== sdk.GameAlgoBrowserStorage
-  || sdk.GamePropelTapTapH5ScriptRuntime !== sdk.GameAlgoWebScriptRuntime
   || sdk.initGamePropelTapTapH5 !== sdk.initGameAlgoWeb
   || sdk.GAMEPROPEL_TAPTAP_H5_SDK_VERSION !== sdk.GAMEALGO_WEB_SDK_VERSION
   || sdk.GAMEALGO_TAPTAP_H5_SDK_VERSION !== sdk.GAMEALGO_WEB_SDK_VERSION) {
   throw new Error("TapTap H5 and legacy Web exports must share one implementation");
+}
+if ("GameAlgoWebScriptRuntime" in sdk || "GamePropelTapTapH5ScriptRuntime" in sdk) {
+  throw new Error("TapTap H5 package must not export the removed QuickJS worker runtime");
 }
 
 if (sdk.GAMEALGO_WEB_SDK_VERSION !== packageJson.version) {
   throw new Error(
     `Web SDK version mismatch: package=${packageJson.version}, runtime=${sdk.GAMEALGO_WEB_SDK_VERSION}`,
   );
+}
+
+const builtJsFiles = await collectFiles(resolve(root, "taptap-h5/dist"), (name) => name.endsWith(".js"));
+for (const file of builtJsFiles) {
+  const source = await readFile(file, "utf8");
+  if (/quickjs-emscripten|new Worker\(|script-worker|rust-script-runtime|node:child_process/.test(source)) {
+    throw new Error(`TapTap H5 package must not include QuickJS/WASM/Worker/Node runtime code: ${file}`);
+  }
+}
+const wasmFiles = await collectFiles(resolve(root, "taptap-h5/dist"), (name) => name.endsWith(".wasm"));
+if (wasmFiles.length > 0) {
+  throw new Error(`TapTap H5 package must not ship WASM assets: ${wasmFiles.join(", ")}`);
 }
 
 const sourceMaps = await collectFiles(resolve(root, "taptap-h5/dist"), (name) => name.endsWith(".js.map"));
