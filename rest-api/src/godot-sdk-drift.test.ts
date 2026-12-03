@@ -121,4 +121,10 @@ test("Godot session state phases, caps, and methods match the canonical client",
   assert.match(tracker, /func clear_session_state\(/);
   assert.match(tracker, /const MAX_CUSTOM_STATE_KEYS\s*:?=\s*16/);
   assert.match(tracker, /const MAX_CUSTOM_STATE_BYTES\s*:?=\s*1024/);
+  assert.match(tracker, /out\["previousPage"\]/);
+  assert.match(tracker, /merged\["snapshotSeq"\]/);
+  assert.match(tracker, /merged\["sessionSeq"\]/);
+  const client = godotSource("gamealgo_client.gd");
+  assert.match(client, /const DEFAULT_SESSION_IDLE_TIMEOUT_MS\s*:?=\s*30 \* 60 \* 1000/);
+  assert.match(client, /NOTIFICATION_APPLICATION_RESUMED/);
 });

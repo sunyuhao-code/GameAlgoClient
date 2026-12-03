@@ -37,6 +37,7 @@ export class GamePropelDouyinClient extends GameAlgoRestClient {
     if (this.closed) return;
     this.background = true;
     this.tracker.observeSessionDurationVisibility();
+    this.tracker.recordBackgroundEntered();
     this.endSessionSnapshot();
     this.flushInBackground();
   };
@@ -46,10 +47,11 @@ export class GamePropelDouyinClient extends GameAlgoRestClient {
     this.background = false;
     this.endedSessionId = undefined;
     this.tracker.observeSessionDurationVisibility();
+    const rotated = wasHidden && this.autoSessionLifecycle && this.tracker.rotateSessionIfIdle(this.sessionIdleTimeoutMs);
     this.flushInBackground();
-    // Foreground restoration keeps the current session, context and config.
-    // Only retry config if startup has not yet obtained a valid snapshot.
-    if (wasHidden && !this.snapshotValue().config) void this.refresh({ forceRefresh: true }).catch(() => undefined);
+    // Short foreground restoration keeps the current session, context and config;
+    // idle background gaps >= sessionIdleTimeoutMs start a fresh session and context.
+    if (rotated || (wasHidden && !this.snapshotValue().config)) void this.refresh({ forceRefresh: true }).catch(() => undefined);
   };
   private readonly onNetwork = (result: DouyinNetworkStatus): void => {
     if (!this.closed && result.isConnected) this.flushInBackground();

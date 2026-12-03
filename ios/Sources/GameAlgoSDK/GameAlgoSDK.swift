@@ -17,6 +17,11 @@ public actor GameAlgoSDK {
     private let defaultIsDebug: Bool
     private let initialIsOldUser: Bool?
     private let oldUserStateKeyPrefix: String
+    private let sessionSeqKeyPrefix: String
+    private let defaultPreloadConfigFiles: GameAlgoConfigFilePreload
+    private let defaultDeviceId: String?
+    private let defaultTimezone: String?
+    private let defaultDevice: [String: JSONValue]
     private let httpClient: any GameAlgoHTTPClient
     private let scriptRuntime: any GameAlgoScriptRuntime
     private let cacheStorage: (any GameAlgoCacheStorage)?
@@ -56,6 +61,10 @@ public actor GameAlgoSDK {
 
     public func clearSessionState(_ keys: [String]? = nil) async {
         await tracker.clearSessionState(keys)
+    }
+
+    public func setSessionIdleTimeoutMs(_ timeoutMs: Double) async {
+        await tracker.setSessionIdleTimeoutMs(timeoutMs)
     }
 
     private var cachedConfig: CachedConfig?
@@ -179,7 +188,14 @@ public actor GameAlgoSDK {
         self.defaultPlatform = platform
         self.defaultIsDebug = isDebug
         self.initialIsOldUser = isOldUser
-        self.oldUserStateKeyPrefix = "gamealgo:v1:old-user:\(baseURL.absoluteString):\(gameKeyHash):"
+        let oldUserPrefix = "gamealgo:v1:old-user:\(baseURL.absoluteString):\(gameKeyHash):"
+        let seqPrefix = "gamealgo:v1:session-seq:\(baseURL.absoluteString):\(gameKeyHash):"
+        self.oldUserStateKeyPrefix = oldUserPrefix
+        self.sessionSeqKeyPrefix = seqPrefix
+        self.defaultPreloadConfigFiles = preloadConfigFiles
+        self.defaultDeviceId = deviceId
+        self.defaultTimezone = timezone
+        self.defaultDevice = device
         self.httpClient = httpClient
         self.scriptRuntime = scriptRuntime
         self.cacheStorage = cacheStorage
@@ -198,21 +214,31 @@ public actor GameAlgoSDK {
         self.eventUploader = eventUploader
         self.identifierForVendorProvider = identifierForVendorProvider
         self.config = GameAlgoConfigReader(store: snapshotStore)
-        self.tracker = GameAlgoEventTracker(
+        let eventTracker = GameAlgoEventTracker(
             uploader: eventUploader,
             maxBatchSize: eventMaxBatchSize,
             queueLimit: eventQueueLimit,
             flushInterval: eventFlushInterval,
             isDebug: isDebug,
             initialIdentity: initialIdentity,
+            initialSessionId: sessionId,
             initialPlatform: platform,
             initialSDKVersion: sdkVersion,
             initialAppVersion: appVersion,
             storage: cacheStorage,
             persistenceKey: "gamealgo:v1:event-queue:\(namespace)",
+            sessionSeqAllocator: { uid in
+                userIdentityStore.nextSessionSeq(forKey: seqPrefix + uid)
+            },
             logger: logger,
             now: now
         )
+        self.tracker = eventTracker
+        Task { [weak sdk = self] in
+            await eventTracker.setOnIdleSessionRotated { [weak sdk] in
+                await sdk?.refreshAfterIdleSessionRotation()
+            }
+        }
         if _autoStart {
             readyTaskStore.set(makeReadyTask(
                 userId: userId,
@@ -235,6 +261,27 @@ public actor GameAlgoSDK {
             url: try endpoint("/v1/config"), method: .post,
             headers: ["content-type": "application/json"], body: body))
         return config.contextId
+    }
+
+    private func refreshAfterIdleSessionRotation() async {
+        let activeUserId = await tracker.currentUserId() ?? userIdentityStore.identity(now: now()).userId
+        do {
+            try await refresh(
+                userId: activeUserId,
+                sessionId: nil,
+                platform: defaultPlatform,
+                sdkVersion: defaultSDKVersion,
+                appVersion: defaultAppVersion,
+                accountUserId: defaultAccountUserId,
+                accountUserCreatedAt: defaultAccountUserCreatedAt,
+                deviceId: defaultDeviceId,
+                timezone: defaultTimezone,
+                device: defaultDevice,
+                preloadConfigFiles: defaultPreloadConfigFiles
+            )
+        } catch {
+            log("config refresh after session rotation failed: \(error)")
+        }
     }
 
     public nonisolated var userIdentity: GameAlgoUserIdentity {

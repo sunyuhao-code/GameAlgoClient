@@ -48,7 +48,10 @@ public final class GameAlgoClient {
     private GameAlgoUserIdentity userIdentity;
     private final Boolean initialIsOldUser;
     private final String oldUserStateKeyPrefix;
+    private final String sessionSeqKeyPrefix;
     private final Map<String, Boolean> oldUserStates = new LinkedHashMap<>();
+    private final Map<String, Integer> sessionSeqs = new LinkedHashMap<>();
+    private GameAlgoFetchConfigRequest lastConfigTemplate;
     private boolean didLogUserId;
 
     public GameAlgoClient(String gameKey, String baseUrl, int experimentIntegrationVersion) {
@@ -167,6 +170,7 @@ public final class GameAlgoClient {
         String userScope = resolveInitialUserScope(cacheStorage, explicitUserId);
         String gameKeyHash = sha256Unchecked(gameKey).substring("sha256:".length());
         this.oldUserStateKeyPrefix = "gamealgo:v1:old-user:" + this.baseUrl + ":" + gameKeyHash + ":";
+        this.sessionSeqKeyPrefix = "gamealgo:v1:session-seq:" + this.baseUrl + ":" + gameKeyHash + ":";
         String namespace = this.baseUrl + ":" + gameKeyHash + ":" + userScope;
         this.legacySnapshotCacheKey = "gamealgo:v1:snapshot:" + this.baseUrl + ":" + gameKey.substring(0, Math.min(16, gameKey.length()));
         this.snapshotCacheKey = cacheKey == null ? "gamealgo:v1:snapshot:" + namespace : cacheKey;
@@ -194,6 +198,7 @@ public final class GameAlgoClient {
     public void setSessionState(Map<String, Object> patch) { tracker.setSessionState(patch); }
     public void clearSessionState() { tracker.clearSessionState(); }
     public void clearSessionState(java.util.Collection<String> keys) { tracker.clearSessionState(keys); }
+    public void setSessionIdleTimeoutMs(long timeoutMs) { tracker.setSessionIdleTimeoutMs(timeoutMs); }
 
     public CompletableFuture<Void> ready() {
         return readyFuture;
@@ -767,6 +772,70 @@ public final class GameAlgoClient {
         return value;
     }
 
+    synchronized int nextSessionSeq(String userId) {
+        if (isBlank(userId)) return 1;
+        int previous = sessionSeqs.containsKey(userId) ? sessionSeqs.get(userId) : 0;
+        if (previous <= 0 && cacheStorage != null) {
+            try {
+                String stored = cacheStorage.getItem(sessionSeqKeyPrefix + userId);
+                if (!isBlank(stored)) {
+                    int parsed = Integer.parseInt(stored.trim());
+                    if (parsed > 0) previous = parsed;
+                }
+            } catch (Exception ignored) {
+                // Treat malformed or unavailable sessionSeq as 0 and start cleanly at 1.
+            }
+        }
+        int next = previous + 1;
+        sessionSeqs.put(userId, next);
+        if (cacheStorage != null) {
+            try {
+                cacheStorage.setItem(sessionSeqKeyPrefix + userId, Integer.toString(next));
+            } catch (GameAlgoException ignored) {
+                // Keep in-memory sequence when storage write fails.
+            }
+        }
+        return next;
+    }
+
+    void refreshConfigAfterSessionRotationAsync() {
+        CompletableFuture.runAsync(() -> {
+            try {
+                GameAlgoFetchConfigRequest template;
+                synchronized (this) {
+                    if (lastConfigTemplate != null) {
+                        template = copyRequestWithoutSession(lastConfigTemplate);
+                    } else {
+                        String activeUserId = userIdentity != null ? userIdentity.getUserId() : tracker.currentUserId();
+                        template = new GameAlgoFetchConfigRequest(activeUserId);
+                    }
+                }
+                refresh(template);
+            } catch (GameAlgoException error) {
+                log("config refresh after session rotation failed: " + error.getMessage());
+            }
+        });
+    }
+
+    private static GameAlgoFetchConfigRequest copyRequestWithoutSession(GameAlgoFetchConfigRequest source) {
+        GameAlgoFetchConfigRequest copy = new GameAlgoFetchConfigRequest(source.getUserId())
+                .userCreatedAt(source.getUserCreatedAt())
+                .accountUserId(source.getAccountUserId())
+                .accountUserCreatedAt(source.getAccountUserCreatedAt())
+                .platform(source.getPlatform())
+                .sdkVersion(source.getSdkVersion())
+                .appVersion(source.getAppVersion())
+                .deviceId(source.getDeviceId())
+                .timezone(source.getTimezone())
+                .device(source.getDevice())
+                .isDebug(source.getIsDebug())
+                .forceRefresh(true);
+        if (source.getExperimentIntegrationVersion() != null) {
+            copy.experimentIntegrationVersion(source.getExperimentIntegrationVersion());
+        }
+        return copy;
+    }
+
     private synchronized GameAlgoFetchConfigRequest requestWithResolvedUser(GameAlgoFetchConfigRequest request) throws GameAlgoException {
         GameAlgoUserIdentity identity = userIdentity(request.getUserId());
         logUserId(identity.getUserId());
@@ -787,6 +856,7 @@ public final class GameAlgoClient {
         if (request.getExperimentIntegrationVersion() != null) {
             resolved.experimentIntegrationVersion(request.getExperimentIntegrationVersion());
         }
+        lastConfigTemplate = copyRequestWithoutSession(resolved);
         return resolved;
     }
 

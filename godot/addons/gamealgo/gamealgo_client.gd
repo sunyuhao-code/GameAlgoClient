@@ -26,6 +26,7 @@ const SDK_VERSION := "2.3.2"
 ## server rejects with 400.
 const ALLOWED_PLATFORMS := ["android", "ios"]
 const DEFAULT_PRELOAD := "all"
+const DEFAULT_SESSION_IDLE_TIMEOUT_MS := 30 * 60 * 1000
 
 var tracker := GameAlgoEventTracker.new()
 var last_error := ""
@@ -53,6 +54,10 @@ var _identity: Dictionary = {}
 var _snapshot: Dictionary = {}
 var _namespace := ""
 var _snapshot_key := ""
+var _session_seq_key := ""
+var _session_seq := 0
+var _session_idle_timeout_ms := DEFAULT_SESSION_IDLE_TIMEOUT_MS
+var _background_paused_ticks_ms := -1
 var _started := false
 var _startup_finished := false
 var _startup_success := false
@@ -200,6 +205,13 @@ func configure(options: Dictionary) -> bool:
 		if not saved_old_user is bool or not saved_old_user:
 			last_error = "old_user_state_persistence_failed"
 			return false
+	var idle_timeout_value: Variant = options.get("session_idle_timeout_ms", DEFAULT_SESSION_IDLE_TIMEOUT_MS)
+	_session_idle_timeout_ms = int(idle_timeout_value) \
+		if (idle_timeout_value is int or idle_timeout_value is float) and int(idle_timeout_value) > 0 \
+		else DEFAULT_SESSION_IDLE_TIMEOUT_MS
+	_background_paused_ticks_ms = -1
+	_session_seq_key = "session_seq_" + _namespace
+	_session_seq = _allocate_initial_session_seq()
 	_event_backend = options.get("event_backend", null)
 	var native_events_required := _event_backend != null or (
 		not options.has("transport") and OS.get_name().to_lower() in ALLOWED_PLATFORMS
@@ -226,6 +238,7 @@ func configure(options: Dictionary) -> bool:
 		"flush_interval": float(options.get("event_flush_interval", 30.0)),
 		"user_id": _identity["userId"],
 		"session_id": GameAlgoUtil.clean(options.get("session_id", "")),
+		"session_seq": _session_seq,
 		"platform": _platform,
 		"sdk_version": _sdk_version,
 		"app_version": _app_version,
@@ -1000,9 +1013,45 @@ func _notification(what: int) -> void:
 	if what in [NOTIFICATION_APPLICATION_PAUSED, NOTIFICATION_WM_CLOSE_REQUEST]:
 		if status == "unconfigured":
 			return
+		if what == NOTIFICATION_APPLICATION_PAUSED and _background_paused_ticks_ms < 0:
+			_background_paused_ticks_ms = Time.get_ticks_msec()
 		_persist_config_requests()
 		tracker.persist_pending()
 		tracker.flush(10000)
+	elif what == NOTIFICATION_APPLICATION_RESUMED:
+		if status == "unconfigured":
+			return
+		_check_background_idle_rotation(Time.get_ticks_msec())
+
+
+func _check_background_idle_rotation(now_ticks_ms: int) -> bool:
+	var paused_at := _background_paused_ticks_ms
+	_background_paused_ticks_ms = -1
+	if paused_at < 0 or _session_idle_timeout_ms <= 0:
+		return false
+	if now_ticks_ms - paused_at < _session_idle_timeout_ms:
+		return false
+	new_session()
+	return true
+
+
+func _allocate_initial_session_seq() -> int:
+	var previous := 0
+	if _storage != null and not _session_seq_key.is_empty():
+		var loaded := _load_json_result(_session_seq_key)
+		if loaded.get("status") == GameAlgoJsonStore.STATUS_LOADED:
+			var val: Variant = loaded.get("value", null)
+			if (val is int or val is float) and int(val) > 0:
+				previous = int(val)
+	var next_seq := previous + 1
+	_commit_session_seq(next_seq)
+	return next_seq
+
+
+func _commit_session_seq(seq: int) -> void:
+	_session_seq = maxi(1, seq)
+	if _storage != null and not _session_seq_key.is_empty():
+		_storage.call("save_json", _session_seq_key, _session_seq)
 
 
 func _config_request() -> Dictionary:

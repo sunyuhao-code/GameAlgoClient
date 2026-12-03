@@ -81,6 +81,7 @@ final class GameAlgoSessionStateTests: XCTestCase {
         let bgEnd = uploader.allEvents().last { $0.eventType == "session_end" }
         XCTAssertNotNil(bgEnd)
         XCTAssertEqual(bgEnd?.payload["currentPage"], .string("ad_revive"))
+        XCTAssertEqual(bgEnd?.payload["previousPage"], .string("battle"))
         XCTAssertEqual(bgEnd?.payload["playerPhase"], .string("monetization"))
         XCTAssertEqual(bgEnd?.payload["currentPageDurationMs"], .number(500))
         XCTAssertEqual(bgEnd?.payload["pageTrail"], .array([
@@ -96,6 +97,7 @@ final class GameAlgoSessionStateTests: XCTestCase {
 
         let end = uploader.allEvents().last { $0.eventType == "session_end" }
         XCTAssertEqual(end?.payload["currentPage"], .string("settlement"))
+        XCTAssertEqual(end?.payload["previousPage"], .string("ad_revive"))
         XCTAssertEqual(end?.payload["playerPhase"], .string("settlement"))
         XCTAssertEqual(end?.payload["currentPageDurationMs"], .number(750))
         XCTAssertEqual(end?.payload["pageTrail"], .array([
@@ -227,5 +229,169 @@ final class GameAlgoSessionStateTests: XCTestCase {
             "adsViewed": .number(0),
             "purchases": .number(0),
         ]))
+        XCTAssertEqual(recovered?.payload["snapshotSeq"], .number(1))
+        XCTAssertEqual(recovered?.payload["sessionSeq"], .number(1))
+    }
+
+    private final class RecordingHTTPClient: GameAlgoHTTPClient, @unchecked Sendable {
+        private let lock = NSLock()
+        private var events: [GameAlgoEvent] = []
+        private var configSessions: [String] = []
+        private let decoder = JSONDecoder()
+
+        func send(_ request: GameAlgoHTTPRequest) async throws -> GameAlgoHTTPResponse {
+            if request.url.path.hasSuffix("/v1/config") {
+                var count = 0
+                if let body = request.body,
+                   let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                   let sid = obj["sessionId"] as? String {
+                    count = recordConfigSession(sid)
+                }
+                let res = """
+                {"contextId":"ctx-ios-idle-\(count)","gameId":"g1","environment":"live","configVersion":"1","ttlSeconds":60,"serverTime":"2026-01-01T00:00:00Z","experiments":[],"configFiles":[]}
+                """
+                return GameAlgoHTTPResponse(statusCode: 200, headers: [:], body: Data(res.utf8))
+            }
+            if request.url.path.hasSuffix("/v1/events/batch"), let body = request.body {
+                struct Batch: Decodable { let events: [GameAlgoEvent] }
+                if let parsed = try? decoder.decode(Batch.self, from: body) {
+                    recordEvents(parsed.events)
+                    let res = "{\"ok\":true,\"accepted\":\(parsed.events.count)}"
+                    return GameAlgoHTTPResponse(statusCode: 200, headers: [:], body: Data(res.utf8))
+                }
+            }
+            return GameAlgoHTTPResponse(statusCode: 200, headers: [:], body: Data("{\"ok\":true}".utf8))
+        }
+
+        private func recordConfigSession(_ sid: String) -> Int {
+            lock.lock(); defer { lock.unlock() }
+            configSessions.append(sid)
+            return configSessions.count
+        }
+
+        private func recordEvents(_ batch: [GameAlgoEvent]) {
+            lock.lock(); defer { lock.unlock() }
+            events.append(contentsOf: batch)
+        }
+
+        func uploadedEvents() -> [GameAlgoEvent] {
+            lock.lock(); defer { lock.unlock() }; return events
+        }
+
+        func requestedConfigSessions() -> [String] {
+            lock.lock(); defer { lock.unlock() }; return configSessions
+        }
+    }
+
+    func testPreviousPageSnapshotSeqSessionSeqPersistenceAndMonotonicIdleRotation() async throws {
+        let suiteName = "gamealgo.ios.seq.test.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        addTeardownBlock { defaults.removePersistentDomain(forName: suiteName) }
+        let identityStore = GameAlgoUserIdentityStore(userDefaults: defaults)
+        let storage = MemoryStorage()
+        let http = RecordingHTTPClient()
+        let clock = MutableClock(Date(timeIntervalSince1970: 10_000))
+
+        let sdk = GameAlgoSDK(
+            gameKey: "ga_live_ios_seq_test",
+            baseURL: URL(string: "https://ios.test")!,
+            experimentIntegrationVersion: 1,
+            httpClient: http,
+            cacheStorage: storage,
+            ddaStorage: nil,
+            userIdentityStore: identityStore,
+            userId: "u-ios-seq",
+            sessionId: "s-ios-1",
+            _autoStart: false,
+            eventFlushInterval: 0,
+            logger: nil,
+            now: { clock.now() }
+        )
+        // Give init's async rotation-hook Task a turn to register
+        try await Task.sleep(nanoseconds: 20_000_000)
+
+        await sdk.tracker.identify(userId: "u-ios-seq", sessionId: "s-ios-1")
+        await sdk.tracker.setContextId("ctx-ios-1")
+        await sdk.tracker.enableLifecycle(foreground: true)
+        await sdk.tracker.markSessionStarted()
+
+        var monoMs: Double = 100_000
+        await sdk.setPage("home", phase: "lobby")
+        clock.advance(2.0); monoMs += 2000; sdk.tracker.lifecycleJournal.sample(foreground: true, at: clock.now())
+        await sdk.tracker.observeLifecycle(foreground: false, at: clock.now(), monotonicNowMs: monoMs)
+        await sdk.tracker.flush()
+
+        let bg1 = try XCTUnwrap(http.uploadedEvents().last { $0.sessionId == "s-ios-1" && $0.eventType == "session_end" })
+        XCTAssertEqual(bg1.payload["currentPage"], .string("home"))
+        XCTAssertNil(bg1.payload["previousPage"])
+        XCTAssertEqual(bg1.payload["snapshotSeq"], .number(1))
+        XCTAssertEqual(bg1.payload["sessionSeq"], .number(1))
+
+        // Wall-clock jumps +45 min but monotonic only +5 min -> must NOT rotate
+        clock.advance(45 * 60); monoMs += 5 * 60 * 1000
+        await sdk.tracker.observeLifecycle(foreground: true, at: clock.now(), monotonicNowMs: monoMs)
+        let afterShort = await sdk.tracker.currentSessionId()
+        XCTAssertEqual(afterShort, "s-ios-1")
+
+        // Second snapshot on same session gets snapshotSeq=2 and previousPage=home
+        await sdk.setPage("battle", phase: "gameplay")
+        clock.advance(2.0); monoMs += 2000
+        await sdk.tracker.observeLifecycle(foreground: false, at: clock.now(), monotonicNowMs: monoMs)
+        await sdk.tracker.flush()
+        let bg2 = try XCTUnwrap(http.uploadedEvents().last { $0.sessionId == "s-ios-1" && $0.eventType == "session_end" })
+        XCTAssertEqual(bg2.payload["currentPage"], .string("battle"))
+        XCTAssertEqual(bg2.payload["previousPage"], .string("home"))
+        XCTAssertEqual(bg2.payload["snapshotSeq"], .number(2))
+        XCTAssertEqual(bg2.payload["sessionSeq"], .number(1))
+
+        let oldEndsBefore = http.uploadedEvents().filter { $0.sessionId == "s-ios-1" && $0.eventType == "session_end" }.count
+
+        // Monotonic elapsed >= 30 min -> rotates without redundant new_session end, refreshes config, increments sessionSeq to 2
+        clock.advance(30 * 60); monoMs += 30 * 60 * 1000
+        await sdk.tracker.observeLifecycle(foreground: true, at: clock.now(), monotonicNowMs: monoMs)
+        let rotatedSession = await sdk.tracker.currentSessionId()
+        XCTAssertNotEqual(rotatedSession, "s-ios-1")
+
+        // Wait for async config refresh for rotatedSession
+        for _ in 0..<100 {
+            if http.requestedConfigSessions().contains(rotatedSession) { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertTrue(http.requestedConfigSessions().contains(rotatedSession))
+
+        await sdk.tracker.flush()
+        let oldEndsAfter = http.uploadedEvents().filter { $0.sessionId == "s-ios-1" && $0.eventType == "session_end" }
+        XCTAssertEqual(oldEndsAfter.count, oldEndsBefore)
+        XCTAssertFalse(oldEndsAfter.contains { $0.payload["reason"] == .string("new_session") })
+
+        clock.advance(2.0)
+        _ = await sdk.tracker.trackSessionEnd()
+        let rotatedEnd = try XCTUnwrap(http.uploadedEvents().last { $0.sessionId == rotatedSession && $0.eventType == "session_end" })
+        XCTAssertEqual(rotatedEnd.payload["snapshotSeq"], .number(1))
+        XCTAssertEqual(rotatedEnd.payload["sessionSeq"], .number(2))
+
+        // Cold restart sharing UserDefaults continues sessionSeq at 3
+        let sdk2 = GameAlgoSDK(
+            gameKey: "ga_live_ios_seq_test",
+            baseURL: URL(string: "https://ios.test")!,
+            experimentIntegrationVersion: 1,
+            httpClient: http,
+            cacheStorage: storage,
+            ddaStorage: nil,
+            userIdentityStore: identityStore,
+            userId: "u-ios-seq",
+            sessionId: "s-ios-3",
+            _autoStart: false,
+            eventFlushInterval: 0,
+            logger: nil,
+            now: { clock.now() }
+        )
+        await sdk2.tracker.identify(userId: "u-ios-seq", sessionId: "s-ios-3")
+        await sdk2.tracker.setContextId("ctx-ios-3")
+        clock.advance(2.0)
+        _ = await sdk2.tracker.trackSessionEnd()
+        let coldRestartEnd = try XCTUnwrap(http.uploadedEvents().last { $0.sessionId == "s-ios-3" && $0.eventType == "session_end" })
+        XCTAssertEqual(coldRestartEnd.payload["snapshotSeq"], .number(1))
+        XCTAssertEqual(coldRestartEnd.payload["sessionSeq"], .number(3))
     }
 }

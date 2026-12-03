@@ -11,6 +11,7 @@ import java.util.UUID;
 final class GameAlgoLifecycleJournal {
     static final long FIRST_HEARTBEAT_SNAPSHOT_MS = 30_000L;
     static final long HEARTBEAT_SNAPSHOT_INTERVAL_MS = 60_000L;
+    static final long DEFAULT_SESSION_IDLE_TIMEOUT_MS = 30L * 60L * 1000L;
 
     private final GameAlgoCacheStorage storage;
     private final String key;
@@ -29,6 +30,8 @@ final class GameAlgoLifecycleJournal {
     private long pageEnteredForegroundMs;
     private boolean hasTrackedPage;
     private String activatedContextId;
+    private long idleTimeoutMs = DEFAULT_SESSION_IDLE_TIMEOUT_MS;
+    private long backgroundEnteredMonotonicMs = -1L;
     private final java.util.Set<String> dirtyEvents = new java.util.LinkedHashSet<>();
     private final java.util.Set<String> removedEvents = new java.util.LinkedHashSet<>();
     private boolean configsDirty;
@@ -73,17 +76,28 @@ final class GameAlgoLifecycleJournal {
         if (value.get("journalSequence") instanceof Number) sequence = ((Number)value.get("journalSequence")).longValue();
     }
 
+    synchronized void setIdleTimeoutMs(long timeoutMs) {
+        this.idleTimeoutMs = timeoutMs > 0L ? timeoutMs : DEFAULT_SESSION_IDLE_TIMEOUT_MS;
+    }
+
     synchronized void activate(GameAlgoEvent template, long startedAt, boolean hasEnd, List<GameAlgoEvent> pending) {
+        activate(template, startedAt, hasEnd, pending, 1);
+    }
+
+    synchronized void activate(GameAlgoEvent template, long startedAt, boolean hasEnd, List<GameAlgoEvent> pending, int sessionSeq) {
         merge(pending);
         if (!active && session != null && Boolean.TRUE.equals(session.get("open"))) {
             GameAlgoEvent recovered = end("process_restart", number("lastSeenMs"), true);
             if (recovered != null) put(recovered);
         }
+        int safeSessionSeq = Math.max(1, sessionSeq);
         if (!active || session == null || !template.getSessionId().equals(session.get("sessionId"))) {
             session = new LinkedHashMap<>();
             session.put("sessionId", template.getSessionId());
             session.put("startedAtMs", startedAt);
             session.put("durationMs", 0L);
+            session.put("snapshotSeq", 0);
+            session.put("sessionSeq", safeSessionSeq);
             sessionForegroundStartMs = foregroundTimeMs;
             lastHeartbeatSnapshotDurationMs = -1L;
             sampleAt = startedAt;
@@ -94,6 +108,8 @@ final class GameAlgoLifecycleJournal {
             session.put("eventId", UUID.randomUUID().toString());
             session.put("timestamp", GameAlgoClient.isoTimestamp(new Date(startedAt)));
             session.put("createdLocalAt", GameAlgoClient.localTimestamp(new Date(startedAt)));
+        } else if (number("sessionSeq") <= 0L) {
+            session.put("sessionSeq", safeSessionSeq);
         }
         if (number("startedAtMs") != startedAt) {
             session.put("durationMs", 0L);
@@ -109,6 +125,17 @@ final class GameAlgoLifecycleJournal {
         persist();
     }
 
+    synchronized int advanceSnapshotSeq(String targetSessionId, int minSeq) {
+        int safeMin = Math.max(1, minSeq);
+        if (session == null || targetSessionId == null || !targetSessionId.equals(session.get("sessionId"))) {
+            return safeMin;
+        }
+        int current = (int) Math.max(0L, number("snapshotSeq"));
+        int next = Math.max(current + 1, safeMin);
+        session.put("snapshotSeq", next);
+        return next;
+    }
+
     synchronized boolean isActivatedFor(String sessionId, String contextId) {
         if (!active || !durable || session == null) return false;
         if (sessionId == null || !sessionId.equals(session.get("sessionId"))) return false;
@@ -122,21 +149,45 @@ final class GameAlgoLifecycleJournal {
         if (session != null && event.getSessionId().equals(session.get("sessionId")) && "session_end".equals(event.getEventType())) {
             session.put("open", false);
             session.put("hasEnd", true);
+            Object rawSeq = event.getPayload().get("snapshotSeq");
+            if (rawSeq instanceof Number) {
+                int recordedSeq = ((Number) rawSeq).intValue();
+                if (recordedSeq > number("snapshotSeq")) {
+                    session.put("snapshotSeq", recordedSeq);
+                }
+            }
         }
         persist();
     }
 
     synchronized void observe(boolean nextForeground, long now) {
+        observe(nextForeground, now, now);
+    }
+
+    synchronized boolean observe(boolean nextForeground, long now, long monotonicNowMs) {
         sample(nextForeground, now);
         boolean changed = foreground != nextForeground;
         foreground = nextForeground;
-        if (!active || session == null) return;
+        if (changed && !nextForeground) {
+            backgroundEnteredMonotonicMs = monotonicNowMs;
+        }
+        boolean idleExpired = false;
+        if (changed && nextForeground) {
+            if (backgroundEnteredMonotonicMs >= 0L && idleTimeoutMs > 0L) {
+                long elapsed = monotonicNowMs - backgroundEnteredMonotonicMs;
+                idleExpired = elapsed >= idleTimeoutMs;
+            }
+            backgroundEnteredMonotonicMs = -1L;
+        }
+        if (!active || session == null) return idleExpired;
         session.put("lastSeenMs", Math.max(now, number("startedAtMs")));
         session.put("timestamp", GameAlgoClient.isoTimestamp(new Date(now)));
         session.put("createdLocalAt", GameAlgoClient.localTimestamp(new Date(now)));
         if (changed && nextForeground) {
-            session.put("open", true);
-            session.put("eventId", UUID.randomUUID().toString());
+            if (!idleExpired) {
+                session.put("open", true);
+                session.put("eventId", UUID.randomUUID().toString());
+            }
         } else if (changed) {
             GameAlgoEvent ended = end("background", now, false);
             if (ended != null) put(ended);
@@ -144,6 +195,7 @@ final class GameAlgoLifecycleJournal {
             session.put("hasEnd", true);
         }
         persist();
+        return idleExpired;
     }
 
     /** Foreground-only periodic checkpoint; never reopens a backgrounded session. */
@@ -256,10 +308,15 @@ final class GameAlgoLifecycleJournal {
             Map<String, Object> payload = new LinkedHashMap<>();
             Map<String, Object> state = GameAlgoSessionState.sanitizeRestoredSnapshot(session.get("sessionState"));
             if (state != null) payload.putAll(state);
+            int nextSeq = (int) Math.max(0L, number("snapshotSeq")) + 1;
+            session.put("snapshotSeq", nextSeq);
             payload.put("reason", reason);
             payload.put("recovered", false);
             payload.put("endTimeEstimated", false);
             payload.put("sessionDurationMs", session.containsKey("durationMs") ? number("durationMs") : Math.max(0L, number("lastSeenMs") - number("startedAtMs")));
+            payload.put("snapshotSeq", nextSeq);
+            long sessSeq = number("sessionSeq");
+            if (sessSeq >= 1L) payload.put("sessionSeq", (int) sessSeq);
             Date date = new Date(at);
             return template.eventId(UUID.randomUUID().toString()).payload(payload)
                     .timestamp(GameAlgoClient.isoTimestamp(date))
@@ -274,10 +331,15 @@ final class GameAlgoLifecycleJournal {
             Map<String, Object> payload = new LinkedHashMap<>();
             Map<String, Object> state = GameAlgoSessionState.sanitizeRestoredSnapshot(session.get("sessionState"));
             if (state != null) payload.putAll(state);
+            int nextSeq = (int) Math.max(0L, number("snapshotSeq")) + 1;
+            if (!recovered) session.put("snapshotSeq", nextSeq);
             payload.put("reason", reason);
             payload.put("recovered", recovered);
             payload.put("endTimeEstimated", recovered);
             payload.put("sessionDurationMs", session.containsKey("durationMs") ? number("durationMs") : Math.max(0L, number("lastSeenMs") - number("startedAtMs")));
+            payload.put("snapshotSeq", nextSeq);
+            long sessSeq = number("sessionSeq");
+            if (sessSeq >= 1L) payload.put("sessionSeq", (int) sessSeq);
             Date date = new Date(at);
             return template.eventId((String) session.get("eventId")).payload(payload)
                     .timestamp(recovered && session.get("timestamp") instanceof String ? (String) session.get("timestamp") : GameAlgoClient.isoTimestamp(date))

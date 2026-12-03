@@ -543,6 +543,7 @@ export class GameAlgoWebClient extends GameAlgoRestClient {
   private endSessionAndFlush(reason: string): void {
     if (this.closed) return;
     this.tracker.observeSessionDurationVisibility();
+    this.tracker.recordBackgroundEntered();
     const session = this.tracker.currentSessionId();
     if (this.autoSessionLifecycle && this.endedSessionId !== session) {
       if (this.tracker.trackSessionEndSnapshot({ reason })) this.endedSessionId = session;
@@ -553,9 +554,13 @@ export class GameAlgoWebClient extends GameAlgoRestClient {
   private resumeSession(): void {
     if (this.closed) return;
     this.tracker.observeSessionDurationVisibility();
-    // Foreground restoration keeps the current session, context and config.
-    // Allow the next hide to record another cumulative end snapshot.
+    const rotated = this.autoSessionLifecycle && this.tracker.rotateSessionIfIdle(this.sessionIdleTimeoutMs);
+    // Short foreground restoration keeps the current session, context and config;
+    // idle background gaps >= sessionIdleTimeoutMs start a fresh session and context.
     this.endedSessionId = undefined;
+    if (rotated) {
+      void this.refresh({ forceRefresh: true }).catch(() => undefined);
+    }
   }
 }
 

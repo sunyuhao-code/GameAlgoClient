@@ -116,6 +116,10 @@ struct Session {
     session_state: Option<serde_json::Map<String, Value>>,
     #[serde(default)]
     page_entered_session_ms: Option<u64>,
+    #[serde(default)]
+    snapshot_seq: u32,
+    #[serde(default)]
+    session_seq: Option<u32>,
     #[serde(skip)]
     sample_at_ms: u64,
     #[serde(skip)]
@@ -237,7 +241,7 @@ impl EventBackend {
 
     fn enqueue_impl(&self, event_json: &str) -> Result<Value, String> {
         (|| {
-            let event: Value = serde_json::from_str(event_json)
+            let mut event: Value = serde_json::from_str(event_json)
                 .map_err(|_| "invalid_native_event_json".to_string())?;
             let event_id = valid_event_id(&event)?;
             let mut inner = self.lock()?;
@@ -293,6 +297,7 @@ impl EventBackend {
                         if event.get("sessionId") == session.event.get("sessionId") {
                             session.open = false;
                             session.has_end = true;
+                            advance_enqueued_session_end_seq(session, &mut event);
                         }
                     }
                 }
@@ -311,6 +316,16 @@ impl EventBackend {
                     json!({"ok":true,"duplicate":false,"previous":previous_revision,"revision":revision,"removed":[]}),
                 );
             }
+            let mut session = inner.session.clone();
+            if event.get("eventType").and_then(Value::as_str) == Some("session_end") {
+                if let Some(session) = session.as_mut() {
+                    if event.get("sessionId") == session.event.get("sessionId") {
+                        session.open = false;
+                        session.has_end = true;
+                        advance_enqueued_session_end_seq(session, &mut event);
+                    }
+                }
+            }
             let mut candidate = inner.queue.clone();
             candidate.push(event.clone());
             while candidate.len() > config.queue_limit {
@@ -326,15 +341,6 @@ impl EventBackend {
                     return Err("native_event_queue_full".to_string());
                 }
                 candidate.remove(index);
-            }
-            let mut session = inner.session.clone();
-            if event.get("eventType").and_then(Value::as_str) == Some("session_end") {
-                if let Some(session) = session.as_mut() {
-                    if event.get("sessionId") == session.event.get("sessionId") {
-                        session.open = false;
-                        session.has_end = true;
-                    }
-                }
             }
             let removed: Vec<String> = if candidate.len() <= inner.queue.len() {
                 let retained: HashSet<_> = candidate.iter().filter_map(event_id_of).collect();
@@ -512,6 +518,11 @@ impl EventBackend {
                     closed_session = Some((previous.event["sessionId"].clone(), reason));
                 }
             }
+            let session_seq = event
+                .get("payload")
+                .and_then(|p| p.get("sessionSeq"))
+                .and_then(Value::as_u64)
+                .and_then(|v| if v >= 1 { u32::try_from(v).ok() } else { None });
             let session = Session {
                 event,
                 started_at_ms: started_at_ms as u64,
@@ -521,6 +532,8 @@ impl EventBackend {
                 duration_ms: Some(0),
                 session_state: None,
                 page_entered_session_ms: None,
+                snapshot_seq: 0,
+                session_seq,
                 sample_at_ms: started_at_ms as u64,
                 sample_foreground: inner
                     .session
@@ -563,6 +576,7 @@ impl EventBackend {
             let mut filtered = serde_json::Map::new();
             for key in [
                 "currentPage",
+                "previousPage",
                 "currentPageDurationMs",
                 "playerPhase",
                 "pageTrail",
@@ -664,6 +678,7 @@ impl EventBackend {
                 let event = session_end(&session, "background", false);
                 if !inner.suppress_session_end(&event) {
                     push_session_end(&inner, &config, &mut candidate, event.clone())?;
+                    session.snapshot_seq = session.snapshot_seq.saturating_add(1);
                     committed_end = Some(event);
                 }
                 session.open = false;
@@ -1372,6 +1387,29 @@ fn sample_duration(session: &mut Session, total: &mut u64, foreground: bool, now
     session.sample_foreground = foreground;
 }
 
+fn advance_enqueued_session_end_seq(session: &mut Session, event: &mut Value) {
+    let next_min = session.snapshot_seq.saturating_add(1);
+    let recorded = event
+        .get("payload")
+        .and_then(|p| p.get("snapshotSeq"))
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok());
+    let resolved = recorded.unwrap_or(0).max(next_min);
+    session.snapshot_seq = resolved;
+    // Only adjust snapshotSeq on callers that already participate in snapshotSeq
+    // sequencing; raw enqueued events without snapshotSeq stay untouched.
+    if recorded.is_some() {
+        if let Some(payload) = event.get_mut("payload").and_then(Value::as_object_mut) {
+            payload.insert("snapshotSeq".to_string(), json!(resolved));
+            if !payload.contains_key("sessionSeq") {
+                if let Some(sess_seq) = session.session_seq.filter(|&v| v >= 1) {
+                    payload.insert("sessionSeq".to_string(), json!(sess_seq));
+                }
+            }
+        }
+    }
+}
+
 fn session_end(session: &Session, reason: &str, recovered: bool) -> Value {
     let mut event = session.event.clone();
     let duration_ms = session
@@ -1381,6 +1419,21 @@ fn session_end(session: &Session, reason: &str, recovered: bool) -> Value {
     if let Some(state) = session.session_state.as_ref() {
         for (key, value) in state {
             payload.insert(key.clone(), value.clone());
+        }
+        if !payload.contains_key("previousPage") {
+            let derived_prev = payload
+                .get("pageTrail")
+                .and_then(Value::as_array)
+                .and_then(|trail| {
+                    if trail.len() >= 2 {
+                        trail[trail.len() - 2].as_str().map(str::to_owned)
+                    } else {
+                        None
+                    }
+                });
+            if let Some(prev) = derived_prev {
+                payload.insert("previousPage".to_string(), json!(prev));
+            }
         }
         if payload.contains_key("currentPage") {
             if let Some(entered_ms) = session.page_entered_session_ms {
@@ -1395,6 +1448,13 @@ fn session_end(session: &Session, reason: &str, recovered: bool) -> Value {
     payload.insert("recovered".to_string(), json!(recovered));
     payload.insert("endTimeEstimated".to_string(), json!(recovered));
     payload.insert("sessionDurationMs".to_string(), json!(duration_ms));
+    payload.insert(
+        "snapshotSeq".to_string(),
+        json!(session.snapshot_seq.saturating_add(1)),
+    );
+    if let Some(sess_seq) = session.session_seq.filter(|&v| v >= 1) {
+        payload.insert("sessionSeq".to_string(), json!(sess_seq));
+    }
     event["payload"] = Value::Object(payload);
     event
 }
@@ -3181,8 +3241,10 @@ mod tests {
         assert_eq!(payload.get("recovered").and_then(Value::as_bool), Some(false));
         assert_eq!(payload.get("sessionDurationMs").and_then(Value::as_u64), Some(5_000));
         assert_eq!(payload.get("currentPage").and_then(Value::as_str), Some("ad_revive_popup"));
+        assert_eq!(payload.get("previousPage").and_then(Value::as_str), Some("battle"));
         assert_eq!(payload.get("currentPageDurationMs").and_then(Value::as_u64), Some(3_000));
         assert_eq!(payload.get("playerPhase").and_then(Value::as_str), Some("monetization"));
+        assert_eq!(payload.get("snapshotSeq").and_then(Value::as_u64), Some(1));
         assert_eq!(
             payload.get("pageTrail"),
             Some(&json!(["lobby", "battle", "ad_revive_popup"]))
@@ -3243,9 +3305,11 @@ mod tests {
         assert_eq!(rec_payload.get("reason").and_then(Value::as_str), Some("process_restart"));
         assert_eq!(rec_payload.get("recovered").and_then(Value::as_bool), Some(true));
         assert_eq!(rec_payload.get("currentPage").and_then(Value::as_str), Some("boss_stage"));
+        assert_eq!(rec_payload.get("previousPage").and_then(Value::as_str), Some("lobby"));
         assert_eq!(rec_payload.get("currentPageDurationMs").and_then(Value::as_u64), Some(1_000));
         assert_eq!(rec_payload.get("playerPhase").and_then(Value::as_str), Some("gameplay"));
         assert_eq!(rec_payload.get("customState"), Some(&json!({"boss_hp": 50})));
+        assert_eq!(rec_payload.get("snapshotSeq").and_then(Value::as_u64), Some(1));
 
         // New session s2 starts clean (no leaked state from s-crash)
         assert!(restarted.start_session(&session_event("se-s3", "s3", "c3").to_string(), 35_000));
@@ -3256,9 +3320,62 @@ mod tests {
             .expect("new_session should close s2");
         let s2_payload = s2_end["payload"].as_object().unwrap();
         assert_eq!(s2_payload.get("reason").and_then(Value::as_str), Some("new_session"));
+        assert_eq!(s2_payload.get("snapshotSeq").and_then(Value::as_u64), Some(1));
         assert!(!s2_payload.contains_key("currentPage"));
         assert!(!s2_payload.contains_key("customState"));
         assert!(!s2_payload.contains_key("sessionCounters"));
         assert!(restarted.clear());
+    }
+
+    #[test]
+    fn native_session_end_carries_monotonic_snapshot_seq_and_session_seq() {
+        let path = temporary_path("session-seq-monotonic");
+        let backend = configured(&path);
+        let mut s1 = session_event("se-seq-1", "s-seq-1", "c-seq-1");
+        s1["payload"] = json!({"sessionSeq": 4});
+        assert!(backend.start_session(&s1.to_string(), 10_000));
+
+        // Background snapshot #1 -> snapshotSeq=1, sessionSeq=4
+        assert!(backend.lifecycle(
+            false,
+            12_000,
+            "2026-12-02T10:00:12.000Z",
+            "2026-12-02T18:00:12.000+08:00",
+            "se-seq-1-next"
+        ));
+        // Foreground resume and explicit session_end enqueue with stale snapshotSeq=1 gets bumped to 2
+        assert!(backend.lifecycle(
+            true,
+            15_000,
+            "2026-12-02T10:00:15.000Z",
+            "2026-12-02T18:00:15.000+08:00",
+            "se-seq-1-reopen"
+        ));
+        let explicit = json!({
+            "eventId": "ev-explicit-seq",
+            "contextId": "c-seq-1",
+            "userId": "user",
+            "sessionId": "s-seq-1",
+            "eventType": "session_end",
+            "isDebug": false,
+            "timestamp": "2026-12-02T10:00:18.000Z",
+            "createdLocalAt": "2026-12-02T18:00:18.000+08:00",
+            "payload": {"reason": "explicit", "sessionDurationMs": 2000, "snapshotSeq": 1, "sessionSeq": 4}
+        });
+        // Advance test clock past 1s reentry window
+        backend.inner.lock().unwrap().test_now = Some(Instant::now() + Duration::from_secs(5));
+        assert!(backend.enqueue(&explicit.to_string()));
+
+        let queued: Vec<Value> = serde_json::from_str(&backend.snapshot_json()).unwrap();
+        let ends: Vec<&Value> = queued
+            .iter()
+            .filter(|e| e["eventType"] == "session_end" && e["sessionId"] == "s-seq-1")
+            .collect();
+        assert_eq!(ends.len(), 2);
+        assert_eq!(ends[0]["payload"]["snapshotSeq"], json!(1));
+        assert_eq!(ends[0]["payload"]["sessionSeq"], json!(4));
+        assert_eq!(ends[1]["payload"]["snapshotSeq"], json!(2));
+        assert_eq!(ends[1]["payload"]["sessionSeq"], json!(4));
+        assert!(backend.clear());
     }
 }

@@ -65,12 +65,15 @@ type ActiveSessionCheckpoint = {
   accountUserId?: string;
   isDebug: boolean;
   sessionDurationMs: number;
+  snapshotSeq?: number;
+  sessionSeq?: number;
   timestamp: string;
   createdLocalAt: string;
   ended: boolean;
   sessionState?: GameAlgoSessionStateSnapshot;
 };
 
+export const DEFAULT_SESSION_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 const WEB_SESSION_CHECKPOINT_MIN_MS = 15_000;
 const WEB_SESSION_CHECKPOINT_INTERVAL_MS = 15_000;
 const WEB_SESSION_STATE_CHECKPOINT_THROTTLE_MS = 1_500;
@@ -119,6 +122,9 @@ export class GameAlgoRestClient {
   private readonly userCreatedLocalAtKey: string;
   private readonly initialIsOldUser?: boolean;
   private readonly oldUserStates = new Map<string, Promise<boolean | undefined>>();
+  private readonly sessionSeqStates = new Map<string, Promise<number>>();
+  private readonly sessionSeqValues = new Map<string, number>();
+  protected readonly sessionIdleTimeoutMs: number;
   private cachedConfig: { value: ConfigResponse; expiresAt: number; cacheKey: string } | null = null;
   private snapshot: GameAlgoSnapshot = { configFiles: new Map(), updatedAt: 0 };
   private currentIdentity: GameAlgoUserIdentity | null = null;
@@ -153,6 +159,11 @@ export class GameAlgoRestClient {
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch?.bind(globalThis);
     if (!this.fetchImpl) throw new Error("An HTTP transport is required");
     this.now = options.now ?? Date.now;
+    this.sessionIdleTimeoutMs = options.sessionIdleTimeoutMs !== undefined
+      && Number.isFinite(options.sessionIdleTimeoutMs)
+      && options.sessionIdleTimeoutMs > 0
+      ? Math.floor(options.sessionIdleTimeoutMs)
+      : DEFAULT_SESSION_IDLE_TIMEOUT_MS;
     this.storage = options.storage;
     this.scriptRuntime = options.scriptRuntime ?? { execute() { throw new Error("Remote scripts are unavailable in this host"); } };
     this.logger = resolveLogger(options.logger);
@@ -187,6 +198,9 @@ export class GameAlgoRestClient {
       persistenceKey: `gamealgo:v1:event-queue:${baseCacheNamespace}:${gameKeyHash}:${userScope}`,
       onAdIdentityState: (state, count) => {
         try { this.log(`ad_view identity ${state}: count=${count}`); } catch { /* Diagnostics cannot block telemetry. */ }
+      },
+      onSessionRotated: (userId, nextSeq) => {
+        this.persistRotatedSessionSeq(userId, nextSeq);
       },
     });
     if (internalOptions.autoStart !== false) {
@@ -317,6 +331,7 @@ export class GameAlgoRestClient {
     if (this.currentIdentity && this.currentIdentity.userId !== identity.userId) {
       const first = await this.oldUserState(this.currentIdentity.userId);
       await this.oldUserState(identity.userId, first);
+      await this.migrateSessionSeq(this.currentIdentity.userId, identity.userId);
     }
     await this.storage?.setItem(this.userIdKey, identity.userId);
     await this.storage?.setItem(this.userCreatedAtKey, identity.userCreatedAt);
@@ -347,9 +362,57 @@ export class GameAlgoRestClient {
     return pending;
   }
 
+  private sessionSeqKey(userId: string): string {
+    return `${this.userIdKey}:session-seq:${userId}`;
+  }
+
+  private claimInitialSessionSeq(userId: string): Promise<number> {
+    let pending = this.sessionSeqStates.get(userId);
+    if (!pending) {
+      pending = (async () => {
+        const key = this.sessionSeqKey(userId);
+        const stored = parsePositiveInteger(await this.storage?.getItem(key)) ?? 0;
+        const rotatedCount = this.tracker.sessionRotationCount();
+        const next = Math.max(1, stored + 1 + rotatedCount);
+        this.sessionSeqValues.set(userId, next);
+        await this.storage?.setItem(key, String(next));
+        return next;
+      })();
+      this.sessionSeqStates.set(userId, pending);
+    }
+    return pending;
+  }
+
+  private persistRotatedSessionSeq(userId: string | undefined, nextSeq: number): void {
+    const cleanUserId = clean(userId);
+    if (!cleanUserId || !Number.isSafeInteger(nextSeq) || nextSeq < 1) return;
+    const prev = this.sessionSeqValues.get(cleanUserId) ?? 0;
+    const resolved = Math.max(prev, nextSeq);
+    this.sessionSeqValues.set(cleanUserId, resolved);
+    this.sessionSeqStates.set(cleanUserId, Promise.resolve(resolved));
+    const key = this.sessionSeqKey(cleanUserId);
+    const sync = this.storage as SyncBackupStorage | undefined;
+    sync?.setSyncItem?.(key, String(resolved));
+    void Promise.resolve(this.storage?.setItem(key, String(resolved))).catch(() => undefined);
+  }
+
+  private async migrateSessionSeq(previousUserId: string, nextUserId: string): Promise<void> {
+    const currentSeq = this.sessionSeqValues.get(previousUserId) ?? this.tracker.currentSessionSeq();
+    const existingNext = parsePositiveInteger(await this.storage?.getItem(this.sessionSeqKey(nextUserId))) ?? 0;
+    const resolved = Math.max(1, currentSeq, existingNext > 0 ? existingNext + 1 : 0);
+    this.sessionSeqValues.set(nextUserId, resolved);
+    this.sessionSeqStates.set(nextUserId, Promise.resolve(resolved));
+    this.tracker.setSessionSeq(resolved);
+    const key = this.sessionSeqKey(nextUserId);
+    const sync = this.storage as SyncBackupStorage | undefined;
+    sync?.setSyncItem?.(key, String(resolved));
+    await this.storage?.setItem(key, String(resolved));
+  }
+
   async fetchConfig(options: FetchConfigOptions = {}): Promise<ConfigResponse> {
     const identity = await this.userIdentity(options.userId);
     const isOldUser = await this.oldUserState(identity.userId);
+    const sessionSeq = await this.claimInitialSessionSeq(identity.userId);
     const userCreatedAt = clean(options.userCreatedAt) ?? identity.userCreatedAt;
     const userCreatedLocalAt = clean(options.userCreatedLocalAt)
       ?? (clean(options.userCreatedAt) ? localTimestamp(Date.parse(userCreatedAt)) : identity.userCreatedLocalAt);
@@ -357,6 +420,7 @@ export class GameAlgoRestClient {
     const accountUserId = clean(options.accountUserId) ?? this.accountUserId;
     const accountUserCreatedAt = clean(options.accountUserCreatedAt) ?? this.accountUserCreatedAt;
     this.logUserId(identity.userId);
+    this.tracker.setSessionSeq(sessionSeq);
     this.tracker.identify(identity.userId, options.sessionId, userCreatedAt, accountUserId);
     const platform = options.platform ?? this.platform;
     const sdkVersion = options.sdkVersion ?? this.sdkVersion;
@@ -939,6 +1003,11 @@ export class GameAlgoEventTracker {
   private readonly sessionState: GameAlgoSessionStateStore;
   private sessionStateDirtyForCheckpoint = false;
   private sessionStateLastCheckpointAt = 0;
+  private sessionSnapshotSeq = 0;
+  private sessionSeq = 1;
+  private sessionRotations = 0;
+  private backgroundEnteredAt?: number;
+  private readonly onSessionRotated?: (userId: string | undefined, nextSeq: number) => void;
 
   private userId?: string;
   private sessionId = randomId();
@@ -1007,6 +1076,7 @@ export class GameAlgoEventTracker {
     logger?: (message: string) => void;
     persistenceKey?: string;
     onAdIdentityState?: (state: "buffered" | "released", count: number) => void;
+    onSessionRotated?: (userId: string | undefined, nextSeq: number) => void;
   }) {
     this.uploadEvents = options.uploadEvents;
     this.reportDiagnostic = options.reportDiagnostic;
@@ -1025,6 +1095,7 @@ export class GameAlgoEventTracker {
     this.sessionHeartbeatEnabled = isBrowserHost(this.platform) && options.autoSessionHeartbeat !== false;
     this.now = options.now;
     this.onAdIdentityState = options.onAdIdentityState;
+    this.onSessionRotated = options.onSessionRotated;
     this.sessionState = new GameAlgoSessionStateStore(
       options.logger ? (message) => options.logger!(`[GameAlgoSDK] ${message}`) : undefined,
     );
@@ -1062,6 +1133,8 @@ export class GameAlgoEventTracker {
       this.sessionCheckpointEnded = false;
       this.sessionHeartbeatEmitted = false;
       this.sessionHeartbeatLastForegroundMs = 0;
+      this.sessionSnapshotSeq = 0;
+      this.backgroundEnteredAt = undefined;
       this.sessionStartMs = this.now();
       this.resetSessionDuration(this.sessionStartMs);
       this.resetSessionState(this.sessionStartMs);
@@ -1075,9 +1148,48 @@ export class GameAlgoEventTracker {
       }
       for (const event of pending) this.track("ad_view", event.payload, event.options);
       const ends = this.pendingIdentitySessionEnds.splice(0);
-      for (const event of ends) this.enqueueSessionEndSnapshot({ ...event, userId: this.userId!,
-        accountUserId: event.accountUserId ?? this.accountUserId });
+      for (const event of ends) {
+        const updatedPayload = event.sessionId === this.sessionId && event.payload
+          ? { ...event.payload, sessionSeq: this.sessionSeq }
+          : event.payload;
+        this.enqueueSessionEndSnapshot({ ...event, payload: updatedPayload, userId: this.userId!,
+          accountUserId: event.accountUserId ?? this.accountUserId });
+      }
     }
+  }
+
+  /** @internal */
+  setSessionSeq(seq: number): void {
+    if (Number.isSafeInteger(seq) && seq >= 1) {
+      this.sessionSeq = seq;
+    }
+  }
+
+  currentSessionSeq(): number {
+    return this.sessionSeq;
+  }
+
+  /** @internal */
+  sessionRotationCount(): number {
+    return this.sessionRotations;
+  }
+
+  /** @internal Record the first background entry timestamp for idle rotation checks. */
+  recordBackgroundEntered(now = this.now()): void {
+    if (this.backgroundEnteredAt === undefined) {
+      this.backgroundEnteredAt = now;
+    }
+  }
+
+  /** @internal Rotate to a fresh session on foreground resume after >= idleTimeoutMs in background. */
+  rotateSessionIfIdle(idleTimeoutMs: number, now = this.now()): boolean {
+    const enteredAt = this.backgroundEnteredAt;
+    this.backgroundEnteredAt = undefined;
+    if (enteredAt === undefined || !Number.isFinite(idleTimeoutMs) || idleTimeoutMs <= 0) return false;
+    const elapsed = now - enteredAt;
+    if (elapsed < idleTimeoutMs) return false;
+    this.newSession(randomId(), { skipEndIfSnapshot: true });
+    return true;
   }
 
   /** First-install only: unbound events keep their IDs/times while identity settles. */
@@ -1102,13 +1214,14 @@ export class GameAlgoEventTracker {
     await this.persistPendingQueue();
   }
 
-  newSession(sessionId = randomId()): void {
+  newSession(sessionId = randomId(), options?: { skipEndIfSnapshot?: boolean }): void {
     sessionId = clean(sessionId) ?? randomId();
     if (sessionId === this.sessionId) return;
     const previousSessionId = this.sessionId;
     const endedAt = this.now();
     const userId = clean(this.userId);
-    if (userId && !this.sessionHasEnd) {
+    const skipEnd = Boolean(options?.skipEndIfSnapshot && this.sessionHasSnapshot);
+    if (userId && !this.sessionHasEnd && !skipEnd) {
       // SDK-owned boundaries bypass gameplay quotas, just like Godot's native
       // session marker. The envelope is captured before switching ownership.
       const durationMs = this.sessionDuration(endedAt);
@@ -1134,6 +1247,11 @@ export class GameAlgoEventTracker {
     this.sessionCheckpointEnded = false;
     this.sessionHeartbeatEmitted = false;
     this.sessionHeartbeatLastForegroundMs = 0;
+    this.sessionSnapshotSeq = 0;
+    this.backgroundEnteredAt = undefined;
+    this.sessionRotations += 1;
+    this.sessionSeq += 1;
+    try { this.onSessionRotated?.(this.userId, this.sessionSeq); } catch { /* Persistence callback cannot block rotation. */ }
     this.ordinaryCounts.delete(`pending:${previousSessionId}`);
     this.diagnosticKeys.clear();
     this.diagnosticCount = 0;
@@ -1258,7 +1376,13 @@ export class GameAlgoEventTracker {
 
   private mergeSessionEndPayload(base: Record<string, JsonValue>, now: number): Record<string, JsonValue> {
     const state = this.sessionState.snapshot(this.currentForegroundClock(now));
-    return { ...(state as Record<string, JsonValue>), ...base };
+    this.sessionSnapshotSeq += 1;
+    return {
+      ...(state as Record<string, JsonValue>),
+      ...base,
+      snapshotSeq: this.sessionSnapshotSeq,
+      sessionSeq: this.sessionSeq,
+    };
   }
 
   private markSessionStateDirty(now: number): void {
@@ -1615,6 +1739,7 @@ export class GameAlgoEventTracker {
   }
 
   trackSessionEnd(payload: JsonValue = {}): boolean {
+    if (!clean(this.userId)) return false;
     const now = this.now();
     const durationMs = this.sessionStartMs !== undefined ? this.sessionDuration(now) : undefined;
     const merged = this.mergeSessionEndPayload(objectPayload(payload), now);
@@ -2031,6 +2156,8 @@ export class GameAlgoEventTracker {
       accountUserId: this.accountUserId,
       isDebug: this.isDebug,
       sessionDurationMs: durationMs,
+      snapshotSeq: this.sessionSnapshotSeq + 1,
+      sessionSeq: this.sessionSeq,
       timestamp: new Date(now).toISOString(),
       createdLocalAt: localTimestamp(now),
       ended,
@@ -2090,6 +2217,8 @@ export class GameAlgoEventTracker {
                 : 0;
               const now = this.now();
               const restoredState = sanitizeRestoredSessionStateSnapshot(parsed.sessionState);
+              const restoredSnapshotSeq = parsePositiveInteger(parsed.snapshotSeq);
+              const restoredSessionSeq = parsePositiveInteger(parsed.sessionSeq);
               const recovered: GameEvent = {
                 eventId: randomId(),
                 contextId: previousContextId,
@@ -2104,6 +2233,8 @@ export class GameAlgoEventTracker {
                   ...((restoredState ?? {}) as Record<string, JsonValue>),
                   reason: "crash_recovery",
                   sessionDurationMs: durationMs,
+                  ...(restoredSnapshotSeq !== undefined ? { snapshotSeq: restoredSnapshotSeq } : {}),
+                  ...(restoredSessionSeq !== undefined ? { sessionSeq: restoredSessionSeq } : {}),
                 }, "session_end"),
               };
               this.retryBatch = [recovered, ...this.retryBatch];
@@ -2685,6 +2816,19 @@ function readPath(source: JsonValue, path: string): JsonValue | undefined {
 }
 
 /** Hosts that share durable browser queues, urgent delivery and sampled time. */
+function parsePositiveInteger(value: unknown): number | undefined {
+  if (typeof value === "number") {
+    return Number.isSafeInteger(value) && value >= 1 ? value : undefined;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!/^[1-9]\d*$/.test(trimmed)) return undefined;
+    const parsed = Number(trimmed);
+    return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : undefined;
+  }
+  return undefined;
+}
+
 function isBrowserHost(platform: Platform): boolean {
   return platform === "web" || platform === "wechat" || platform === "crazygames" || platform === "douyin";
 }

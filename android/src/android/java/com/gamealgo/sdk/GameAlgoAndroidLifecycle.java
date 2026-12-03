@@ -14,6 +14,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.os.SystemClock;
 import java.io.File;
 import java.lang.ref.WeakReference;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -100,10 +101,11 @@ public final class GameAlgoAndroidLifecycle implements Application.ActivityLifec
     private boolean interactive() { return power == null || power.isInteractive(); }
     private void report(boolean foreground) {
         long now = System.currentTimeMillis();
+        long monotonicNow = SystemClock.elapsedRealtime();
         for (WeakReference<GameAlgoEventTracker> reference : trackers) {
             GameAlgoEventTracker tracker = reference.get();
             if (tracker == null) trackers.remove(reference);
-            else tracker.observeLifecycle(foreground, now);
+            else tracker.observeLifecycle(foreground, now, monotonicNow);
         }
     }
     private void checkpoint(long now) {
