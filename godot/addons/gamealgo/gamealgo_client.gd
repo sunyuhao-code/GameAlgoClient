@@ -428,6 +428,7 @@ func _fetch_pending_config(session: String) -> bool:
 		_log("config fetch failed: " + error)
 		return false
 	# A historical response supplies ownership for its retained events only.
+	_calibrate_identity_from_server_time(String(config["serverTime"]))
 	_pending_work_changed()
 	_recovered_contexts[session] = String(config["contextId"])
 	if session == tracker.current_session_id():
@@ -450,7 +451,7 @@ func _fetch_pending_config(session: String) -> bool:
 		String(config["configVersion"]), (config["experiments"] as Array).size(),
 		(config["configFiles"] as Array).size(), int(config["ttlSeconds"])
 	])
-	_cached_request_fingerprint = _config_fingerprint(request_body)
+	_cached_request_fingerprint = _config_fingerprint(_config_request())
 	_cached_expiry_unix = Time.get_unix_time_from_system() + maxf(float(config["ttlSeconds"]), 0.0)
 	var snapshot_saved := _persist_snapshot()
 	_prepared_script_hashes.clear()
@@ -692,14 +693,18 @@ func _queue_attribution(provider: String, attribution: Dictionary, options: Dict
 	# callback replaces only the pending slot, never the in-flight request.
 	if String(_pending_attributions.get(clean_provider, {}).get("attributionHash", "")) != hash_value:
 		_pending_work_changed()
-		_pending_attributions[clean_provider] = {
-			"userId": _identity["userId"], "userCreatedAt": _identity["userCreatedAt"],
+		var attribution_body := {
+			"userId": _identity["userId"],
 			"sessionId": tracker.current_session_id(), "contextId": _context_id(),
 			"platform": _platform, "provider": clean_provider, "status": status_value,
 			"attribution": payload,
 			"attributedAt": attributed_at if not attributed_at.is_empty() else GameAlgoUtil.utc_timestamp(),
 			"attributionHash": hash_value,
 		}
+		var identity_created_at := GameAlgoUtil.clean(_identity.get("userCreatedAt", ""))
+		if not identity_created_at.is_empty():
+			attribution_body["userCreatedAt"] = identity_created_at
+		_pending_attributions[clean_provider] = attribution_body
 		_pending_work_changed()
 		_retry_states.erase("attribution:" + clean_provider)
 	if not _persist_request_queue("pending_attribution_", _pending_attributions):
@@ -1057,8 +1062,6 @@ func _commit_session_seq(seq: int) -> void:
 func _config_request() -> Dictionary:
 	var request := {
 		"userId": _identity["userId"],
-		"userCreatedAt": _identity["userCreatedAt"],
-		"userCreatedLocalAt": _identity["userCreatedLocalAt"],
 		"accountUserId": _account_user_id if not _account_user_id.is_empty() else null,
 		"accountUserCreatedAt": _account_user_created_at if not _account_user_created_at.is_empty() else null,
 		"createdLocalAt": GameAlgoUtil.local_timestamp(),
@@ -1071,6 +1074,12 @@ func _config_request() -> Dictionary:
 		"device": _device.duplicate(true),
 		"isDebug": _is_debug,
 	}
+	var created_at := GameAlgoUtil.clean(_identity.get("userCreatedAt", ""))
+	if not created_at.is_empty():
+		request["userCreatedAt"] = created_at
+		var created_local_at := GameAlgoUtil.clean(_identity.get("userCreatedLocalAt", ""))
+		if not created_local_at.is_empty():
+			request["userCreatedLocalAt"] = created_local_at
 	if _is_old_user is bool:
 		request["isOldUser"] = _is_old_user
 	return request
@@ -1375,6 +1384,23 @@ func _store_config_file(key: String, file: Dictionary) -> bool:
 	return _persist_snapshot()
 
 
+func _calibrate_identity_from_server_time(server_time: String) -> void:
+	if not GameAlgoUtil.clean(_identity.get("userCreatedAt", "")).is_empty():
+		return
+	var clean_server_time := GameAlgoUtil.clean(server_time)
+	if clean_server_time.is_empty():
+		return
+	var parsed := Time.get_unix_time_from_datetime_string(clean_server_time)
+	if parsed <= 0:
+		return
+	_identity["userCreatedAt"] = clean_server_time
+	_identity["userCreatedLocalAt"] = GameAlgoUtil.local_timestamp(float(parsed))
+	if _storage != null:
+		_storage.call("save_json", "identity", _identity)
+	if tracker != null:
+		tracker.identify({"user_created_at": clean_server_time})
+
+
 func _load_or_create_identity(
 	explicit_user_id: String,
 	explicit_created_at: String,
@@ -1384,22 +1410,40 @@ func _load_or_create_identity(
 	var status := String(loaded.get("status", ""))
 	var stored: Variant = loaded.get("value", null)
 	if status == GameAlgoJsonStore.STATUS_LOADED:
-		if not stored is Dictionary or GameAlgoUtil.clean(stored.get("userId", "")).is_empty() \
-				or GameAlgoUtil.clean(stored.get("userCreatedAt", "")).is_empty() \
-				or GameAlgoUtil.clean(stored.get("userCreatedLocalAt", "")).is_empty():
+		var stored_user_id: Variant = stored.get("userId", null) if stored is Dictionary else null
+		var stored_created_at: Variant = stored.get("userCreatedAt", null) if stored is Dictionary else null
+		var stored_created_local_at: Variant = stored.get("userCreatedLocalAt", null) if stored is Dictionary else null
+		if not stored is Dictionary or GameAlgoUtil.clean(stored_user_id).is_empty() \
+				or not stored_created_at is String or not stored_created_local_at is String:
 			last_error = "identity_storage_invalid"
 			return {}
-		if explicit_user_id.is_empty() or explicit_user_id == stored["userId"]:
-			return (stored as Dictionary).duplicate(true)
+		var clean_stored_created_at := GameAlgoUtil.clean(stored_created_at)
+		var clean_stored_created_local_at := GameAlgoUtil.clean(stored_created_local_at)
+		if not clean_stored_created_at.is_empty() and clean_stored_created_local_at.is_empty():
+			last_error = "identity_storage_invalid"
+			return {}
+		if explicit_user_id.is_empty() or explicit_user_id == String(stored_user_id):
+			return {
+				"userId": String(stored_user_id),
+				"userCreatedAt": clean_stored_created_at,
+				"userCreatedLocalAt": clean_stored_created_local_at,
+			}
 	elif status != GameAlgoJsonStore.STATUS_MISSING:
 		last_error = "identity_storage_read_failed"
 		return {}
+	var resolved_created_at := explicit_created_at
+	var resolved_created_local_at := ""
+	if not resolved_created_at.is_empty():
+		if not explicit_created_local_at.is_empty():
+			resolved_created_local_at = explicit_created_local_at
+		else:
+			var parsed_explicit := Time.get_unix_time_from_datetime_string(resolved_created_at)
+			resolved_created_local_at = GameAlgoUtil.local_timestamp(float(parsed_explicit)) \
+				if parsed_explicit > 0 else GameAlgoUtil.local_timestamp()
 	var identity := {
 		"userId": explicit_user_id if not explicit_user_id.is_empty() else GameAlgoUtil.uuid(),
-		"userCreatedAt": explicit_created_at \
-			if not explicit_created_at.is_empty() else GameAlgoUtil.utc_timestamp(),
-		"userCreatedLocalAt": explicit_created_local_at \
-			if not explicit_created_local_at.is_empty() else GameAlgoUtil.local_timestamp(),
+		"userCreatedAt": resolved_created_at,
+		"userCreatedLocalAt": resolved_created_local_at,
 	}
 	var saved: Variant = _storage.call("save_json", "identity", identity)
 	if not saved is bool or not saved:

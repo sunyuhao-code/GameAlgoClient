@@ -285,4 +285,41 @@ function TestGameAlgoConfig:test_full_direct_receipt_counts_native_handoffs()
     lu.assertEquals(receipt.value.tapdbAttempted, attempts)
 end
 
+function TestGameAlgoConfig:test_first_init_registration_calibrates_from_server_time()
+    -- Brand-new user has no local-clock registration before /v1/config succeeds.
+    local snapBefore = game.Snapshot()
+    lu.assertNil(snapBefore.userCreatedAt)
+    lu.assertNil(snapBefore.userCreatedLocalAt)
+
+    -- Failed first /v1/config does not lock device clock into storage.
+    game.FetchConfig()
+    local failedReq = requests[#requests]
+    lu.assertNil(failedReq.body.userCreatedAt)
+    lu.assertNil(failedReq.body.userCreatedLocalAt)
+    failedReq.complete("service unavailable", { status = 400 })
+    lu.assertNil(game.Snapshot().userCreatedAt)
+
+    -- First successful /v1/config calibrates and persists registration from serverTime.
+    local serverTime = "2026-12-03T08:30:00.000Z"
+    local firstBody = config({ serverTime = serverTime })
+    lu.assertNil(firstBody.userCreatedAt)
+    lu.assertNil(firstBody.userCreatedLocalAt)
+    local snapAfter = game.Snapshot()
+    lu.assertEquals(snapAfter.userCreatedAt, serverTime)
+    lu.assertEquals(snapAfter.userCreatedLocalAt:sub(1, 19), os.date("%Y-%m-%dT%H:%M:%S", 1796286600))
+
+    -- Subsequent launch reuses persisted serverTime-calibrated registration immediately.
+    init({ userId = "user-A", sessionId = "session-A-2" })
+    local secondBody = config({ serverTime = "2026-12-04T09:00:00.000Z" })
+    lu.assertEquals(secondBody.userCreatedAt, serverTime)
+    lu.assertEquals(secondBody.userCreatedLocalAt, snapAfter.userCreatedLocalAt)
+    lu.assertEquals(game.Snapshot().userCreatedAt, serverTime)
+
+    -- Explicit userCreatedAt still takes precedence immediately on first config.
+    init({ userId = "user-explicit", userCreatedAt = "2025-01-02T03:04:05.000Z" })
+    local explicitBody = config({ serverTime = "2026-12-05T00:00:00.000Z" })
+    lu.assertEquals(explicitBody.userCreatedAt, "2025-01-02T03:04:05.000Z")
+    lu.assertEquals(game.Snapshot().userCreatedAt, "2025-01-02T03:04:05.000Z")
+end
+
 lu.run({ TestGameAlgoConfig })

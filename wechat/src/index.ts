@@ -170,8 +170,14 @@ export class GameAlgoWechatClient extends GameAlgoRestClient {
     });
   }
 
-  protected override async resolveConfigIdentity(config: ConfigResponse, identity: GameAlgoUserIdentity): Promise<GameAlgoUserIdentity> {
-    if (!this.initialIdentityPending || identity.userId !== this.initialCandidateId || !config.userIdentity) return identity;
+  protected override async resolveConfigIdentity(
+    config: ConfigResponse,
+    identity: GameAlgoUserIdentity,
+    hasExplicitUserCreatedAt = false,
+  ): Promise<GameAlgoUserIdentity> {
+    if (!this.initialIdentityPending || identity.userId !== this.initialCandidateId || !config.userIdentity) {
+      return super.resolveConfigIdentity(config, identity, hasExplicitUserCreatedAt);
+    }
     const resolved = config.userIdentity;
     if (!resolved || typeof resolved.userId !== "string" || !resolved.userId.trim() || resolved.userId.length > 256
       || (resolved.source !== "anonymous" && resolved.source !== "wechat_openid")
@@ -180,11 +186,16 @@ export class GameAlgoWechatClient extends GameAlgoRestClient {
       throw new Error("Invalid WeChat initial identity response");
     }
     if (this.closed) throw new Error("GameAlgo client is closed");
-    if (resolved.userId === identity.userId) return identity;
+    if (resolved.userId === identity.userId) {
+      return super.resolveConfigIdentity(config, identity, hasExplicitUserCreatedAt);
+    }
     if ((resolved.userCreatedAt && !Number.isFinite(Date.parse(resolved.userCreatedAt)))
       || (resolved.userCreatedLocalAt && !Number.isFinite(Date.parse(resolved.userCreatedLocalAt)))) throw new Error("Invalid WeChat identity creation time");
-    const next = { userId: resolved.userId, userCreatedAt: resolved.userCreatedAt ?? identity.userCreatedAt,
-      userCreatedLocalAt: resolved.userCreatedLocalAt ?? identity.userCreatedLocalAt };
+    const serverRegistration = hasExplicitUserCreatedAt ? null : this.serverTimeRegistration(config);
+    const userCreatedAt = resolved.userCreatedAt || identity.userCreatedAt || serverRegistration?.userCreatedAt || "";
+    const userCreatedLocalAt = resolved.userCreatedLocalAt
+      || (resolved.userCreatedAt ? "" : (identity.userCreatedLocalAt || serverRegistration?.userCreatedLocalAt || ""));
+    const next = { userId: resolved.userId, userCreatedAt, userCreatedLocalAt };
     await this.tracker.resolveInitialUserId(identity.userId, next.userId, next.userCreatedAt);
     await this.persistResolvedIdentity(next);
     return next;

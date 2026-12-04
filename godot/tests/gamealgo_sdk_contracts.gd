@@ -625,10 +625,34 @@ func _test_config_request_envelope() -> void:
 	var body: Dictionary = bodies[0]
 	for field: String in [
 		"userId", "sessionId", "platform", "sdkVersion", "appVersion",
-		"experimentIntegrationVersion", "userCreatedAt", "userCreatedLocalAt",
+		"experimentIntegrationVersion",
 		"createdLocalAt", "timezone", "device", "isDebug",
 	]:
 		_check(body.has(field), "/v1/config carries %s" % field)
+	_check(not body.has("userCreatedAt"), "first-init /v1/config omits userCreatedAt")
+	_check(not body.has("userCreatedLocalAt"), "first-init /v1/config omits userCreatedLocalAt")
+	var identity: Dictionary = client.user_identity()
+	_check(
+		String(identity.get("userCreatedAt", "")) == "2026-01-01T00:00:00.000Z",
+		"first-init /v1/config calibrates userCreatedAt from serverTime"
+	)
+	_check(
+		not String(identity.get("userCreatedLocalAt", "")).is_empty(),
+		"first-init /v1/config calibrates userCreatedLocalAt from serverTime"
+	)
+	await client.refresh(true)
+	var bodies_after := transport.bodies_for("/v1/config")
+	_check(bodies_after.size() == 2, "second /v1/config request issued on force refresh")
+	if bodies_after.size() >= 2:
+		var second_body: Dictionary = bodies_after[1]
+		_check(
+			String(second_body.get("userCreatedAt", "")) == "2026-01-01T00:00:00.000Z",
+			"second /v1/config sends calibrated userCreatedAt"
+		)
+		_check(
+			String(second_body.get("userCreatedLocalAt", "")) == String(identity.get("userCreatedLocalAt", "")),
+			"second /v1/config sends calibrated userCreatedLocalAt"
+		)
 	_check(body.get("platform", "") == "ios", "/v1/config reports the configured platform")
 	_check(body.get("appVersion", "") == "1.2.3", "/v1/config reports the app version")
 	_check(

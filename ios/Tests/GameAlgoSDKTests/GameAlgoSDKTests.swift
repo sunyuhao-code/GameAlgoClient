@@ -145,9 +145,68 @@ final class GameAlgoSDKTests: XCTestCase {
         let requests = await httpClient.requests
         let configRequest = try requestBody(requests[0])
         XCTAssertEqual(configRequest["userId"] as? String, "legacy-user")
-        XCTAssertEqual(configRequest["userCreatedAt"] as? String, "2026-05-28T10:00:00.000Z")
-        assertLocalTimestamp(configRequest["userCreatedLocalAt"], sameInstantAs: "2026-05-28T10:00:00.000Z")
+        XCTAssertNil(configRequest["userCreatedAt"])
+        XCTAssertNil(configRequest["userCreatedLocalAt"])
         assertLocalTimestamp(configRequest["createdLocalAt"], sameInstantAs: "2026-05-28T10:00:00.000Z")
+    }
+
+    func testFirstInitRegistrationCalibratesFromServerTime() async throws {
+        let suiteName = "GameAlgoSDKTests.serverTimeRegistration.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = GameAlgoUserIdentityStore(userDefaults: defaults)
+        let brokenClock: @Sendable () -> Date = { Date(timeIntervalSince1970: 1_199_145_600) } // 2008-01-01
+
+        // Offline first init does not persist broken device clock.
+        let offlineClient = MockHTTPClient()
+        await offlineClient.enqueueError(GameAlgoError.networkFailed("offline"))
+        let offlineSDK = GameAlgoSDK(
+            gameKey: gameKey,
+            baseURL: URL(string: "https://gamealgo.test")!,
+            experimentIntegrationVersion: 1,
+            httpClient: offlineClient,
+            userIdentityStore: store,
+            _autoStart: false,
+            now: brokenClock
+        )
+        do {
+            _ = try await offlineSDK.fetchConfig()
+            XCTFail("Expected offline fetchConfig to throw")
+        } catch {}
+        XCTAssertEqual(offlineSDK.userIdentity.userCreatedAt, "")
+        XCTAssertNil(defaults.string(forKey: GameAlgoUserIdentityStore.legacyUserCreatedAtKey))
+        var preParams: [String: String] = [:]
+        offlineSDK.configureAdjustServerCallbackParams { key, value in preParams[key] = value }
+        XCTAssertEqual(preParams["gamealgo_user_id"], offlineSDK.userId)
+        XCTAssertNil(preParams["gamealgo_user_created_at"])
+
+        // First online config omits userCreatedAt and calibrates from serverTime.
+        let onlineClient = MockHTTPClient()
+        try await onlineClient.enqueueJSON(configResponse(version: "v1"))
+        try await onlineClient.enqueueJSON(configResponse(version: "v2"))
+        let onlineSDK = GameAlgoSDK(
+            gameKey: gameKey,
+            baseURL: URL(string: "https://gamealgo.test")!,
+            experimentIntegrationVersion: 1,
+            httpClient: onlineClient,
+            userIdentityStore: store,
+            _autoStart: false,
+            now: brokenClock
+        )
+        _ = try await onlineSDK.fetchConfig()
+        let firstBody = try requestBody(await onlineClient.requests[0])
+        XCTAssertNil(firstBody["userCreatedAt"])
+        XCTAssertNil(firstBody["userCreatedLocalAt"])
+        XCTAssertEqual(onlineSDK.userIdentity.userCreatedAt, "2026-05-28T10:00:00.000Z")
+        assertLocalTimestamp(onlineSDK.userIdentity.userCreatedLocalAt, sameInstantAs: "2026-05-28T10:00:00.000Z")
+
+        // Subsequent config sends persisted calibrated registration.
+        _ = try await onlineSDK.fetchConfig(forceRefresh: true)
+        let secondBody = try requestBody(await onlineClient.requests[1])
+        XCTAssertEqual(secondBody["userCreatedAt"] as? String, "2026-05-28T10:00:00.000Z")
+        assertLocalTimestamp(secondBody["userCreatedLocalAt"], sameInstantAs: "2026-05-28T10:00:00.000Z")
     }
 
     func testConfigureAdjustServerCallbackParamsUsesGameAlgoIdentity() throws {
@@ -386,9 +445,10 @@ final class GameAlgoSDKTests: XCTestCase {
         XCTAssertEqual(requests[0].url.absoluteString, "https://gamealgo.test/algo_sdk/v1/config")
         let requestPayload = try requestBody(requests[0])
         XCTAssertEqual(requestPayload["userId"] as? String, "u1")
-        XCTAssertEqual(requestPayload["userCreatedAt"] as? String, "1970-01-01T00:16:40.000Z")
-        assertLocalTimestamp(requestPayload["userCreatedLocalAt"], sameInstantAs: "1970-01-01T00:16:40.000Z")
-        XCTAssertEqual(requestPayload["createdLocalAt"] as? String, requestPayload["userCreatedLocalAt"] as? String)
+        XCTAssertNil(requestPayload["userCreatedAt"])
+        XCTAssertNil(requestPayload["userCreatedLocalAt"])
+        assertLocalTimestamp(requestPayload["createdLocalAt"], sameInstantAs: "1970-01-01T00:16:40.000Z")
+        XCTAssertEqual(sdk.userIdentity.userCreatedAt, "2026-05-28T10:00:00.000Z")
         XCTAssertFalse((requestPayload["sessionId"] as? String ?? "").isEmpty)
         XCTAssertEqual(requestPayload["platform"] as? String, "ios")
         XCTAssertEqual(requestPayload["sdkVersion"] as? String, "1.0.0")
@@ -732,7 +792,7 @@ final class GameAlgoSDKTests: XCTestCase {
         XCTAssertEqual(requests.count, 1)
         XCTAssertEqual(requests[0].url.absoluteString, "https://gamealgo.test/algo_sdk/v1/attribution")
         XCTAssertEqual(body["userId"] as? String, "u1")
-        XCTAssertEqual(body["userCreatedAt"] as? String, "2026-05-28T10:00:00.000Z")
+        XCTAssertNil(body["userCreatedAt"])
         XCTAssertEqual(body["platform"] as? String, "ios")
         XCTAssertEqual(body["provider"] as? String, "adjust")
         XCTAssertEqual((body["attribution"] as? [String: Any])?["network"] as? String, "facebook")

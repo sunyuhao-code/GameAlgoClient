@@ -252,19 +252,26 @@ export class GameAlgoRestClient {
     if (cleanExplicit) {
       if (this.currentIdentity?.userId === cleanExplicit) return this.currentIdentity;
       const existing = clean(await this.storage?.getItem(this.userIdKey));
-      const existingCreatedAt = clean(await this.storage?.getItem(this.userCreatedAtKey));
-      const existingCreatedLocalAt = clean(await this.storage?.getItem(this.userCreatedLocalAtKey));
-      const createdAt = existing === cleanExplicit && existingCreatedAt ? existingCreatedAt : new Date(this.now()).toISOString();
+      const sameUser = existing === cleanExplicit;
+      const existingCreatedAt = sameUser ? clean(await this.storage?.getItem(this.userCreatedAtKey)) : undefined;
+      const existingCreatedLocalAt = sameUser ? clean(await this.storage?.getItem(this.userCreatedLocalAtKey)) : undefined;
+      const createdAt = existingCreatedAt ?? "";
+      const createdLocalAt = createdAt
+        ? (existingCreatedLocalAt ?? localTimestamp(Date.parse(createdAt)))
+        : "";
       this.currentIdentity = {
         userId: cleanExplicit,
         userCreatedAt: createdAt,
-        userCreatedLocalAt: existing === cleanExplicit && existingCreatedLocalAt
-          ? existingCreatedLocalAt
-          : localTimestamp(Date.parse(createdAt)),
+        userCreatedLocalAt: createdLocalAt,
       };
       await this.storage?.setItem(this.userIdKey, this.currentIdentity.userId);
-      await this.storage?.setItem(this.userCreatedAtKey, this.currentIdentity.userCreatedAt);
-      await this.storage?.setItem(this.userCreatedLocalAtKey, this.currentIdentity.userCreatedLocalAt);
+      if (createdAt) {
+        await this.storage?.setItem(this.userCreatedAtKey, createdAt);
+        await this.storage?.setItem(this.userCreatedLocalAtKey, createdLocalAt);
+      } else if (!sameUser) {
+        await this.storage?.removeItem?.(this.userCreatedAtKey);
+        await this.storage?.removeItem?.(this.userCreatedLocalAtKey);
+      }
       return this.currentIdentity;
     }
     if (this.currentIdentity) return this.currentIdentity;
@@ -273,26 +280,33 @@ export class GameAlgoRestClient {
       this.pendingAnonymousIdentity = (async () => {
         const existing = clean(await this.storage?.getItem(this.userIdKey));
         if (existing) {
-          const existingCreatedAt = clean(await this.storage?.getItem(this.userCreatedAtKey)) ?? new Date(this.now()).toISOString();
-          const existingCreatedLocalAt = clean(await this.storage?.getItem(this.userCreatedLocalAtKey)) ?? localTimestamp(Date.parse(existingCreatedAt));
+          const existingCreatedAt = clean(await this.storage?.getItem(this.userCreatedAtKey));
+          if (existingCreatedAt) {
+            const existingCreatedLocalAt = clean(await this.storage?.getItem(this.userCreatedLocalAtKey))
+              ?? localTimestamp(Date.parse(existingCreatedAt));
+            this.currentIdentity = {
+              userId: existing,
+              userCreatedAt: existingCreatedAt,
+              userCreatedLocalAt: existingCreatedLocalAt,
+            };
+            await this.storage?.setItem(this.userCreatedAtKey, existingCreatedAt);
+            await this.storage?.setItem(this.userCreatedLocalAtKey, existingCreatedLocalAt);
+            return this.currentIdentity;
+          }
           this.currentIdentity = {
             userId: existing,
-            userCreatedAt: existingCreatedAt,
-            userCreatedLocalAt: existingCreatedLocalAt,
+            userCreatedAt: "",
+            userCreatedLocalAt: "",
           };
-          await this.storage?.setItem(this.userCreatedAtKey, existingCreatedAt);
-          await this.storage?.setItem(this.userCreatedLocalAtKey, existingCreatedLocalAt);
           return this.currentIdentity;
         }
 
         const created: GameAlgoUserIdentity = {
           userId: randomId(),
-          userCreatedAt: new Date(this.now()).toISOString(),
-          userCreatedLocalAt: localTimestamp(this.now()),
+          userCreatedAt: "",
+          userCreatedLocalAt: "",
         };
         await this.storage?.setItem(this.userIdKey, created.userId);
-        await this.storage?.setItem(this.userCreatedAtKey, created.userCreatedAt);
-        await this.storage?.setItem(this.userCreatedLocalAtKey, created.userCreatedLocalAt);
         this.currentIdentity = created;
         return created;
       })().finally(() => {
@@ -311,7 +325,9 @@ export class GameAlgoRestClient {
     }
     const identity = await this.userIdentity(explicitUserId);
     await setCallbackParam("gamealgo_user_id", identity.userId);
-    await setCallbackParam("gamealgo_user_created_at", identity.userCreatedAt);
+    if (clean(identity.userCreatedAt)) {
+      await setCallbackParam("gamealgo_user_created_at", identity.userCreatedAt);
+    }
   }
 
   protected defaultDeviceContext(): Record<string, JsonValue> {
@@ -324,8 +340,32 @@ export class GameAlgoRestClient {
   /** Apply live delivery controls before binding a context can start an urgent upload. */
   protected onConfigReceived(_config: ConfigResponse, _identity: { userId: string; sessionId: string; isDebug: boolean }): void {}
 
+  protected serverTimeRegistration(config: ConfigResponse): { userCreatedAt: string; userCreatedLocalAt: string } | null {
+    const serverTime = clean(config.serverTime);
+    if (!serverTime) return null;
+    const parsed = Date.parse(serverTime);
+    if (!Number.isFinite(parsed)) return null;
+    return { userCreatedAt: serverTime, userCreatedLocalAt: localTimestamp(parsed) };
+  }
+
   /** Resolve a first-install identity before any Context is attached to events. */
-  protected async resolveConfigIdentity(_config: ConfigResponse, identity: GameAlgoUserIdentity): Promise<GameAlgoUserIdentity> { return identity; }
+  protected async resolveConfigIdentity(
+    config: ConfigResponse,
+    identity: GameAlgoUserIdentity,
+    hasExplicitUserCreatedAt = false,
+  ): Promise<GameAlgoUserIdentity> {
+    if (hasExplicitUserCreatedAt || clean(identity.userCreatedAt)) return identity;
+    const registration = this.serverTimeRegistration(config);
+    if (!registration) return identity;
+    const next: GameAlgoUserIdentity = {
+      userId: identity.userId,
+      userCreatedAt: registration.userCreatedAt,
+      userCreatedLocalAt: registration.userCreatedLocalAt,
+    };
+    await this.persistResolvedIdentity(next);
+    this.tracker.identify(next.userId, undefined, next.userCreatedAt, this.accountUserId);
+    return next;
+  }
 
   protected async persistResolvedIdentity(identity: GameAlgoUserIdentity): Promise<void> {
     if (this.currentIdentity && this.currentIdentity.userId !== identity.userId) {
@@ -334,8 +374,12 @@ export class GameAlgoRestClient {
       await this.migrateSessionSeq(this.currentIdentity.userId, identity.userId);
     }
     await this.storage?.setItem(this.userIdKey, identity.userId);
-    await this.storage?.setItem(this.userCreatedAtKey, identity.userCreatedAt);
-    await this.storage?.setItem(this.userCreatedLocalAtKey, identity.userCreatedLocalAt);
+    if (clean(identity.userCreatedAt)) {
+      await this.storage?.setItem(this.userCreatedAtKey, identity.userCreatedAt);
+      if (clean(identity.userCreatedLocalAt)) {
+        await this.storage?.setItem(this.userCreatedLocalAtKey, identity.userCreatedLocalAt);
+      }
+    }
     this.currentIdentity = identity;
   }
 
@@ -413,9 +457,12 @@ export class GameAlgoRestClient {
     const identity = await this.userIdentity(options.userId);
     const isOldUser = await this.oldUserState(identity.userId);
     const sessionSeq = await this.claimInitialSessionSeq(identity.userId);
-    const userCreatedAt = clean(options.userCreatedAt) ?? identity.userCreatedAt;
+    const explicitUserCreatedAt = clean(options.userCreatedAt);
+    const userCreatedAt = explicitUserCreatedAt ?? clean(identity.userCreatedAt);
     const userCreatedLocalAt = clean(options.userCreatedLocalAt)
-      ?? (clean(options.userCreatedAt) ? localTimestamp(Date.parse(userCreatedAt)) : identity.userCreatedLocalAt);
+      ?? (explicitUserCreatedAt
+        ? localTimestamp(Date.parse(explicitUserCreatedAt))
+        : clean(identity.userCreatedLocalAt));
     const createdLocalAt = localTimestamp(this.now());
     const accountUserId = clean(options.accountUserId) ?? this.accountUserId;
     const accountUserCreatedAt = clean(options.accountUserCreatedAt) ?? this.accountUserCreatedAt;
@@ -484,7 +531,7 @@ export class GameAlgoRestClient {
             ? { wechatLoginCode: clean(options.wechatLoginCode) } : {}),
         }),
       });
-      const resolvedIdentity = await this.resolveConfigIdentity(config, identity);
+      const resolvedIdentity = await this.resolveConfigIdentity(config, identity, Boolean(explicitUserCreatedAt));
       if (sessionId === this.tracker.currentSessionId()) {
         this.onConfigReceived(config, { userId: resolvedIdentity.userId, sessionId, isDebug });
       }
@@ -493,9 +540,11 @@ export class GameAlgoRestClient {
         try { this.log("context ready"); } catch { /* Optional diagnostics. */ }
       }
       if (sessionId !== this.tracker.currentSessionId()) return config;
-      const resolvedUserCreatedAt = clean(options.userCreatedAt) ?? resolvedIdentity.userCreatedAt;
+      const resolvedUserCreatedAt = explicitUserCreatedAt ?? clean(resolvedIdentity.userCreatedAt);
       const resolvedUserCreatedLocalAt = clean(options.userCreatedLocalAt)
-        ?? (clean(options.userCreatedAt) ? localTimestamp(Date.parse(resolvedUserCreatedAt)) : resolvedIdentity.userCreatedLocalAt);
+        ?? (explicitUserCreatedAt
+          ? localTimestamp(Date.parse(explicitUserCreatedAt))
+          : clean(resolvedIdentity.userCreatedLocalAt));
       const resolvedCacheKey = resolvedIdentity.userId === identity.userId
         && resolvedUserCreatedAt === userCreatedAt
         && resolvedUserCreatedLocalAt === userCreatedLocalAt
@@ -701,7 +750,7 @@ export class GameAlgoRestClient {
       },
       body: JSON.stringify({
         userId: identity.userId,
-        userCreatedAt: clean(input.userCreatedAt) ?? identity.userCreatedAt,
+        userCreatedAt: clean(input.userCreatedAt) ?? clean(identity.userCreatedAt),
         sessionId: clean(input.sessionId) ?? this.tracker.currentSessionId(),
         contextId: clean(input.contextId) ?? this.snapshot.config?.contextId,
         platform,
@@ -790,7 +839,8 @@ export class GameAlgoRestClient {
         try { this.log("identity restore started"); } catch { /* Optional diagnostics. */ }
       }
       const identity = await this.userIdentity(options.userId);
-      const userCreatedAt = clean(options.userCreatedAt) ?? identity.userCreatedAt;
+      const explicitUserCreatedAt = clean(options.userCreatedAt);
+      const userCreatedAt = explicitUserCreatedAt ?? clean(identity.userCreatedAt);
       this.logUserId(identity.userId);
       this.tracker.identify(identity.userId, options.sessionId, userCreatedAt, clean(options.accountUserId) ?? this.accountUserId);
       if (isBrowserHost(this.platform)) {
@@ -801,8 +851,13 @@ export class GameAlgoRestClient {
       await this.tracker.waitForRestore();
       stage = "snapshot-restore";
       await this.loadPersistedSnapshot();
-      const refreshOptions = { ...options, userId: identity.userId, userCreatedAt,
-        sessionId: this.tracker.currentSessionId(), forceRefresh: true };
+      const refreshOptions = {
+        ...options,
+        userId: identity.userId,
+        ...(explicitUserCreatedAt ? { userCreatedAt: explicitUserCreatedAt } : {}),
+        sessionId: this.tracker.currentSessionId(),
+        forceRefresh: true,
+      };
       try {
         stage = "config";
         await this.refresh(refreshOptions);
