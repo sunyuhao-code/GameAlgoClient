@@ -631,7 +631,7 @@ func _test_config_request_envelope() -> void:
 		_check(body.has(field), "/v1/config carries %s" % field)
 	_check(not body.has("userCreatedAt"), "first-init /v1/config omits userCreatedAt")
 	_check(not body.has("userCreatedLocalAt"), "first-init /v1/config omits userCreatedLocalAt")
-	var identity := client.user_identity()
+	var identity: Dictionary = client.user_identity()
 	_check(
 		String(identity.get("userCreatedAt", "")) == "2026-01-01T00:00:00.000Z",
 		"first-init /v1/config calibrates userCreatedAt from serverTime"
