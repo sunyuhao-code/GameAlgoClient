@@ -680,16 +680,26 @@ func _queue_attribution(provider: String, attribution: Dictionary, options: Dict
 	)
 	var attributed_at := GameAlgoUtil.clean(options.get("attributed_at", ""))
 	var hash_value := GameAlgoUtil.clean(options.get("attribution_hash", ""))
+	var acknowledged := _attribution_acks()
+	var ack: Variant = acknowledged.get(clean_provider)
+	var pending: Dictionary = _pending_attributions.get(clean_provider, {})
+	if attributed_at.is_empty() and hash_value.is_empty() and not _attribution_inflight.has(clean_provider):
+		# Older SDKs acknowledged the empty-time content hash as a string. Do not
+		# turn that durable acknowledgement into a new occurrence on upgrade.
+		var legacy_content_hash := _attribution_digest(_platform, clean_provider, status_value, payload, "")
+		if pending.is_empty() and ack is String and ack == legacy_content_hash:
+			return {"ok": true, "accepted": 0, "attributionHash": ack}
+		if not pending.is_empty() and pending.get("platform") == _platform \
+				and pending.get("status") == status_value and pending.get("attribution") == payload \
+				and _ack_hash(ack) == String(pending.get("attributionHash", "")):
+			return await _send_pending_attribution(clean_provider)
 	# An identical callback may beat the restart worker. Repair the old wire
 	# digest in place before comparing it so its original context/session survive.
 	if _pending_attributions.has(clean_provider):
 		_repair_legacy_attribution_digest(clean_provider)
-	var acknowledged := _attribution_acks()
-	var ack: Variant = acknowledged.get(clean_provider)
 	if attributed_at.is_empty():
 		# Repeated notifications describe the same observation until content changes.
 		# Reuse its occurrence time even across retry/restart.
-		var pending: Dictionary = _pending_attributions.get(clean_provider, {})
 		var content_key := _attribution_digest(_platform, clean_provider, status_value, payload, "")
 		if not pending.is_empty() and pending.get("status") == status_value and pending.get("attribution") == payload:
 			attributed_at = String(pending.get("attributedAt", ""))
@@ -749,12 +759,15 @@ func _repair_legacy_attribution_digest(provider: String) -> void:
 func _send_pending_attribution(provider: String) -> Dictionary:
 	if not _attribution_allowed:
 		return {"ok": false, "accepted": 0, "error": "attribution_paused"}
-	_repair_legacy_attribution_digest(provider)
+	var acknowledged_hash := _ack_hash(_attribution_acks().get(provider))
+	# An acknowledged legacy envelope only needs cleanup, never a new digest.
+	if acknowledged_hash != String(_pending_attributions[provider].get("attributionHash", "")):
+		_repair_legacy_attribution_digest(provider)
 	var body: Dictionary = _pending_attributions[provider].duplicate(true)
 	# A server acknowledgement is persisted before the pending envelope is
 	# removed. If that cleanup failed before a restart, reconcile storage without
 	# sending the already acknowledged occurrence over the network again.
-	if _ack_hash(_attribution_acks().get(provider)) == String(body["attributionHash"]):
+	if acknowledged_hash == String(body["attributionHash"]):
 		if _remove_pending_attribution(provider, body):
 			_pending_work_changed()
 			_retry_states.erase("attribution:" + provider)
