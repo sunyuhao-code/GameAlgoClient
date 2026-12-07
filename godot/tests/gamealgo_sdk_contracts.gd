@@ -678,20 +678,23 @@ func _test_registered_ad_placement() -> void:
 	var client := _make_client({"transport": transport})
 	await client.refresh(true)
 	var id := String(fixture["adPlacementId"])
+	var invalid_ids: Array = fixture["invalidIds"]
 	_check(not client.tracker.has_method("track_ad"), "new SDK exposes only registered placement tracking")
-	for invalid: String in fixture["invalidIds"]:
-		_check(not client.tracker.track_ad_placement(invalid, 0), "invalid placement ID is refused")
 	_check(not client.tracker.track_ad_placement(id, NAN), "NaN revenue is refused")
 	_check(not client.tracker.track_ad_placement(id, INF), "infinite revenue is refused")
 	_check(client.tracker.track_ad_placement(id, fixture["revenue"], fixture["network"], fixture["payload"]), "registered placement is admitted")
 	_check(client.tracker.track_ad_placement(id, 0), "zero revenue is admitted")
+	for invalid: String in invalid_ids:
+		_check(client.tracker.track_ad_placement(invalid, 0), "invalid placement ID falls back without dropping ad_view")
 	await client.flush()
 	var bodies := transport.bodies_for("/v1/events/batch")
 	_check(bodies.size() == 1, "registered ads use existing batch upload")
 	var events: Array = bodies[0]["events"]
-	_check(events.size() == 2, "invalid calls do not enter the queue")
+	_check(events.size() == 2 + invalid_ids.size(), "valid and unregistered fallback calls enter the queue")
 	_check(events[0]["eventType"] == "ad_view", "registered ads are standard ad_view")
 	_check(events[0]["payload"] == fixture["expectedPayload"], "registered ad matches shared wire fixture")
+	_check(events[2]["payload"].get("adPlacementUnregistered", false) == true, "fallback ad marks unregistered placement")
+	_check(events[2]["payload"].get("placement", "") == "未登记广告位", "blank fallback ad uses default placement")
 	_check(fixture["payload"]["placement"] == "legacy-name", "registered ads do not mutate caller payload")
 	client.free()
 

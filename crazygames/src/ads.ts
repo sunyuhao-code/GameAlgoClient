@@ -37,7 +37,10 @@ export class CrazyGamesAds {
 
   private async show(adType: CrazyGamesAdType, id: string, callbacks: GamePropelCrazyGamesAdCallbacks, payload: Record<string, JsonValue>): Promise<void> {
     if (this.closed) throw new Error("GamePropel client is closed");
-    if (!/^gap_[a-f0-9]{32}$/.test(id)) throw new Error("Invalid GamePropel adPlacementId");
+    const validPlacementId = typeof id === "string" && /^gap_[a-f0-9]{32}$/.test(id);
+    if (!validPlacementId) {
+      try { this.logger?.("[GamePropelSDK] CrazyGames ad called with invalid adPlacementId; preserving ad display and fallback ad_view"); } catch { /* Optional diagnostics. */ }
+    }
     if (!callbacks || typeof callbacks !== "object" || Array.isArray(callbacks) || [callbacks.onStarted, callbacks.onFinished, callbacks.onError].some(value => value !== undefined && typeof value !== "function")) {
       throw new Error("Invalid CrazyGames ad callbacks");
     }
@@ -49,6 +52,9 @@ export class CrazyGamesAds {
     snapshot.hostAdType = adType;
     snapshot.revenueStatus = "unavailable";
     snapshot.hostEnvironment = this.host.environment;
+    if (!validPlacementId && (typeof snapshot.adType !== "string" || !snapshot.adType.trim())) {
+      snapshot.adType = adType === "midgame" ? "interstitial" : "reward";
+    }
     activeSlots.add(nativeAd);
     return new Promise<void>((resolve, reject) => {
       let settled = false, started = false;

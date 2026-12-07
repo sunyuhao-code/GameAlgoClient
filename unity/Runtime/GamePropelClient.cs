@@ -98,7 +98,7 @@ namespace GamePropel
         public Task<bool> TrackAdAsync(string adPlacementId, double revenue, string network = null, JsonObject payload = null)
         {
             if (double.IsNaN(revenue) || double.IsInfinity(revenue)) throw new ArgumentOutOfRangeException(nameof(revenue));
-            return Track("ad", new JsonObject { ["adPlacementId"] = Required(adPlacementId, nameof(adPlacementId)), ["revenue"] = revenue,
+            return Track("ad", new JsonObject { ["adPlacementId"] = adPlacementId ?? "", ["revenue"] = revenue,
                 ["network"] = network, ["payload"] = Payload(payload) });
         }
         public Task<bool> TrackPurchaseAsync(string productId, double revenue, string currency, JsonObject payload = null)

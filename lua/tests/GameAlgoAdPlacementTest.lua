@@ -39,10 +39,25 @@ local adPlacementFixture = cjson.decode(readFile("protocol/fixtures/ad-placement
 GameAlgo.Init({ gameKey = "ga_live_fixture_key", userId = "registered-ad-user", sessionId = "registered-ad-session", experimentIntegrationVersion = 1, transport = transport, autoFetch = false, preloadConfigFiles = false })
 GameAlgo.FetchConfig(function(error) assert(error == nil, tostring(error)) end)
 local requestsBeforeRegisteredAd = #eventRequests
-for _, id in ipairs(adPlacementFixture.invalidIds) do assert(GameAlgo.TrackAdPlacement(id, 0) == false) end
+for _, id in ipairs(adPlacementFixture.invalidIds) do
+    assert(GameAlgo.TrackAdPlacement(id, 0, { trackId = "fallback-track" }) == true)
+    local fallbackEvent = eventRequests[#eventRequests].events[1]
+    assert(fallbackEvent.eventType == "ad_view")
+    assert(fallbackEvent.payload.adPlacementId == nil)
+    assert(fallbackEvent.payload.adPlacementUnregistered == true)
+    assert(fallbackEvent.payload.trackId == "fallback-track")
+    assert(fallbackEvent.payload.adType == "unknown")
+    local trimmed = id:match("^%s*(.-)%s*$") or ""
+    assert(fallbackEvent.payload.placement == (trimmed ~= "" and trimmed or "未登记广告位"))
+end
+assert(GameAlgo.TrackAdPlacement(nil, 0, { trackId = "nil-track" }) == true)
+assert(eventRequests[#eventRequests].events[1].payload.placement == "未登记广告位")
+assert(eventRequests[#eventRequests].events[1].payload.trackId == "nil-track")
+local requestsAfterFallbackAds = #eventRequests
 assert(GameAlgo.TrackAdPlacement(adPlacementFixture.adPlacementId, 0 / 0) == false)
 assert(GameAlgo.TrackAdPlacement(adPlacementFixture.adPlacementId, math.huge) == false)
-assert(#eventRequests == requestsBeforeRegisteredAd)
+assert(#eventRequests == requestsAfterFallbackAds)
+requestsBeforeRegisteredAd = requestsAfterFallbackAds
 assert(GameAlgo.TrackAdPlacement(adPlacementFixture.adPlacementId, adPlacementFixture.revenue, adPlacementFixture.network, adPlacementFixture.payload))
 local registeredAd = nil
 for index = requestsBeforeRegisteredAd + 1, #eventRequests do
@@ -145,11 +160,18 @@ assert(GameAlgo.ShowRewardVideoAd(id) == false and adCount() == before)
 
 local nativeCalls = 0
 sdk = { ShowRewardVideoAd = function(_, callback) nativeCalls = nativeCalls + 1; callback(syncResult); return true end }
-assert(GameAlgo.ShowRewardVideoAd("invalid", function() end) == false)
 assert(GameAlgo.ShowRewardVideoAd(id, "invalid") == false)
 assert(GameAlgo.ShowRewardVideoAd(id, nil, { invalid = 0/0 }) == false)
 assert(nativeCalls == 0)
-assert(adCount() == before, "invalid arguments do not request or report an ad")
+assert(adCount() == before, "invalid callback/payload arguments do not request or report an ad")
+assert(GameAlgo.ShowRewardVideoAd("stamina", function() end) == true)
+assert(nativeCalls == 1)
+assert(adCount() == before + 1, "unregistered adPlacementId still shows ad and preserves ad_view")
+assert(eventRequests[#eventRequests].events[1].payload.adPlacementUnregistered == true)
+assert(eventRequests[#eventRequests].events[1].payload.placement == "stamina")
+assert(eventRequests[#eventRequests].events[1].payload.adType == "reward")
+assert(eventRequests[#eventRequests].events[1].payload.trackId == "synchronous")
+before = adCount()
 assert(GameAlgo.ShowRewardVideoAd(id, function() error("business failure") end))
 assert(adCount() == before + 1, "business exceptions do not suppress tracking or change acceptance")
 

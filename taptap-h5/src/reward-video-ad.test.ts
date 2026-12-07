@@ -404,11 +404,20 @@ test("client.close releases pending ads and makes retained host callbacks inert"
 
 test("invalid arguments and missing host reject before creating an ad", async (t) => {
   const h = await harness(t);
-  await assert.rejects(h.client.showRewardVideoAd("name-not-id", { adUnitId: "native-unit" }), /adPlacementId/);
   await assert.rejects(h.client.showRewardVideoAd(placement, { adUnitId: " " }), /options/);
   await assert.rejects(h.client.showRewardVideoAd(placement, { adUnitId: "native-unit", onClose: true } as unknown as GameAlgoRewardVideoAdOptions), /options/);
   await assert.rejects(h.client.showRewardVideoAd(placement, { adUnitId: "native-unit" }, [] as never), /payload/);
   assert.equal(h.ads.length, 0);
+  const unregisteredShow = h.client.showRewardVideoAd("name-not-id", { adUnitId: "native-unit" });
+  await waitUntil(() => h.ads.length === 1 && h.ads[0].calls.includes("show"));
+  h.ads[0].close({ isEnded: true, extra: JSON.stringify({ track_id: "unregistered-track" }) });
+  await unregisteredShow;
+  assert.equal(h.events().length, 1);
+  assert.equal(h.events()[0].payload?.adPlacementId, undefined);
+  assert.equal(h.events()[0].payload?.adPlacementUnregistered, true);
+  assert.equal(h.events()[0].payload?.placement, "name-not-id");
+  assert.equal(h.events()[0].payload?.adType, "reward");
+  assert.equal(h.events()[0].payload?.trackId, "unregistered-track");
   Reflect.deleteProperty(globalThis, "tap");
   await assert.rejects(h.client.showRewardVideoAd(placement, { adUnitId: "native-unit" }), /unavailable/);
 });

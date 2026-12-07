@@ -758,14 +758,35 @@ public final class GameAlgoEventTracker implements AutoCloseable {
 
     /** Static placement fields are supplied by the server's registered definition. */
     public boolean trackAdPlacement(String adPlacementId, double revenue, String network, Map<String, Object> payload) {
-        if (adPlacementId == null || !adPlacementId.matches("^gap_[a-f0-9]{32}$") || !Double.isFinite(revenue)) {
+        if (!Double.isFinite(revenue)) {
             return false;
         }
         Map<String, Object> merged = copyPayload(payload);
-        merged.remove("placement");
-        merged.remove("adType");
-        merged.remove("currency");
-        merged.put("adPlacementId", adPlacementId);
+        boolean validId = adPlacementId != null && adPlacementId.matches("^gap_[a-f0-9]{32}$");
+        if (validId) {
+            merged.remove("placement");
+            merged.remove("adType");
+            merged.remove("currency");
+            merged.put("adPlacementId", adPlacementId);
+        } else {
+            String rawId = adPlacementId == null ? "" : adPlacementId.trim();
+            if (rawId.length() > 128) {
+                rawId = rawId.substring(0, 128);
+            }
+            merged.remove("adPlacementId");
+            merged.put("adPlacementUnregistered", Boolean.TRUE);
+            if (!rawId.isEmpty()) {
+                merged.put("invalidAdPlacementId", rawId);
+            }
+            Object existingPlacement = merged.get("placement");
+            if (!(existingPlacement instanceof String) || isBlank((String) existingPlacement)) {
+                merged.put("placement", rawId.isEmpty() ? "未登记广告位" : rawId);
+            }
+            Object existingAdType = merged.get("adType");
+            if (!(existingAdType instanceof String) || isBlank((String) existingAdType)) {
+                merged.put("adType", "unknown");
+            }
+        }
         merged.put("revenue", revenue);
         if (!isBlank(network)) {
             merged.put("network", network);

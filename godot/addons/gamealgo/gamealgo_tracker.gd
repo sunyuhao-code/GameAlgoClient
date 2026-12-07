@@ -781,22 +781,42 @@ func track_milestone(
 	return track("milestone", merged)
 
 
+func _is_valid_ad_placement_id(ad_placement_id: String) -> bool:
+	if ad_placement_id.length() != 36 or not ad_placement_id.begins_with("gap_"):
+		return false
+	for character: String in ad_placement_id.substr(4):
+		if not "0123456789abcdef".contains(character):
+			return false
+	return true
+
+
 func track_ad_placement(
 	ad_placement_id: String,
 	revenue: float,
 	network: String = "",
 	payload: Variant = {}
 ) -> bool:
-	if ad_placement_id.length() != 36 or not ad_placement_id.begins_with("gap_") or not is_finite(revenue):
+	if not is_finite(revenue):
 		return false
-	for character: String in ad_placement_id.substr(4):
-		if not "0123456789abcdef".contains(character):
-			return false
 	var merged: Dictionary = payload.duplicate(true) if payload is Dictionary else {}
-	merged.erase("placement")
-	merged.erase("adType")
-	merged.erase("currency")
-	merged["adPlacementId"] = ad_placement_id
+	if _is_valid_ad_placement_id(ad_placement_id):
+		merged.erase("placement")
+		merged.erase("adType")
+		merged.erase("currency")
+		merged["adPlacementId"] = ad_placement_id
+	else:
+		var raw_id: String = ad_placement_id.strip_edges().substr(0, 128)
+		merged.erase("adPlacementId")
+		merged["adPlacementUnregistered"] = true
+		if not raw_id.is_empty():
+			merged["invalidAdPlacementId"] = raw_id
+		var existing_placement: String = str(merged.get("placement", "")).strip_edges() if merged.get("placement") is String else ""
+		if existing_placement.is_empty():
+			merged["placement"] = raw_id if not raw_id.is_empty() else "未登记广告位"
+		var existing_ad_type: String = str(merged.get("adType", "")).strip_edges() if merged.get("adType") is String else ""
+		if existing_ad_type.is_empty():
+			merged["adType"] = "unknown"
+		_log("track_ad_placement received invalid adPlacementId=%s; preserving ad_view with unregistered fallback" % [raw_id if not raw_id.is_empty() else "<empty>"])
 	merged["revenue"] = revenue
 	if not network.is_empty():
 		merged["network"] = network

@@ -818,14 +818,33 @@ public actor GameAlgoEventTracker {
         network: String? = nil,
         payload: JSONValue = .object([:])
     ) -> Bool {
-        guard adPlacementId.utf8.count == 36,
-              adPlacementId.range(of: "^gap_[a-f0-9]{32}$", options: .regularExpression) != nil,
-              revenue.isFinite else { return false }
+        guard revenue.isFinite else { return false }
         var merged = payload.objectValue ?? [:]
-        merged.removeValue(forKey: "placement")
-        merged.removeValue(forKey: "adType")
-        merged.removeValue(forKey: "currency")
-        merged["adPlacementId"] = .string(adPlacementId)
+        let validId = adPlacementId.utf8.count == 36
+            && adPlacementId.range(of: "^gap_[a-f0-9]{32}$", options: .regularExpression) != nil
+        if validId {
+            merged.removeValue(forKey: "placement")
+            merged.removeValue(forKey: "adType")
+            merged.removeValue(forKey: "currency")
+            merged["adPlacementId"] = .string(adPlacementId)
+        } else {
+            let trimmed = adPlacementId.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawId = String(trimmed.prefix(128))
+            merged.removeValue(forKey: "adPlacementId")
+            merged["adPlacementUnregistered"] = .bool(true)
+            if !rawId.isEmpty {
+                merged["invalidAdPlacementId"] = .string(rawId)
+            }
+            let existingPlacement = merged["placement"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if existingPlacement.isEmpty {
+                merged["placement"] = .string(rawId.isEmpty ? "未登记广告位" : rawId)
+            }
+            let existingAdType = merged["adType"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if existingAdType.isEmpty {
+                merged["adType"] = .string("unknown")
+            }
+            log("trackAdPlacement received invalid adPlacementId=\(rawId.isEmpty ? "<empty>" : rawId); preserving ad_view with unregistered fallback")
+        }
         merged["revenue"] = .number(revenue)
         if let network, !network.isEmpty {
             merged["network"] = .string(network)

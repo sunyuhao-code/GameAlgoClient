@@ -1863,13 +1863,27 @@ export class GameAlgoEventTracker {
     networkOrPayload?: string | JsonValue,
     payload: JsonValue = {},
   ): boolean {
-    if (typeof adPlacementId !== "string" || adPlacementId.length !== 36 || !/^gap_[a-f0-9]{32}$/.test(adPlacementId) || !Number.isFinite(revenue)) return false;
+    if (!Number.isFinite(revenue)) return false;
     const network = typeof networkOrPayload === "string" ? networkOrPayload : undefined;
     const merged = objectPayload(typeof networkOrPayload === "string" ? payload : (networkOrPayload ?? payload));
-    delete merged.placement;
-    delete merged.adType;
-    delete merged.currency;
-    merged.adPlacementId = adPlacementId;
+    const validId = typeof adPlacementId === "string" && adPlacementId.length === 36 && /^gap_[a-f0-9]{32}$/.test(adPlacementId);
+    if (validId) {
+      delete merged.placement;
+      delete merged.adType;
+      delete merged.currency;
+      merged.adPlacementId = adPlacementId;
+    } else {
+      const rawId = typeof adPlacementId === "string" ? adPlacementId.trim().slice(0, 128) : "";
+      delete merged.adPlacementId;
+      merged.adPlacementUnregistered = true;
+      if (rawId) merged.invalidAdPlacementId = rawId;
+      if (typeof merged.placement !== "string" || !merged.placement.trim()) {
+        merged.placement = rawId || "未登记广告位";
+      }
+      if (typeof merged.adType !== "string" || !merged.adType.trim()) {
+        merged.adType = "unknown";
+      }
+    }
     merged.revenue = revenue;
     if (network) merged.network = network;
     return this.track("ad_view", merged);

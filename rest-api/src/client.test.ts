@@ -1370,18 +1370,25 @@ test("trackAdPlacement sends the shared ID-only contract, rejects invalid input 
   try {
     assert.equal(await client.waitForReady(), true);
     assert.equal("trackAd" in client.tracker, false, "new SDK exposes only the registered placement API");
-    for (const id of fixture.invalidIds) assert.equal(client.tracker.trackAdPlacement(id, 0), false, JSON.stringify(id));
     for (const value of [NaN, Infinity, -Infinity]) assert.equal(client.tracker.trackAdPlacement(fixture.adPlacementId, value), false);
     assert.equal(client.tracker.trackAdPlacement(fixture.adPlacementId, fixture.revenue, fixture.network, fixture.payload), true);
     assert.equal(client.tracker.trackAdPlacement(fixture.adPlacementId, 0, { trackId: "zero" }), true);
     assert.equal(client.tracker.trackAdPlacement(fixture.adPlacementId, 0), true);
+    for (const id of fixture.invalidIds) assert.equal(client.tracker.trackAdPlacement(id, 0, { trackId: "fallback" }), true, JSON.stringify(id));
     await assert.rejects(client.tracker.flush());
     await client.tracker.flush();
-    assert.equal(uploaded.length, 3);
+    assert.equal(uploaded.length, 3 + fixture.invalidIds.length);
     assert.equal(uploaded[0].eventType, "ad_view");
     assert.deepEqual(uploaded[0].payload, fixture.expectedPayload);
     assert.deepEqual(uploaded[1].payload, { adPlacementId: fixture.adPlacementId, revenue: 0, trackId: "zero" });
     assert.deepEqual(uploaded[2].payload, { adPlacementId: fixture.adPlacementId, revenue: 0 });
+    assert.equal(uploaded[3].payload.adPlacementId, undefined);
+    assert.equal(uploaded[3].payload.adPlacementUnregistered, true);
+    assert.equal(uploaded[3].payload.placement, "未登记广告位");
+    assert.equal(uploaded[3].payload.adType, "unknown");
+    assert.equal(uploaded[3].payload.trackId, "fallback");
+    assert.equal(uploaded[4].payload.placement, "revive");
+    assert.equal(uploaded[4].payload.invalidAdPlacementId, "revive");
     assert.equal(attempts[0][0].eventId, attempts[1][0].eventId);
     assert.equal(fixture.payload.placement, "legacy-name");
     assert.equal(fixture.payload.revenue, 999);

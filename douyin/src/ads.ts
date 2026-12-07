@@ -28,12 +28,15 @@ export class DouyinRewardAds {
 
   private async show(unit: string, id: string, callbacks: RewardVideoAdCallbacks, payload: Record<string, JsonValue>): Promise<void> {
     if (this.closed) throw new Error("GamePropel client is closed");
-    if (!/^gap_[a-f0-9]{32}$/.test(id)) throw new Error("Invalid GamePropel adPlacementId");
+    const validPlacementId = typeof id === "string" && /^gap_[a-f0-9]{32}$/.test(id);
     if (!callbacks || typeof callbacks !== "object" || Array.isArray(callbacks)
       || [callbacks.onClose, callbacks.onError].some(value => value !== undefined && typeof value !== "function")) throw new Error("Invalid Douyin ad callbacks");
     if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new Error("Ad payload must be an object");
     const snapshot = JSON.parse(JSON.stringify(payload)) as Record<string, JsonValue>;
     delete snapshot.trackId;
+    if (!validPlacementId && (typeof snapshot.adType !== "string" || !snapshot.adType.trim())) {
+      snapshot.adType = "reward";
+    }
     const slot = this.acquire(unit);
     if (slot.cancel) throw new Error("Douyin rewarded ad is busy");
     let active = true, errorNotified = false, fallbackPending = false;

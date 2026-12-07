@@ -58,8 +58,9 @@ export class RewardVideoManager {
     payload: Record<string, JsonValue> = {},
   ): Promise<void> {
     if (this.closed) throw new Error("GameAlgo client is closed");
-    if (typeof adPlacementId !== "string" || !/^gap_[a-f0-9]{32}$/.test(adPlacementId)) {
-      throw new Error("Invalid GameAlgo adPlacementId");
+    const validPlacementId = typeof adPlacementId === "string" && /^gap_[a-f0-9]{32}$/.test(adPlacementId);
+    if (!validPlacementId) {
+      try { this.options.logger?.(`[GameAlgoSDK] reward ad called with invalid adPlacementId; preserving ad display and fallback ad_view`); } catch { /* Optional diagnostics. */ }
     }
     validateRewardVideoAdUnit(options);
     if ((options.onClose !== undefined && typeof options.onClose !== "function")
@@ -69,6 +70,9 @@ export class RewardVideoManager {
     if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new Error("Ad payload must be an object");
     const snapshot = JSON.parse(JSON.stringify(payload)) as Record<string, JsonValue>;
     delete snapshot.trackId;
+    if (!validPlacementId && (typeof snapshot.adType !== "string" || !snapshot.adType.trim())) {
+      snapshot.adType = "reward";
+    }
     if (this.options.elapsed) {
       delete snapshot.adElapsedMs;
       delete snapshot.adElapsedSource;

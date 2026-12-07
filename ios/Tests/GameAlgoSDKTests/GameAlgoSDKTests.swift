@@ -1269,19 +1269,16 @@ final class GameAlgoSDKTests: XCTestCase {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let fixture = try JSONSerialization.jsonObject(with: Data(contentsOf: root.appendingPathComponent("protocol/fixtures/ad-placement-event.json"))) as! [String: Any]
         let id = fixture["adPlacementId"] as! String
+        let invalidIds = fixture["invalidIds"] as! [String]
         let httpClient = MockHTTPClient()
         try await httpClient.enqueueJSON(configResponse(version: "v1"))
-        try await httpClient.enqueueJSON(["ok": true, "accepted": 2])
+        try await httpClient.enqueueJSON(["ok": true, "accepted": 2 + invalidIds.count])
         let suiteName = "GameAlgoSDKTests.registeredAd.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
         let sdk = GameAlgoSDK(gameKey: gameKey, baseURL: URL(string: "https://gamealgo.test")!,experimentIntegrationVersion: 1,  httpClient: httpClient, userIdentityStore: GameAlgoUserIdentityStore(userDefaults: defaults), userId: "u1", eventFlushInterval: 0)
         let ready = await sdk.waitForReady()
         XCTAssertTrue(ready)
-        for invalid in fixture["invalidIds"] as! [String] {
-            let accepted = await sdk.tracker.trackAdPlacement(adPlacementId: invalid, revenue: 0)
-            XCTAssertFalse(accepted)
-        }
         for value in [Double.nan, .infinity, -.infinity] {
             let accepted = await sdk.tracker.trackAdPlacement(adPlacementId: id, revenue: value)
             XCTAssertFalse(accepted)
@@ -1291,13 +1288,20 @@ final class GameAlgoSDKTests: XCTestCase {
         XCTAssertTrue(accepted)
         let zero = await sdk.tracker.trackAdPlacement(adPlacementId: id, revenue: 0)
         XCTAssertTrue(zero)
+        for invalid in invalidIds {
+            let fallbackAccepted = await sdk.tracker.trackAdPlacement(adPlacementId: invalid, revenue: 0)
+            XCTAssertTrue(fallbackAccepted)
+        }
         await sdk.tracker.flush()
         let requests = await httpClient.requests
         let body = try JSONSerialization.jsonObject(with: requests[1].body!) as! [String: Any]
         let events = body["events"] as! [[String: Any]]
-        XCTAssertEqual(events.count, 2)
+        XCTAssertEqual(events.count, 2 + invalidIds.count)
         XCTAssertEqual(events[0]["eventType"] as? String, "ad_view")
         XCTAssertEqual(events[0]["payload"] as? NSDictionary, fixture["expectedPayload"] as? NSDictionary)
+        let fallbackPayload = events[2]["payload"] as? [String: Any]
+        XCTAssertEqual(fallbackPayload?["adPlacementUnregistered"] as? Bool, true)
+        XCTAssertEqual(fallbackPayload?["placement"] as? String, "未登记广告位")
         XCTAssertEqual(payload.objectValue?["placement"], .string("legacy-name"))
     }
 

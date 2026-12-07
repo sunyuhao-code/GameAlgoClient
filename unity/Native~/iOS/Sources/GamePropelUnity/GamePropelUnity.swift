@@ -133,7 +133,7 @@ final class UnityBridge: @unchecked Sendable {
             return .bool(try await sdk.tracker.trackMilestone(milestoneType: required(args, "type"), milestonePoint: required(args, "point"), payload: payload))
         case "ad":
             guard let revenue = args["revenue"]?.doubleValue, revenue.isFinite else { throw UnityBridgeError.invalid("Invalid revenue") }
-            return .bool(try await sdk.tracker.trackAdPlacement(adPlacementId: required(args, "adPlacementId"), revenue: revenue, network: args["network"]?.stringValue, payload: payload))
+            return .bool(await sdk.tracker.trackAdPlacement(adPlacementId: args["adPlacementId"]?.stringValue ?? "", revenue: revenue, network: args["network"]?.stringValue, payload: payload))
         case "purchase":
             guard let revenue = args["revenue"]?.doubleValue, revenue.isFinite else { throw UnityBridgeError.invalid("Invalid revenue") }
             return .bool(try await sdk.tracker.trackPurchase(productId: required(args, "productId"), revenue: revenue, currency: required(args, "currency"), payload: payload))

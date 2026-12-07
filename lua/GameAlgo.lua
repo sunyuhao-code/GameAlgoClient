@@ -3173,16 +3173,34 @@ local function validAdPlacementId(adPlacementId)
         and adPlacementId:match("^gap_[a-f0-9]+$") ~= nil
 end
 
-local function setAdFields(payload, adPlacementId, revenue, network)
-    payload.placement, payload.adType, payload.currency = nil, nil, nil
-    payload.adPlacementId, payload.revenue = adPlacementId, revenue
+local function setAdFields(payload, adPlacementId, revenue, network, fallbackAdType)
+    if validAdPlacementId(adPlacementId) then
+        payload.placement, payload.adType, payload.currency = nil, nil, nil
+        payload.adPlacementId, payload.revenue = adPlacementId, revenue
+    else
+        local function trim(value)
+            if type(value) ~= "string" then return "" end
+            return value:match("^%s*(.-)%s*$") or ""
+        end
+        local rawId = trim(adPlacementId)
+        if #rawId > 128 then rawId = rawId:sub(1, 128) end
+        payload.adPlacementId = nil
+        payload.adPlacementUnregistered = true
+        if rawId ~= "" then payload.invalidAdPlacementId = rawId end
+        if trim(payload.placement) == "" then
+            payload.placement = rawId ~= "" and rawId or "未登记广告位"
+        end
+        if trim(payload.adType) == "" then
+            payload.adType = fallbackAdType or "unknown"
+        end
+        payload.revenue = revenue
+        log("ad_view using unregistered placement fallback; invalid adPlacementId="
+            .. (rawId ~= "" and rawId or "<empty>"))
+    end
     if network and network ~= "" then payload.network = network end
 end
 
 function GameAlgo.TrackAdPlacement(adPlacementId, revenue, network, payload)
-    if not validAdPlacementId(adPlacementId) then
-        return false, "adPlacementId must be gap_ followed by 32 lowercase hex characters"
-    end
     if type(revenue) ~= "number" or revenue ~= revenue or revenue == math.huge or revenue == -math.huge then
         return false, "revenue must be a finite number"
     end
@@ -3192,7 +3210,7 @@ function GameAlgo.TrackAdPlacement(adPlacementId, revenue, network, payload)
     end
     local merged, payloadError = preparePayload(payload)
     if payloadError then return false, payloadError end
-    setAdFields(merged, adPlacementId, revenue, network)
+    setAdFields(merged, adPlacementId, revenue, network, nil)
     local tracked = GameAlgo.Track("ad_view", merged)
     return tracked
 end
@@ -3203,11 +3221,15 @@ local function queueRewardResult(owner, contextAtRequest, queueLimit, placement,
     local current = state_.sessionAttribution
     if not owner or not current then return false end
     if current == owner and (not contextAtRequest or contextAtRequest == current.contextId) then
+        if not validAdPlacementId(placement)
+            and (type(payload.adType) ~= "string" or (payload.adType:match("^%s*(.-)%s*$") or "") == "") then
+            payload.adType = "reward"
+        end
         return GameAlgo.TrackAdPlacement(placement, 0, "taptap", payload)
     end
     local attribution = { userId = owner.userId, accountUserId = owner.accountUserId, sessionId = owner.sessionId,
         isDebug = owner.isDebug, contextId = contextAtRequest or owner.contextId }
-    setAdFields(payload, placement, 0, "taptap")
+    setAdFields(payload, placement, 0, "taptap", "reward")
     if current.queueKey == owner.queueKey then
         if not attribution.contextId and current.isDebug == owner.isDebug then
             attribution.contextId = current.contextId
@@ -3233,11 +3255,11 @@ end
 ---@return boolean accepted
 ---@return string|nil error
 function GameAlgo.ShowRewardVideoAd(adPlacementId, callback, payload)
-    if not validAdPlacementId(adPlacementId) then
-        return false, "adPlacementId must be gap_ followed by 32 lowercase hex characters"
-    end
     if callback ~= nil and type(callback) ~= "function" then
         return false, "callback must be a function or nil"
+    end
+    if not validAdPlacementId(adPlacementId) then
+        log("ShowRewardVideoAd called with invalid adPlacementId; preserving ad display and fallback ad_view")
     end
     local snapshot, payloadError = preparePayload(payload)
     if payloadError then return false, payloadError end

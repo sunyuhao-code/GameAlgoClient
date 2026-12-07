@@ -130,7 +130,7 @@ public final class GamePropelUnityBridge {
                 }
                 return null;
             case "milestone": return client.tracker().trackMilestone(required(args, "type"), required(args, "point"), payload);
-            case "ad": return client.tracker().trackAdPlacement(required(args, "adPlacementId"), args.getDouble("revenue"), optional(args, "network"), payload);
+            case "ad": return client.tracker().trackAdPlacement(optional(args, "adPlacementId"), args.getDouble("revenue"), optional(args, "network"), payload);
             case "purchase": return client.tracker().trackPurchase(required(args, "productId"), args.getDouble("revenue"), required(args, "currency"), payload);
             case "ddaRecord": client.dda(required(args, "strategy")).recordBehavior(required(args, "behavior"), args.getDouble("amount")); return null;
             case "ddaComplete": client.dda(required(args, "strategy")).completeStep(optional(args, "stepId")); return null;
