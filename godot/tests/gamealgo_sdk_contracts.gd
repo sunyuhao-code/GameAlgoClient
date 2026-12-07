@@ -83,7 +83,10 @@ class TransportFixture:
 					"body": PackedByteArray(), "error": "http_503",
 				}
 			var sent: Variant = JSON.parse_string(String(spec.get("body", "")))
-			var echoed := String(sent.get("attributionHash", "")) if sent is Dictionary else ""
+			var echoed := Util.sha256_text(Util.canonical_json({
+				"platform": sent.platform, "provider": sent.provider, "status": sent.status,
+				"attribution": sent.attribution, "attributedAt": sent.attributedAt,
+			}))
 			return _json({
 				"ok": true,
 				"accepted": 1,
@@ -442,6 +445,8 @@ func _run() -> void:
 	await _test_unbound_sessions_survive_restart()
 	await _test_overlapping_config_sessions()
 	await _test_attribution_autonomous_retry()
+	await _test_legacy_default_observation_time(false)
+	await _test_legacy_default_observation_time(true)
 	await _test_attribution_ack_cleanup_survives_restart()
 	await _test_attribution_consent_and_restart()
 	await _test_attribution_newer_value_race()
@@ -2114,6 +2119,35 @@ func _test_attribution_autonomous_retry() -> void:
 	_check(bodies.size() == 2 and bodies.back() == original, "autonomous attribution retry preserves exact occurrence and identity")
 	client._process(61.0)
 	_check(transport.bodies_for("/v1/attribution").size() == 2, "acknowledged attribution is not retried again")
+	client.free()
+
+
+func _test_legacy_default_observation_time(callback_first: bool) -> void:
+	var storage := MemoryStore.new()
+	var offline := RecoveryTransport.new()
+	var old := _recovery_client(storage, offline, "before-upgrade")
+	await old.start()
+	offline.attribution_ok = false
+	var payload := {"network":"paid"}
+	await old.set_attribution("adjust", payload, {"attributed_at":"2026-01-01T00:00:00.000Z"})
+	var key: String = "pending_attribution_" + old._namespace
+	var body: Dictionary = storage.values[key]["adjust"]
+	# Simulate the pre-fix queue: observation timestamp in the body, none in its digest.
+	body["attributionHash"] = Util.sha256_text(Util.canonical_json({
+		"platform":body.platform, "provider":"adjust", "status":body.status, "attribution":payload, "attributedAt":"",
+	}))
+	old.free()
+	var recovered := RecoveryTransport.new()
+	var client := _recovery_client(storage, recovered, "after-upgrade")
+	if callback_first: await client.set_attribution("adjust", payload)
+	await client.start()
+	client._process(61.0)
+	var bodies := recovered.bodies_for("/v1/attribution")
+	_check(bodies.size() == 1 and bodies[0].attributedAt == "2026-01-01T00:00:00.000Z" and bodies[0].sessionId == body.sessionId and bodies[0].contextId == body.contextId,
+			"repair legacy digest without retiming original observation")
+	var result: Dictionary = await client.set_attribution("adjust", payload)
+	_check(result.get("accepted") == 0 and recovered.bodies_for("/v1/attribution").size() == 1,
+			"replay of the same content reuses its recovered timestamp and server ACK")
 	client.free()
 
 
