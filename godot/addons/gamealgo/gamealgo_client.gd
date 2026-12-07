@@ -680,14 +680,37 @@ func _queue_attribution(provider: String, attribution: Dictionary, options: Dict
 	)
 	var attributed_at := GameAlgoUtil.clean(options.get("attributed_at", ""))
 	var hash_value := GameAlgoUtil.clean(options.get("attribution_hash", ""))
-	if hash_value.is_empty():
-		hash_value = GameAlgoUtil.sha256_text(GameAlgoUtil.canonical_json({
-			"platform": _platform, "provider": clean_provider, "status": status_value,
-			"attribution": payload, "attributedAt": attributed_at,
-		}))
 	var acknowledged := _attribution_acks()
+	var ack: Variant = acknowledged.get(clean_provider)
+	var pending: Dictionary = _pending_attributions.get(clean_provider, {})
+	if attributed_at.is_empty() and hash_value.is_empty() and not _attribution_inflight.has(clean_provider):
+		# Older SDKs acknowledged the empty-time content hash as a string. Do not
+		# turn that durable acknowledgement into a new occurrence on upgrade.
+		var legacy_content_hash := _attribution_digest(_platform, clean_provider, status_value, payload, "")
+		if pending.is_empty() and ack is String and ack == legacy_content_hash:
+			return {"ok": true, "accepted": 0, "attributionHash": ack}
+		if not pending.is_empty() and pending.get("platform") == _platform \
+				and pending.get("status") == status_value and pending.get("attribution") == payload \
+				and _ack_hash(ack) == String(pending.get("attributionHash", "")):
+			return await _send_pending_attribution(clean_provider)
+	# An identical callback may beat the restart worker. Repair the old wire
+	# digest in place before comparing it so its original context/session survive.
+	if _pending_attributions.has(clean_provider):
+		_repair_legacy_attribution_digest(clean_provider)
+	if attributed_at.is_empty():
+		# Repeated notifications describe the same observation until content changes.
+		# Reuse its occurrence time even across retry/restart.
+		var content_key := _attribution_digest(_platform, clean_provider, status_value, payload, "")
+		if not pending.is_empty() and pending.get("status") == status_value and pending.get("attribution") == payload:
+			attributed_at = String(pending.get("attributedAt", ""))
+		elif pending.is_empty() and ack is Dictionary and ack.get("content") == content_key:
+			attributed_at = String(ack.get("time", ""))
+		if attributed_at.is_empty():
+			attributed_at = GameAlgoUtil.utc_timestamp()
+	if hash_value.is_empty():
+		hash_value = _attribution_digest(_platform, clean_provider, status_value, payload, attributed_at)
 	if not _pending_attributions.has(clean_provider) and not _attribution_inflight.has(clean_provider) \
-			and String(acknowledged.get(clean_provider, "")) == hash_value:
+			and _ack_hash(ack) == hash_value:
 		return {"ok": true, "accepted": 0, "attributionHash": hash_value}
 	# An unchanged callback keeps its original occurrence and session. A newer
 	# callback replaces only the pending slot, never the in-flight request.
@@ -698,7 +721,7 @@ func _queue_attribution(provider: String, attribution: Dictionary, options: Dict
 			"sessionId": tracker.current_session_id(), "contextId": _context_id(),
 			"platform": _platform, "provider": clean_provider, "status": status_value,
 			"attribution": payload,
-			"attributedAt": attributed_at if not attributed_at.is_empty() else GameAlgoUtil.utc_timestamp(),
+			"attributedAt": attributed_at,
 			"attributionHash": hash_value,
 		}
 		var identity_created_at := GameAlgoUtil.clean(_identity.get("userCreatedAt", ""))
@@ -715,20 +738,43 @@ func _queue_attribution(provider: String, attribution: Dictionary, options: Dict
 	return await _send_pending_attribution(clean_provider)
 
 
+static func _ack_hash(ack: Variant) -> String:
+	return String(ack.get("hash", "")) if ack is Dictionary else (ack if ack is String else "")
+
+
+static func _attribution_digest(platform: String, provider: String, state: String, payload: Dictionary, at: String) -> String:
+	return GameAlgoUtil.sha256_text(GameAlgoUtil.canonical_json({
+		"platform": platform, "provider": provider, "status": state, "attribution": payload, "attributedAt": at,
+	}))
+
+
+func _repair_legacy_attribution_digest(provider: String) -> void:
+	var old: Dictionary = _pending_attributions[provider]
+	if String(old.get("attributedAt", "")).is_empty(): return
+	var legacy := _attribution_digest(old.platform, provider, old.status, old.attribution, "")
+	if old.attributionHash == legacy:
+		old.attributionHash = _attribution_digest(old.platform, provider, old.status, old.attribution, old.attributedAt)
+
+
 func _send_pending_attribution(provider: String) -> Dictionary:
 	if not _attribution_allowed:
 		return {"ok": false, "accepted": 0, "error": "attribution_paused"}
+	var acknowledged_hash := _ack_hash(_attribution_acks().get(provider))
+	# An acknowledged legacy envelope only needs cleanup, never a new digest.
+	if acknowledged_hash != String(_pending_attributions[provider].get("attributionHash", "")):
+		_repair_legacy_attribution_digest(provider)
 	var body: Dictionary = _pending_attributions[provider].duplicate(true)
 	# A server acknowledgement is persisted before the pending envelope is
 	# removed. If that cleanup failed before a restart, reconcile storage without
 	# sending the already acknowledged occurrence over the network again.
-	if String(_attribution_acks().get(provider, "")) == String(body["attributionHash"]):
+	if acknowledged_hash == String(body["attributionHash"]):
 		if _remove_pending_attribution(provider, body):
 			_pending_work_changed()
 			_retry_states.erase("attribution:" + provider)
 		else:
 			_schedule_retry("attribution:" + provider)
 		return {"ok": true, "accepted": 0, "attributionHash": body["attributionHash"]}
+	var content_key := _attribution_digest(body.platform, provider, body.status, body.attribution, "")
 	if String(body.get("contextId", "")).is_empty():
 		_schedule_retry("attribution:" + provider)
 		return {"ok": false, "accepted": 0, "error": "context_not_ready"}
@@ -752,7 +798,7 @@ func _send_pending_attribution(provider: String) -> Dictionary:
 		_log("attribution sync failed: provider=%s, error=%s" % [provider, error])
 		return {"ok": false, "accepted": 0, "error": error}
 	var acknowledged := _attribution_acks()
-	acknowledged[provider] = String(body["attributionHash"])
+	acknowledged[provider] = {"hash": body.attributionHash, "content": content_key, "time": body.attributedAt}
 	if not _store_attribution_acks(acknowledged):
 		_schedule_retry("attribution:" + provider)
 		return {"ok": false, "accepted": int(value["accepted"]), "error": "attribution_ack_persistence_failed"}
