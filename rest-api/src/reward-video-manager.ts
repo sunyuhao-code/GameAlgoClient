@@ -10,13 +10,62 @@ export type RewardVideoAdOptions = {
 export type RewardAdSpaceOptions = Pick<RewardVideoAdOptions, "adUnitId">;
 export type RewardVideoAdCallbacks = Omit<RewardVideoAdOptions, "adUnitId">;
 export type RewardAdSpace = { show(adPlacementId: string, callbacks?: RewardVideoAdCallbacks, payload?: Record<string, JsonValue>): Promise<void> };
+export type RewardVideoFailDetails = {
+  errorCode?: string | number;
+  errorMessage?: string;
+  adElapsedMs?: number;
+};
 type ManagerOptions = {
   host: () => RewardVideoHost | undefined;
   logger?: (message: string) => void;
   closeId?: (values: unknown[]) => string | undefined;
   elapsed?: { source: string; now: () => number };
   report: (placementId: string, payload: Record<string, JsonValue>, values: unknown[], closeId: string | undefined) => boolean;
+  reportFail?: (placementId: string, payload: Record<string, JsonValue>, reason: string, details: RewardVideoFailDetails) => boolean;
 };
+
+const MAX_AD_FAIL_ERROR_MESSAGE_LENGTH = 256;
+
+function extractFailDetails(source: unknown): { errorCode?: string | number; errorMessage?: string } {
+  const candidate = Array.isArray(source) ? source[0] : source;
+  if (candidate instanceof Error) {
+    const code = (candidate as { code?: unknown; errCode?: unknown }).errCode
+      ?? (candidate as { code?: unknown }).code;
+    const errorCode = typeof code === "string" || typeof code === "number" ? code : undefined;
+    const msg = candidate.message.trim();
+    return {
+      ...(errorCode !== undefined ? { errorCode } : {}),
+      ...(msg ? { errorMessage: msg.slice(0, MAX_AD_FAIL_ERROR_MESSAGE_LENGTH) } : {}),
+    };
+  }
+  if (candidate && typeof candidate === "object") {
+    const obj = candidate as Record<string, unknown>;
+    const rawCode = obj.errorCode ?? obj.errCode ?? obj.code ?? obj.errno;
+    const errorCode = typeof rawCode === "string" || typeof rawCode === "number" ? rawCode : undefined;
+    const rawMsg = obj.errorMessage ?? obj.errMsg ?? obj.message ?? obj.msg;
+    const msg = typeof rawMsg === "string" ? rawMsg.trim() : "";
+    return {
+      ...(errorCode !== undefined ? { errorCode } : {}),
+      ...(msg ? { errorMessage: msg.slice(0, MAX_AD_FAIL_ERROR_MESSAGE_LENGTH) } : {}),
+    };
+  }
+  if (typeof candidate === "string") {
+    const msg = candidate.trim();
+    return msg ? { errorMessage: msg.slice(0, MAX_AD_FAIL_ERROR_MESSAGE_LENGTH) } : {};
+  }
+  return {};
+}
+
+function classifyFailReason(phase: "begin" | "load" | "show", error: unknown): string {
+  const details = extractFailDetails(error);
+  const message = (details.errorMessage ?? "").toLowerCase();
+  if (message.includes("unavailable") || message.includes("incomplete host rewarded ad api")) return "host_unavailable";
+  if (message.includes("busy")) return "busy";
+  if (message.includes("timed out") || message.includes("timeout")) return "load_timeout";
+  if (phase === "load") return "load_failed";
+  if (phase === "show") return "show_failed";
+  return "show_failed";
+}
 
 /** Shared playback state machine; host adapters own revenue and identifier semantics. */
 export class RewardVideoManager {
@@ -91,6 +140,7 @@ export class RewardVideoManager {
     let playback: RewardVideoPlayback | undefined;
     let reported = false;
     let failed = false;
+    let failReported = false;
     let showStarted = false;
     let showStartedAt: number | undefined;
     const elapsedTime = (): number | undefined => {
@@ -98,6 +148,31 @@ export class RewardVideoManager {
         const value = this.options.elapsed?.now();
         return typeof value === "number" && Number.isFinite(value) ? value : undefined;
       } catch { return undefined; }
+    };
+    const requestStartedAt = elapsedTime();
+    let phase: "begin" | "load" | "show" = "begin";
+    const emitFail = (reason: string, source?: unknown): void => {
+      if (failReported || reported || this.closed || !this.options.reportFail) return;
+      failReported = true;
+      const details = extractFailDetails(source);
+      const failedAt = elapsedTime();
+      const adElapsedMs = requestStartedAt !== undefined && failedAt !== undefined
+        ? Math.round(failedAt - requestStartedAt)
+        : undefined;
+      const failDetails: RewardVideoFailDetails = {
+        ...details,
+        ...(adElapsedMs !== undefined && Number.isSafeInteger(adElapsedMs) && adElapsedMs >= 0 ? { adElapsedMs } : {}),
+      };
+      try {
+        const failSnapshot = { ...snapshot };
+        delete failSnapshot.trackId;
+        delete failSnapshot.rewarded;
+        delete failSnapshot.adElapsedMs;
+        delete failSnapshot.adElapsedSource;
+        this.options.reportFail(adPlacementId, failSnapshot, reason, failDetails);
+      } catch {
+        log("ad_fail enqueue failed");
+      }
     };
     let showPending = false;
     let pendingShowError: unknown[] | undefined;
@@ -142,6 +217,8 @@ export class RewardVideoManager {
       let queued = false;
       try {
         if (trackId) snapshot.trackId = trackId;
+        const firstResult = values[0];
+        snapshot.rewarded = Boolean(firstResult && typeof firstResult === "object" && (firstResult as RewardVideoCloseResult).isEnded === true);
         queued = this.options.report(adPlacementId, snapshot, values, trackId);
       }
       catch { log("ad_view enqueue failed"); }
@@ -158,6 +235,7 @@ export class RewardVideoManager {
         return;
       }
       failed = true;
+      emitFail(phase === "load" ? "load_failed" : "show_failed", values);
       log("native onError");
       cleanup();
       invoke(gameOnError, values);
@@ -178,17 +256,20 @@ export class RewardVideoManager {
     };
 
     try {
+      phase = "begin";
       playback = this.rewardVideoAds.begin(adUnitId);
       ad = playback.ad;
       this.rewardVideoCleanups.add(cleanup);
       if (typeof ad?.onClose !== "function" || typeof ad.show !== "function") throw new Error("Incomplete Host rewarded ad API");
       listen();
       if (!reported && !failed && !playback.ready) {
+        phase = "load";
         const loaded = await playback.load();
         if (!loaded.ok && !reported && !failed) onError(...loaded.values);
       }
       if (this.closed) throw new Error("GameAlgo client is closed");
       for (let attempt = 0; attempt < 2 && !reported && !failed; attempt++) {
+        phase = "show";
         playback.consume();
         showStarted = true;
         showPending = true;
@@ -210,6 +291,7 @@ export class RewardVideoManager {
           showStarted = false;
           listenerVersion++;
           playback.consume();
+          phase = "load";
           const loaded = await playback.load();
           if (!loaded.ok) onError(...loaded.values);
           if (this.closed) throw new Error("GameAlgo client is closed");
@@ -221,6 +303,7 @@ export class RewardVideoManager {
       }
     } catch (error) {
       failed = true;
+      emitFail(classifyFailReason(phase, error), error);
       cleanup();
       log("load/show rejected");
       // Preserve the native Promise failure; do not manufacture an onError event.

@@ -82,8 +82,13 @@ const WEB_SESSION_HEARTBEAT_INTERVAL_MS = 120_000;
 const MAX_SYNC_SESSION_END_MIRROR = 5;
 
 const STANDARD_EVENT_TYPES = new Set([
-  "session_end", "level_start", "level_end", "ad_view", "purchase", "milestone",
+  "session_end", "level_start", "level_end", "ad_view", "ad_offer", "ad_fail", "purchase", "milestone",
 ]);
+const AD_OFFER_DEBOUNCE_MS = 1_000;
+const AD_OFFER_AGGREGATE_WINDOW_MS = 120_000;
+const MAX_AD_OFFER_COUNT = 10_000;
+const MAX_PENDING_AD_OFFERS = 128;
+const MAX_AD_FAIL_ERROR_MESSAGE_LENGTH = 256;
 
 export class GameAlgoApiError extends Error {
   readonly status: number;
@@ -823,6 +828,11 @@ export class GameAlgoRestClient {
     this.cachedConfig = null;
   }
 
+  /** Record a visible, currently triggerable ad placement entry (debounced & aggregated per flush). */
+  trackAdOffer(adPlacementId: string, payload: JsonValue = {}): boolean {
+    return this.tracker.trackAdOffer(adPlacementId, payload);
+  }
+
   snapshotValue(): GameAlgoSnapshot {
     return {
       config: this.snapshot.config,
@@ -1104,6 +1114,8 @@ export class GameAlgoEventTracker {
   private queuePersistRevision = 0;
   private readonly customCounts = new Map<string, { total: number; byType: Map<string, number> }>();
   private readonly ordinaryCounts = new Map<string, number>();
+  private readonly pendingAdOffers = new Map<string, { payload: Record<string, JsonValue>; count: number; firstAtMs: number }>();
+  private readonly adOfferLastSeenAt = new Map<string, number>();
   private eventQuota?: EventQuotaConfig;
   private readonly diagnosticKeys = new Set<string>();
   private diagnosticCount = 0;
@@ -1273,6 +1285,7 @@ export class GameAlgoEventTracker {
     sessionId = clean(sessionId) ?? randomId();
     if (sessionId === this.sessionId) return;
     const previousSessionId = this.sessionId;
+    this.flushPendingAdOffers(true);
     const endedAt = this.now();
     const userId = clean(this.userId);
     const skipEnd = Boolean(options?.skipEndIfSnapshot && this.sessionHasSnapshot);
@@ -1308,6 +1321,7 @@ export class GameAlgoEventTracker {
     this.sessionSeq += 1;
     try { this.onSessionRotated?.(this.userId, this.sessionSeq); } catch { /* Persistence callback cannot block rotation. */ }
     this.ordinaryCounts.delete(`pending:${previousSessionId}`);
+    this.adOfferLastSeenAt.clear();
     this.diagnosticKeys.clear();
     this.diagnosticCount = 0;
     this.pendingMilestoneKeys.clear();
@@ -1340,6 +1354,7 @@ export class GameAlgoEventTracker {
     if (!resolved) return;
     this.mergeCustomCountBucket(`pending:${sessionId}`, `context:${resolved}`);
     this.mergeOrdinaryCountBucket(`pending:${sessionId}`, `context:${resolved}`);
+    this.mergePendingAdOfferBucket(`pending:${sessionId}`, `context:${resolved}`);
     const bind = (event: GameEvent) => (
       !clean(event.contextId) && event.sessionId === sessionId
         ? { ...event, contextId: resolved }
@@ -1356,7 +1371,7 @@ export class GameAlgoEventTracker {
     if (this.hasPersistedQueue) void this.persistPendingQueue().catch(() => undefined);
     if (isBrowserHost(this.platform)) void this.flushUrgent().catch(() => undefined);
     if ([...this.retryBatch, ...this.queue].some((event) => event.sessionId === sessionId && event.eventType === "session_end")) {
-      void this.flush().catch(() => undefined);
+      void this.autoFlush().catch(() => undefined);
     }
   }
 
@@ -1590,8 +1605,8 @@ export class GameAlgoEventTracker {
       this.persistSessionCheckpoint(true);
     }
     if (milestone?.key) this.rememberMilestone(milestone.key, milestone.durable);
-    if (isBrowserHost(this.platform) && eventType === "ad_view") {
-      void this.flushUrgent().then(() => this.flush()).catch(() => undefined);
+    if (isBrowserHost(this.platform) && (eventType === "ad_view" || eventType === "ad_fail")) {
+      void this.flushUrgent().then(() => this.autoFlush()).catch(() => undefined);
     } else if (isBrowserHost(this.platform) && eventType === "session_end") {
       void this.flushUrgent().catch(() => undefined);
     }
@@ -1854,6 +1869,141 @@ export class GameAlgoEventTracker {
     return this.track("milestone", merged);
   }
 
+  private applyAdPlacementFields(
+    merged: Record<string, JsonValue>,
+    adPlacementId: string,
+    fallbackAdType?: string,
+  ): void {
+    const validId = typeof adPlacementId === "string" && adPlacementId.length === 36 && /^gap_[a-f0-9]{32}$/.test(adPlacementId);
+    if (validId) {
+      delete merged.placement;
+      delete merged.adType;
+      delete merged.currency;
+      merged.adPlacementId = adPlacementId;
+      return;
+    }
+    const rawId = typeof adPlacementId === "string" ? adPlacementId.trim().slice(0, 128) : "";
+    delete merged.adPlacementId;
+    merged.adPlacementUnregistered = true;
+    if (rawId) merged.invalidAdPlacementId = rawId;
+    if (typeof merged.placement !== "string" || !merged.placement.trim()) {
+      merged.placement = rawId || "未登记广告位";
+    }
+    if (typeof merged.adType !== "string" || !merged.adType.trim()) {
+      merged.adType = fallbackAdType ?? "unknown";
+    }
+  }
+
+  private adOfferPlacementKey(adPlacementId: string, payload: Record<string, JsonValue>): string {
+    if (typeof adPlacementId === "string" && adPlacementId.length === 36 && /^gap_[a-f0-9]{32}$/.test(adPlacementId)) {
+      return adPlacementId;
+    }
+    const rawId = typeof adPlacementId === "string" ? adPlacementId.trim().slice(0, 128) : "";
+    if (rawId) return `fallback:${rawId}`;
+    const placement = typeof payload.placement === "string" ? payload.placement.trim() : "";
+    return `fallback:${placement || "未登记广告位"}`;
+  }
+
+  private mergePendingAdOfferBucket(fromPrefix: string, toPrefix: string): void {
+    if (!fromPrefix || !toPrefix || fromPrefix === toPrefix) return;
+    const prefix = `${fromPrefix}\u0000`;
+    for (const [key, entry] of [...this.pendingAdOffers.entries()]) {
+      if (!key.startsWith(prefix)) continue;
+      this.pendingAdOffers.delete(key);
+      const nextKey = `${toPrefix}\u0000${key.slice(prefix.length)}`;
+      const existing = this.pendingAdOffers.get(nextKey);
+      if (existing) {
+        existing.count = Math.min(MAX_AD_OFFER_COUNT, existing.count + entry.count);
+        existing.firstAtMs = Math.min(existing.firstAtMs, entry.firstAtMs);
+      } else {
+        this.pendingAdOffers.set(nextKey, entry);
+      }
+    }
+  }
+
+  flushPendingAdOffers(force = true): void {
+    if (this.pendingAdOffers.size === 0) return;
+    const now = this.now();
+    const due: Array<{ payload: Record<string, JsonValue>; count: number; firstAtMs: number }> = [];
+    for (const [key, entry] of [...this.pendingAdOffers.entries()]) {
+      if (force || now < entry.firstAtMs || now - entry.firstAtMs >= AD_OFFER_AGGREGATE_WINDOW_MS) {
+        this.pendingAdOffers.delete(key);
+        due.push(entry);
+      }
+    }
+    for (const entry of due) {
+      this.track("ad_offer", { ...entry.payload, offerCount: entry.count });
+    }
+  }
+
+  /** Record a visible, currently triggerable ad placement entry with 1s debounce and per-flush aggregation. */
+  trackAdOffer(adPlacementId: string, payload: JsonValue = {}): boolean {
+    const merged = objectPayload(payload);
+    let increment = 1;
+    if (Object.hasOwn(merged, "offerCount") && merged.offerCount !== undefined) {
+      const raw = merged.offerCount;
+      if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw < 1 || raw > MAX_AD_OFFER_COUNT) {
+        return false;
+      }
+      increment = raw;
+      delete merged.offerCount;
+    }
+    const placementKey = this.adOfferPlacementKey(adPlacementId, merged);
+    const now = this.now();
+    const lastSeen = this.adOfferLastSeenAt.get(placementKey);
+    if (lastSeen !== undefined && now >= lastSeen && now - lastSeen < AD_OFFER_DEBOUNCE_MS) {
+      return true;
+    }
+    this.adOfferLastSeenAt.set(placementKey, now);
+    pruneMapLimit(this.adOfferLastSeenAt, 256);
+
+    const contextPrefix = clean(this.contextId) ? `context:${clean(this.contextId)}` : `pending:${this.sessionId}`;
+    const bucketKey = `${contextPrefix}\u0000${placementKey}`;
+    const existing = this.pendingAdOffers.get(bucketKey);
+    if (existing) {
+      if (existing.count + increment > MAX_AD_OFFER_COUNT) {
+        this.pendingAdOffers.delete(bucketKey);
+        this.track("ad_offer", { ...existing.payload, offerCount: existing.count });
+      } else {
+        existing.count += increment;
+        this.startTimer();
+        return true;
+      }
+    }
+    if (this.pendingAdOffers.size >= MAX_PENDING_AD_OFFERS) {
+      return false;
+    }
+    this.applyAdPlacementFields(merged, adPlacementId);
+    this.pendingAdOffers.set(bucketKey, { payload: merged, count: increment, firstAtMs: now });
+    this.startTimer();
+    return true;
+  }
+
+  flushPendingAdOfferForPlacement(adPlacementId: string, payload: Record<string, JsonValue> = {}): void {
+    if (this.pendingAdOffers.size === 0) return;
+    const placementKey = this.adOfferPlacementKey(adPlacementId, payload);
+    const contextPrefix = clean(this.contextId) ? `context:${clean(this.contextId)}` : `pending:${this.sessionId}`;
+    const bucketKey = `${contextPrefix}\u0000${placementKey}`;
+    const entry = this.pendingAdOffers.get(bucketKey);
+    if (!entry) return;
+    this.pendingAdOffers.delete(bucketKey);
+    this.track("ad_offer", { ...entry.payload, offerCount: entry.count });
+  }
+
+  /** Track a final pre-exposure ad playback failure. */
+  trackAdFail(adPlacementId: string, reason = "unknown", payload: JsonValue = {}): boolean {
+    const merged = objectPayload(payload);
+    this.flushPendingAdOfferForPlacement(adPlacementId, merged);
+    this.applyAdPlacementFields(merged, adPlacementId, "reward");
+    merged.reason = clean(reason) ?? "unknown";
+    if (typeof merged.errorMessage === "string") {
+      const trimmed = merged.errorMessage.trim();
+      if (trimmed) merged.errorMessage = trimmed.slice(0, MAX_AD_FAIL_ERROR_MESSAGE_LENGTH);
+      else delete merged.errorMessage;
+    }
+    return this.track("ad_fail", merged);
+  }
+
   /** Track a registered placement; static fields are resolved by the server. */
   trackAdPlacement(adPlacementId: string, revenue: number, payload?: JsonValue): boolean;
   trackAdPlacement(adPlacementId: string, revenue: number, network?: string, payload?: JsonValue): boolean;
@@ -1866,24 +2016,8 @@ export class GameAlgoEventTracker {
     if (!Number.isFinite(revenue)) return false;
     const network = typeof networkOrPayload === "string" ? networkOrPayload : undefined;
     const merged = objectPayload(typeof networkOrPayload === "string" ? payload : (networkOrPayload ?? payload));
-    const validId = typeof adPlacementId === "string" && adPlacementId.length === 36 && /^gap_[a-f0-9]{32}$/.test(adPlacementId);
-    if (validId) {
-      delete merged.placement;
-      delete merged.adType;
-      delete merged.currency;
-      merged.adPlacementId = adPlacementId;
-    } else {
-      const rawId = typeof adPlacementId === "string" ? adPlacementId.trim().slice(0, 128) : "";
-      delete merged.adPlacementId;
-      merged.adPlacementUnregistered = true;
-      if (rawId) merged.invalidAdPlacementId = rawId;
-      if (typeof merged.placement !== "string" || !merged.placement.trim()) {
-        merged.placement = rawId || "未登记广告位";
-      }
-      if (typeof merged.adType !== "string" || !merged.adType.trim()) {
-        merged.adType = "unknown";
-      }
-    }
+    this.flushPendingAdOfferForPlacement(adPlacementId, merged);
+    this.applyAdPlacementFields(merged, adPlacementId);
     merged.revenue = revenue;
     if (network) merged.network = network;
     return this.track("ad_view", merged);
@@ -1898,6 +2032,17 @@ export class GameAlgoEventTracker {
   }
 
   flush(): Promise<EventBatchResponse[]> {
+    this.flushPendingAdOffers(true);
+    return this.startDrain();
+  }
+
+  private autoFlush(): Promise<EventBatchResponse[]> {
+    this.flushPendingAdOffers(false);
+    if (this.retryBatch.length === 0 && this.queue.length === 0) return Promise.resolve([]);
+    return this.startDrain();
+  }
+
+  private startDrain(): Promise<EventBatchResponse[]> {
     if (this.activeFlush) return this.activeFlush;
     const operation = this.drain();
     this.activeFlush = operation;
@@ -1967,32 +2112,36 @@ export class GameAlgoEventTracker {
 
   /** H5 critical events start uploading without waiting for browser storage or
    * an ordinary batch. Each event stays queued until the HTTP request succeeds.
-   * Separate lanes keep a pending ad request from blocking session_end. */
+   * Separate lanes keep a pending ad request from blocking session_end, while
+   * keeping ad_offer/ad_fail/ad_view ordered together in one urgent ad batch. */
   async flushUrgent(): Promise<EventBatchResponse[]> {
-    const lanes = ["session_end", "ad_view"].map((eventType) => {
-      const active = this.urgentFlushes.get(eventType);
+    const lanes = ["session_end", "ad"].map((lane) => {
+      const active = this.urgentFlushes.get(lane);
       if (active) return active;
-      if (!this.urgentCandidates(eventType).length) return Promise.resolve([]);
-      const operation = this.drainUrgent(eventType);
-      this.urgentFlushes.set(eventType, operation);
+      if (!this.urgentCandidates(lane).length) return Promise.resolve([]);
+      const operation = this.drainUrgent(lane);
+      this.urgentFlushes.set(lane, operation);
       return operation;
     });
     return (await Promise.all(lanes)).flat();
   }
 
-  private urgentCandidates(eventType: string): GameEvent[] {
+  private urgentCandidates(lane: string): GameEvent[] {
+    const matchesLane = lane === "ad"
+      ? (eventType: string) => eventType === "ad_view" || eventType === "ad_offer" || eventType === "ad_fail"
+      : (eventType: string) => eventType === lane;
     return [...this.retryBatch, ...this.queue].filter((event) =>
-      event.eventType === eventType && !this.urgentEventIds.has(event.eventId!)
+      matchesLane(event.eventType) && !this.urgentEventIds.has(event.eventId!)
       && (clean(event.contextId) || (event.sessionId === this.sessionId && clean(this.contextId)))
     );
   }
 
-  private async drainUrgent(eventType: string): Promise<EventBatchResponse[]> {
+  private async drainUrgent(lane: string): Promise<EventBatchResponse[]> {
     const responses: EventBatchResponse[] = [];
     try {
       if (!this.restored) await this.restorePromise;
       while (true) {
-        const candidates = this.urgentCandidates(eventType);
+        const candidates = this.urgentCandidates(lane);
         if (candidates.length === 0) return responses;
         const batch = eventBatchWithinBudget(candidates, this.maxBatchSize, this.maxBatchBytes);
         const ids = new Set(batch.map((event) => event.eventId!));
@@ -2027,11 +2176,13 @@ export class GameAlgoEventTracker {
         }
       }
     } finally {
-      this.urgentFlushes.delete(eventType);
+      this.urgentFlushes.delete(lane);
     }
   }
 
   close(): void {
+    this.flushPendingAdOffers(true);
+    this.adOfferLastSeenAt.clear();
     this.timersStopped = true;
     if (this.sessionDurationTimer) {
       clearInterval(this.sessionDurationTimer);
@@ -2053,7 +2204,7 @@ export class GameAlgoEventTracker {
     }
     this.startTimer();
     if (this.queue.length >= this.maxBatchSize && this.now() >= this.nextAutoFlushAt) {
-      void this.flush().catch(() => undefined);
+      void this.autoFlush().catch(() => undefined);
     }
   }
 
@@ -2073,7 +2224,7 @@ export class GameAlgoEventTracker {
     if (this.timersStopped || this.flushTimer || this.flushIntervalMs <= 0) return;
     this.flushTimer = setInterval(() => {
       if (this.now() < this.nextAutoFlushAt) return;
-      void this.flush().catch(() => undefined);
+      void this.autoFlush().catch(() => undefined);
     }, this.flushIntervalMs);
     this.flushTimer.unref?.();
   }

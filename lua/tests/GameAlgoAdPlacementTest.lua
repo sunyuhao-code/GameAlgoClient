@@ -85,6 +85,15 @@ local function adCount()
     end
     return count
 end
+local function eventsOfType(eventType)
+    local list = {}
+    for _, request in ipairs(eventRequests) do
+        for _, event in ipairs(request.events) do
+            if event.eventType == eventType then list[#list + 1] = event end
+        end
+    end
+    return list
+end
 local id = adPlacementFixture.adPlacementId
 local callbacks, businessResults = {}, {}
 sdk = { ShowRewardVideoAd = function(_, callback)
@@ -112,6 +121,7 @@ for _, result in ipairs({
     assert(adCount() == before + 1 and #businessResults == businessBefore + 1)
     local event = eventRequests[#eventRequests].events[1]
     assert(event.payload.trackId == GameAlgo.ExtractAdTrackId(result))
+    assert(event.payload.rewarded == (result.success == true), "ad_view.rewarded must reflect result.success")
     assert(event.payload.level_no == 7 and event.payload.revenue == 0 and event.payload.network == "taptap")
     assert(payload.trackId == "stale-caller-track", "caller payload is not mutated")
 end
@@ -130,6 +140,7 @@ assert(GameAlgo.ShowRewardVideoAd(id, function(result)
 end))
 assert(called == 1 and adCount() == before + 1)
 
+local failsBefore = #eventsOfType("ad_fail")
 before, called = adCount(), 0
 local refusedResult = { success = false, msg = "request not accepted", trackId = "must-not-report" }
 sdk.ShowRewardVideoAd = function(_, callback)
@@ -157,6 +168,16 @@ local accepted, requestError = GameAlgo.ShowRewardVideoAd(id, function() error("
 assert(accepted == false and requestError:find("native request threw") and adCount() == before)
 sdk = nil
 assert(GameAlgo.ShowRewardVideoAd(id) == false and adCount() == before)
+GameAlgo.Flush()
+local failEvents = eventsOfType("ad_fail")
+assert(#failEvents == failsBefore + 4, "each rejected/thrown/unavailable ShowRewardVideoAd emits exactly 1 ad_fail")
+assert(failEvents[failsBefore + 1].payload.reason == "request_rejected")
+assert(failEvents[failsBefore + 1].payload.errorMessage == "request not accepted")
+assert(failEvents[failsBefore + 1].payload.adPlacementId == id)
+assert(failEvents[failsBefore + 2].payload.reason == "request_rejected")
+assert(failEvents[failsBefore + 3].payload.reason == "show_failed")
+assert(failEvents[failsBefore + 3].payload.errorMessage:find("native request threw"))
+assert(failEvents[failsBefore + 4].payload.reason == "host_unavailable")
 
 local nativeCalls = 0
 sdk = { ShowRewardVideoAd = function(_, callback) nativeCalls = nativeCalls + 1; callback(syncResult); return true end }
@@ -164,13 +185,18 @@ assert(GameAlgo.ShowRewardVideoAd(id, "invalid") == false)
 assert(GameAlgo.ShowRewardVideoAd(id, nil, { invalid = 0/0 }) == false)
 assert(nativeCalls == 0)
 assert(adCount() == before, "invalid callback/payload arguments do not request or report an ad")
+GameAlgo.Flush()
+assert(#eventsOfType("ad_fail") == failsBefore + 4, "invalid arguments do not report ad_fail")
 assert(GameAlgo.ShowRewardVideoAd("stamina", function() end) == true)
 assert(nativeCalls == 1)
 assert(adCount() == before + 1, "unregistered adPlacementId still shows ad and preserves ad_view")
-assert(eventRequests[#eventRequests].events[1].payload.adPlacementUnregistered == true)
-assert(eventRequests[#eventRequests].events[1].payload.placement == "stamina")
-assert(eventRequests[#eventRequests].events[1].payload.adType == "reward")
-assert(eventRequests[#eventRequests].events[1].payload.trackId == "synchronous")
+local latestAdView = eventsOfType("ad_view")
+latestAdView = latestAdView[#latestAdView]
+assert(latestAdView.payload.adPlacementUnregistered == true)
+assert(latestAdView.payload.placement == "stamina")
+assert(latestAdView.payload.adType == "reward")
+assert(latestAdView.payload.trackId == "synchronous")
+assert(latestAdView.payload.rewarded == true)
 before = adCount()
 assert(GameAlgo.ShowRewardVideoAd(id, function() error("business failure") end))
 assert(adCount() == before + 1, "business exceptions do not suppress tracking or change acceptance")
@@ -250,6 +276,96 @@ do
     assert(replayed.eventId == failedEvent.eventId and replayed.timestamp == failedEvent.timestamp)
     assert(replayed.payload.adElapsedMs == 5000 and replayed.payload.adElapsedSource == "request_to_result")
     transport.Request = originalRequest
+
+    -- TrackAdOffer: 1s debounce + per-flush in-memory aggregation + NewSession flush.
+    local offersBefore = #eventsOfType("ad_offer")
+    now = 300000
+    -- 20 rapid calls within < 1000ms -> debounced to 1, buffered in memory (0 uploaded yet)
+    for i = 1, 20 do
+        now = 300000 + (i - 1) * 40
+        assert(timed.TrackAdOffer(id, { scene = "shop" }) == true)
+    end
+    assert(#eventsOfType("ad_offer") == offersBefore, "ad_offer stays buffered in memory until flush")
+    -- Two more calls separated by >= 1000ms in the SAME flush cycle -> accumulated into offerCount=3
+    now = 301500
+    assert(timed.TrackAdOffer(id, { scene = "shop" }) == true)
+    now = 303000
+    assert(timed.TrackAdOffer(id, { scene = "shop" }) == true)
+    -- Another placement in the same flush cycle stays separate
+    local id2 = "gap_fedcba9876543210fedcba9876543210"
+    assert(timed.TrackAdOffer(id2) == true)
+    -- Invalid offerCount is rejected
+    assert(timed.TrackAdOffer(id, { offerCount = 0 }) == false)
+    assert(timed.TrackAdOffer(id, { offerCount = 10001 }) == false)
+    timed.Flush()
+    local offers = eventsOfType("ad_offer")
+    assert(#offers == offersBefore + 2, "each placement emits at most 1 ad_offer per flush cycle")
+    assert(offers[offersBefore + 1].payload.adPlacementId == id)
+    assert(offers[offersBefore + 1].payload.offerCount == 3)
+    assert(offers[offersBefore + 1].payload.scene == "shop")
+    assert(offers[offersBefore + 2].payload.adPlacementId == id2)
+    assert(offers[offersBefore + 2].payload.offerCount == 1)
+
+    -- NewSession flushes pending offers under previous session before rotating.
+    now = 310000
+    assert(timed.TrackAdOffer(id) == true)
+    now = 311500
+    assert(timed.TrackAdOffer(id) == true)
+    local prevSessionId = timed.Snapshot().sessionId
+    timed.NewSession("ad-offer-next-session")
+    local afterRotate = eventsOfType("ad_offer")
+    assert(#afterRotate == offersBefore + 3)
+    assert(afterRotate[#afterRotate].sessionId == prevSessionId)
+    assert(afterRotate[#afterRotate].payload.offerCount == 2)
+
+    -- 120s independent aggregation window: 5s/60s Update does NOT flush early,
+    -- ad playback immediately flushes ONLY the clicked placement's offer,
+    -- and >= 120s Update auto-flushes the remaining buffered placement.
+    timed.FetchConfig(function(err) assert(not err) end)
+    local windowOffersBefore = #eventsOfType("ad_offer")
+    now = 500000
+    assert(timed.TrackAdOffer(id, { scene = "battle" }) == true)
+    assert(timed.TrackAdOffer(id2, { scene = "hud" }) == true)
+    now = 506000 -- > 5s ordinary flush interval, < 120s offer window
+    timed.Update()
+    assert(#eventsOfType("ad_offer") == windowOffersBefore, "5s auto-flush must not break 120s ad_offer window")
+    now = 560000 -- 60s, still < 120s
+    assert(timed.TrackAdOffer(id, { scene = "battle" }) == true)
+    timed.Update()
+    assert(#eventsOfType("ad_offer") == windowOffersBefore, "60s auto-flush must still keep ad_offer aggregated")
+    -- Playing ad for `id` immediately flushes `id`'s buffered ad_offer alongside ad_view, leaving `id2` buffered.
+    sdk = { ShowRewardVideoAd = function(_, cb) cb({ success = true, trackId = "offer-pair" }); return true end }
+    assert(timed.ShowRewardVideoAd(id) == true)
+    local afterPlay = eventsOfType("ad_offer")
+    assert(#afterPlay == windowOffersBefore + 1, "playing ad must flush that placement's buffered ad_offer")
+    assert(afterPlay[#afterPlay].payload.adPlacementId == id)
+    assert(afterPlay[#afterPlay].payload.offerCount == 2)
+    -- At >= 120s since id2's first offer (500000 + 120000 = 620000), Update auto-flushes id2.
+    now = 621000
+    timed.Update()
+    local afterWindow = eventsOfType("ad_offer")
+    assert(#afterWindow == windowOffersBefore + 2, "120s window expiry auto-flushes remaining ad_offer")
+    assert(afterWindow[#afterWindow].payload.adPlacementId == id2)
+    assert(afterWindow[#afterWindow].payload.offerCount == 1)
+
+    -- Multiple due placements at 120s flush together in ONE HTTP batch, and distinct pending placements are capped at 128.
+    local reqBeforeBatch = #eventRequests
+    now = 800000
+    assert(timed.TrackAdOffer(id, { scene = "batch_a" }) == true)
+    assert(timed.TrackAdOffer(id2, { scene = "batch_b" }) == true)
+    now = 921000
+    timed.Update()
+    assert(#eventRequests == reqBeforeBatch + 1, "multiple due ad_offer placements must flush in one HTTP batch")
+    assert(#eventRequests[#eventRequests].events == 2)
+
+    local offersBeforeCap = #eventsOfType("ad_offer")
+    now = 1100000
+    for i = 1, 200 do
+        local ok = timed.TrackAdOffer(string.format("gap_%032x", i), { scene = "cap" })
+        if i <= 128 then assert(ok == true) else assert(ok == false) end
+    end
+    timed.Flush()
+    assert(#eventsOfType("ad_offer") == offersBeforeCap + 128, "pending ad_offer placements must be capped at 128")
 end
 
 print("Lua registered ad placements and Maker reward ad wrapper contracts passed")

@@ -10,7 +10,7 @@ const DEFAULT_FLUSH_TIMEOUT_MS := 10000
 
 ## Standard semantic events are never charged against the custom-event quota.
 const STANDARD_EVENT_TYPES := [
-	"session_end", "level_start", "level_end", "ad_view", "purchase", "milestone",
+	"session_end", "level_start", "level_end", "ad_view", "ad_offer", "ad_fail", "purchase", "milestone",
 ]
 
 ## Per-context custom-event quota, matching the other SDKs.
