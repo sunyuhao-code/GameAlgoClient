@@ -111,7 +111,7 @@ test("TapTap wrapper preserves raw close arguments, reports once before game log
   assert.equal(h.events().length, 1);
   assert.deepEqual(h.events()[0].payload, {
     source: "revive", detail: '{"level":2}', trackId: "  original+/=  ",
-    adPlacementId: placement, revenue: 0, network: "taptap",
+    adPlacementId: placement, revenue: 0, network: "taptap", rewarded: false,
     adElapsedMs: h.events()[0].payload?.adElapsedMs, adElapsedSource: "show_call_to_close",
   });
   assert.ok(Number.isSafeInteger(h.events()[0].payload?.adElapsedMs));
@@ -1027,4 +1027,142 @@ test("TapTap a broken optional elapsed clock cannot break native close reporting
   await h.client.flush();
   assert.equal(h.events().length, 1);
   assert.equal(h.events()[0].payload?.adElapsedMs, undefined);
+});
+
+test("trackAdOffer debounces rapid redraws, aggregates offerCount per flush, and flushes on session switch and close", async t => {
+  const h = await timedHarness(t);
+  const offers = () => h.requests.flatMap(r => r.events).filter(e => e.eventType === "ad_offer");
+
+  // 20 rapid calls within < 1000ms -> debounced to 1, buffered in memory
+  h.clock.now = 10_000;
+  for (let i = 0; i < 20; i++) {
+    h.clock.now = 10_000 + i * 40;
+    assert.equal(h.client.trackAdOffer(placement, { scene: "lobby" }), true);
+  }
+  assert.equal(offers().length, 0, "offers stay aggregated in memory until flush");
+
+  // Two more offers >= 1000ms apart in the same flush cycle -> offerCount=3
+  h.clock.now = 11_500;
+  assert.equal(h.client.trackAdOffer(placement, { scene: "lobby" }), true);
+  h.clock.now = 13_000;
+  assert.equal(h.client.trackAdOffer(placement, { scene: "lobby" }), true);
+
+  // Separate placement tracked independently in same flush cycle
+  const placement2 = "gap_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+  assert.equal(h.client.trackAdOffer(placement2), true);
+
+  // Invalid offerCount rejected
+  assert.equal(h.client.trackAdOffer(placement, { offerCount: 0 }), false);
+  assert.equal(h.client.trackAdOffer(placement, { offerCount: 10001 }), false);
+
+  await h.client.flush();
+  assert.equal(offers().length, 2);
+  assert.equal(offers()[0].payload?.adPlacementId, placement);
+  assert.equal(offers()[0].payload?.offerCount, 3);
+  assert.equal(offers()[0].payload?.scene, "lobby");
+  assert.equal(offers()[1].payload?.adPlacementId, placement2);
+  assert.equal(offers()[1].payload?.offerCount, 1);
+
+  // Session switch flushes pending offers under previous session
+  const prevSession = h.client.tracker.currentSessionId();
+  h.clock.now = 20_000;
+  assert.equal(h.client.trackAdOffer(placement), true);
+  h.clock.now = 21_500;
+  assert.equal(h.client.trackAdOffer(placement), true);
+  h.client.tracker.newSession("next-offer-session");
+  await h.client.flush();
+  assert.equal(offers().length, 3);
+  assert.equal(offers()[2].sessionId, prevSession);
+  assert.equal(offers()[2].payload?.offerCount, 2);
+
+  // close() flushes pending offers into queue before stopping timers
+  h.client.tracker.setContextId("ctx-next");
+  h.clock.now = 30_000;
+  assert.equal(h.client.trackAdOffer(placement), true);
+  h.client.close();
+  await h.client.flush();
+  assert.equal(offers().length, 4);
+  assert.equal(offers()[3].contextId, "ctx-next");
+  assert.equal(offers()[3].payload?.offerCount, 1);
+});
+
+test("H5 ad_fail guardrails: preload never reports, recovered retry never reports, final failure reports once, rewarded tracks isEnded", async t => {
+  const h = await timedHarness(t);
+  const fails = () => h.requests.flatMap(r => r.events).filter(e => e.eventType === "ad_fail");
+
+  // 1. Background preload failure must NEVER emit ad_fail
+  const baseCreate = h.host.createRewardedVideoAd;
+  let mode: "preload_fail" | "retry_recover" | "final_fail" | "on_error_then_close" = "preload_fail";
+  let showCalls = 0;
+  h.host.createRewardedVideoAd = function (options) {
+    const ad = baseCreate.call(this, options);
+    const record = h.ads.at(-1)!;
+    ad.load = async () => {
+      if (mode === "preload_fail") {
+        record.error({ errCode: 1004, errMsg: "preload no fill" });
+        return;
+      }
+      record.calls.push("load");
+    };
+    ad.show = async () => {
+      showCalls += 1;
+      record.calls.push("show");
+      if (mode === "retry_recover" && showCalls === 1) {
+        record.error({ errCode: 1005, errMsg: "transient show err" });
+        throw new Error("transient show failure");
+      }
+      if (mode === "final_fail") {
+        const err = Object.assign(new Error("final show failure " + "z".repeat(300)), { errCode: 2002 });
+        record.error({ errCode: 2002, errMsg: "final native err" });
+        throw err;
+      }
+    };
+    return ad;
+  };
+
+  const space = h.client.createAdSpace({ adUnitId: "funnel-unit" });
+  await new Promise(resolve => setTimeout(resolve, 25));
+  await h.client.flush();
+  assert.equal(fails().length, 0, "background preload failure must never emit ad_fail");
+
+  // 2. First show fails, reloads and succeeds on retry -> 0 ad_fail, 1 ad_view with rewarded=true
+  mode = "retry_recover";
+  showCalls = 0;
+  h.clock.now = 50_000;
+  await space.show(placement, {}, { source: "retry-ok" });
+  h.clock.now = 54_000;
+  h.ads.at(-1)!.close({ isEnded: true, trackId: "retry-ok-track" });
+  await h.client.flush();
+  assert.equal(fails().length, 0, "recovered retry must never emit ad_fail");
+  assert.equal(h.events().length, 1);
+  assert.equal(h.events()[0].payload?.rewarded, true);
+
+  // 3. Final show failure (after retry) -> exactly 1 ad_fail with reason, errorCode, errorMessage<=256, adElapsedMs
+  mode = "final_fail";
+  showCalls = 0;
+  h.clock.now = 60_000;
+  await assert.rejects(space.show(placement, {}, { source: "final-fail" }));
+  h.clock.now = 61_200;
+  await h.client.flush();
+  assert.equal(fails().length, 1, "final failure must emit exactly 1 ad_fail");
+  assert.equal(fails()[0].payload?.adPlacementId, placement);
+  assert.equal(fails()[0].payload?.reason, "show_failed");
+  assert.equal(fails()[0].payload?.errorCode, 2002);
+  assert.ok(typeof fails()[0].payload?.errorMessage === "string" && (fails()[0].payload.errorMessage as string).length <= 256);
+  assert.equal(fails()[0].payload?.source, "final-fail");
+
+  // 4. onError followed by real onClose still emits ad_view with rewarded=false
+  mode = "on_error_then_close";
+  showCalls = 0;
+  h.clock.now = 70_000;
+  await space.show(placement);
+  h.clock.now = 70_500;
+  h.ads.at(-1)!.error({ errCode: 3003, errMsg: "late error" });
+  h.ads.at(-1)!.closeCallbacks.at(-1)!({ isEnded: false, trackId: "late-close-after-error" });
+  await h.client.flush();
+  assert.equal(fails().length, 2);
+  assert.equal(fails()[1].payload?.errorCode, 3003);
+  assert.equal(h.events().length, 2);
+  assert.equal(h.events()[1].payload?.trackId, "late-close-after-error");
+  assert.equal(h.events()[1].payload?.rewarded, false);
 });

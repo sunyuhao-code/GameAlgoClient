@@ -86,8 +86,13 @@ local TAPDB_CONTEXT_LINK_DISCOVERY_INTERVAL_MS = 500
 local TAPDB_CONTEXT_LINK_DISCOVERY_WINDOW_MS = 10000
 local STANDARD_EVENT_TYPES = {
     session_end = true, level_start = true, level_end = true,
-    ad_view = true, purchase = true, milestone = true,
+    ad_view = true, ad_offer = true, ad_fail = true, purchase = true, milestone = true,
     experiment_exposure = true, experiment_execution = true,
+}
+local adFunnel_ = {
+    DEBOUNCE_MS = 1000,
+    MAX_OFFER_COUNT = 10000,
+    MAX_ERROR_MESSAGE_LENGTH = 256,
 }
 
 local state_ = {
@@ -165,6 +170,9 @@ local state_ = {
     pendingEndSnapshot = nil,
     pendingAdFlush = false,
     adPriorityHandled = {},
+    adOfferPending = {},
+    adOfferLastSeenAtMs = {},
+    adOfferOrder = 0,
     backgroundWillSnapshotPending = false,
     flushSequence = 0,
     lifecycleGeneration = 0,
@@ -2193,6 +2201,7 @@ local function handleLifecycleSessionEnd(eventName, reason)
     else
         persistEventQueue()
     end
+    adFunnel_.flushPendingOffers()
     flushAutomaticStorage()
     GameAlgo.Flush(nil)
 end
@@ -2509,6 +2518,9 @@ function GameAlgo.Init(options)
     state_.pendingEndSnapshot = nil
     state_.pendingAdFlush = false
     state_.adPriorityHandled = {}
+    state_.adOfferPending = {}
+    state_.adOfferLastSeenAtMs = {}
+    state_.adOfferOrder = 0
     state_.backgroundWillSnapshotPending = false
     state_.customEventCounts = {}
     state_.ordinaryEventCounts = {}
@@ -2782,6 +2794,7 @@ performConfigFetchAttempt = function()
         end
         mergeCustomEventCountBucket("pending:" .. tostring(requestBody.sessionId), "context:" .. contextId)
         mergeOrdinaryEventCountBucket("pending:" .. tostring(requestBody.sessionId), "context:" .. contextId)
+        adFunnel_.mergePendingOfferBucket("pending:" .. tostring(requestBody.sessionId), "context:" .. contextId)
         bindQueuedEvents(contextId, requestBody, current)
         if current then
             local durationMs = currentSessionForegroundMs()
@@ -3173,31 +3186,197 @@ local function validAdPlacementId(adPlacementId)
         and adPlacementId:match("^gap_[a-f0-9]+$") ~= nil
 end
 
+function adFunnel_.shallowCopy(source)
+    local result = {}
+    if type(source) == "table" then
+        for k, v in pairs(source) do result[k] = v end
+    end
+    return result
+end
+
+function adFunnel_.trimText(value)
+    if type(value) ~= "string" then return "" end
+    return value:match("^%s*(.-)%s*$") or ""
+end
+
+function adFunnel_.truncateErrorMessage(value)
+    if type(value) ~= "string" then return nil end
+    local trimmed = adFunnel_.trimText(value)
+    if trimmed == "" then return nil end
+    if #trimmed > adFunnel_.MAX_ERROR_MESSAGE_LENGTH then
+        return trimmed:sub(1, adFunnel_.MAX_ERROR_MESSAGE_LENGTH)
+    end
+    return trimmed
+end
+
+function adFunnel_.extractErrorInfo(source)
+    if type(source) == "table" then
+        local code = source.errorCode or source.errCode or source.code or source.errno
+        if type(code) ~= "string" and type(code) ~= "number" then code = nil end
+        local msg = adFunnel_.truncateErrorMessage(source.errorMessage or source.errMsg or source.msg or source.message)
+        return code, msg
+    end
+    if type(source) == "string" then
+        return nil, adFunnel_.truncateErrorMessage(source)
+    end
+    return nil, nil
+end
+
 local function setAdFields(payload, adPlacementId, revenue, network, fallbackAdType)
     if validAdPlacementId(adPlacementId) then
         payload.placement, payload.adType, payload.currency = nil, nil, nil
-        payload.adPlacementId, payload.revenue = adPlacementId, revenue
+        payload.adPlacementId = adPlacementId
+        if revenue ~= nil then payload.revenue = revenue end
     else
-        local function trim(value)
-            if type(value) ~= "string" then return "" end
-            return value:match("^%s*(.-)%s*$") or ""
-        end
-        local rawId = trim(adPlacementId)
+        local rawId = adFunnel_.trimText(adPlacementId)
         if #rawId > 128 then rawId = rawId:sub(1, 128) end
         payload.adPlacementId = nil
         payload.adPlacementUnregistered = true
         if rawId ~= "" then payload.invalidAdPlacementId = rawId end
-        if trim(payload.placement) == "" then
+        if adFunnel_.trimText(payload.placement) == "" then
             payload.placement = rawId ~= "" and rawId or "未登记广告位"
         end
-        if trim(payload.adType) == "" then
+        if adFunnel_.trimText(payload.adType) == "" then
             payload.adType = fallbackAdType or "unknown"
         end
-        payload.revenue = revenue
-        log("ad_view using unregistered placement fallback; invalid adPlacementId="
+        if revenue ~= nil then payload.revenue = revenue end
+        log("ad event using unregistered placement fallback; invalid adPlacementId="
             .. (rawId ~= "" and rawId or "<empty>"))
     end
     if network and network ~= "" then payload.network = network end
+end
+
+function adFunnel_.offerPlacementKey(adPlacementId, payload)
+    if validAdPlacementId(adPlacementId) then return adPlacementId end
+    local rawId = adFunnel_.trimText(adPlacementId)
+    if #rawId > 128 then rawId = rawId:sub(1, 128) end
+    if rawId ~= "" then return "fallback:" .. rawId end
+    local name = type(payload) == "table" and adFunnel_.trimText(payload.placement) or ""
+    return "fallback:" .. (name ~= "" and name or "未登记广告位")
+end
+
+function adFunnel_.offerContextPrefix()
+    if state_.contextId and state_.contextId ~= "" then
+        return "context:" .. tostring(state_.contextId)
+    end
+    return "pending:" .. tostring(state_.sessionId)
+end
+
+function adFunnel_.mergePendingOfferBucket(fromPrefix, toPrefix)
+    if not fromPrefix or not toPrefix or fromPrefix == toPrefix then return end
+    local prefix = fromPrefix .. "\0"
+    local moved = {}
+    for key, entry in pairs(state_.adOfferPending) do
+        if key:sub(1, #prefix) == prefix then
+            table.insert(moved, { oldKey = key, suffix = key:sub(#prefix + 1), entry = entry })
+        end
+    end
+    for _, item in ipairs(moved) do
+        state_.adOfferPending[item.oldKey] = nil
+        local nextKey = toPrefix .. "\0" .. item.suffix
+        local existing = state_.adOfferPending[nextKey]
+        if existing then
+            existing.count = math.min(adFunnel_.MAX_OFFER_COUNT, existing.count + item.entry.count)
+        else
+            state_.adOfferPending[nextKey] = item.entry
+        end
+    end
+end
+
+function adFunnel_.flushPendingOffers()
+    if next(state_.adOfferPending) == nil then return end
+    local entries = {}
+    for _, entry in pairs(state_.adOfferPending) do
+        table.insert(entries, entry)
+    end
+    state_.adOfferPending = {}
+    table.sort(entries, function(a, b) return (a.order or 0) < (b.order or 0) end)
+    for _, entry in ipairs(entries) do
+        local offerPayload = adFunnel_.shallowCopy(entry.payload)
+        offerPayload.offerCount = entry.count
+        GameAlgo.Track("ad_offer", offerPayload)
+    end
+end
+
+--- Records a visible, currently triggerable ad placement entry with built-in
+--- short-window debounce and per-flush in-memory offerCount aggregation.
+---@param adPlacementId string Registered placement ID.
+---@param payload table|nil Optional extra payload fields.
+---@return boolean accepted
+---@return string|nil error
+function GameAlgo.TrackAdOffer(adPlacementId, payload)
+    local merged, payloadError = preparePayload(payload)
+    if payloadError then return false, payloadError end
+    local increment = 1
+    if merged.offerCount ~= nil then
+        local count = merged.offerCount
+        if type(count) ~= "number" or count ~= count or count < 1 or count > adFunnel_.MAX_OFFER_COUNT or count % 1 ~= 0 then
+            return false, "offerCount must be an integer between 1 and " .. tostring(adFunnel_.MAX_OFFER_COUNT)
+        end
+        increment = count
+        merged.offerCount = nil
+    end
+
+    local placementKey = adFunnel_.offerPlacementKey(adPlacementId, merged)
+    local currentTime = clockMs()
+    local lastSeen = state_.adOfferLastSeenAtMs[placementKey]
+    if lastSeen ~= nil and currentTime >= lastSeen and (currentTime - lastSeen) < adFunnel_.DEBOUNCE_MS then
+        return true, nil
+    end
+    state_.adOfferLastSeenAtMs[placementKey] = currentTime
+
+    local bucketKey = adFunnel_.offerContextPrefix() .. "\0" .. placementKey
+    local existing = state_.adOfferPending[bucketKey]
+    if existing then
+        if existing.count + increment > adFunnel_.MAX_OFFER_COUNT then
+            local overflowPayload = adFunnel_.shallowCopy(existing.payload)
+            overflowPayload.offerCount = existing.count
+            state_.adOfferPending[bucketKey] = nil
+            GameAlgo.Track("ad_offer", overflowPayload)
+            existing = nil
+        else
+            existing.count = existing.count + increment
+        end
+    end
+    if not existing then
+        setAdFields(merged, adPlacementId, nil, nil, nil)
+        state_.adOfferOrder = (state_.adOfferOrder or 0) + 1
+        state_.adOfferPending[bucketKey] = {
+            payload = merged,
+            count = increment,
+            order = state_.adOfferOrder,
+        }
+    end
+    if state_.storageReady then
+        if not state_.nextAutoFlushAtMs and state_.flushIntervalMs and state_.flushIntervalMs > 0 then
+            state_.nextAutoFlushAtMs = currentTime + state_.flushIntervalMs
+        end
+    end
+    return true, nil
+end
+
+function adFunnel_.queueRewardFail(owner, contextAtRequest, queueLimit, placement, payload)
+    local current = state_.sessionAttribution
+    if not owner or not current then return false end
+    if current == owner and (not contextAtRequest or contextAtRequest == current.contextId) then
+        setAdFields(payload, placement, nil, "taptap", "reward")
+        return GameAlgo.Track("ad_fail", payload)
+    end
+    local attribution = { userId = owner.userId, accountUserId = owner.accountUserId, sessionId = owner.sessionId,
+        isDebug = owner.isDebug, contextId = contextAtRequest or owner.contextId }
+    setAdFields(payload, placement, nil, "taptap", "reward")
+    if current.queueKey == owner.queueKey then
+        if not attribution.contextId and current.isDebug == owner.isDebug then
+            attribution.contextId = current.contextId
+        end
+        return enqueueTrack("ad_fail", payload, nil, nil, nil, attribution)
+    end
+    local queue = state_.storage:EventQueue(owner.queueKey)
+    local limit = queueLimit - (queueLimit >= 10 and 1 or 0)
+    if #queue:Events() >= limit then return false end
+    queue:Upsert(makeEvent(attribution, "ad_fail", payload))
+    flushAutomaticStorage()
+    return true
 end
 
 function GameAlgo.TrackAdPlacement(adPlacementId, revenue, network, payload)
@@ -3290,6 +3469,7 @@ function GameAlgo.ShowRewardVideoAd(adPlacementId, callback, payload)
             local ok, queued = pcall(function()
                 trackId = GameAlgo.ExtractAdTrackId(firstResult)
                 snapshot.trackId = trackId -- Never reuse a caller's stale Track ID.
+                snapshot.rewarded = (type(firstResult) == "table" and firstResult.success == true)
                 if requestedAt and resultAt then
                     local elapsed = resultAt - requestedAt
                     if elapsed >= 0 and elapsed <= 9007199254740991 then
@@ -3317,9 +3497,11 @@ function GameAlgo.ShowRewardVideoAd(adPlacementId, callback, payload)
         if returned then deliver() end
     end
 
+    local hostUnavailable = false
     local ok, value = pcall(function()
         local host = sdk -- Maker globals may be exposed through a metatable.
         if not host or type(host.ShowRewardVideoAd) ~= "function" then
+            hostUnavailable = true
             error("Maker ShowRewardVideoAd is unavailable", 0)
         end
         requestedAt = elapsedTime()
@@ -3328,6 +3510,32 @@ function GameAlgo.ShowRewardVideoAd(adPlacementId, callback, payload)
     accepted = ok and value or false
     returned = true
     log("reward ad request: requestId=" .. requestId .. " accepted=" .. tostring(accepted))
+    if accepted ~= true then
+        local failOk, failErr = pcall(function()
+            local failPayload = adFunnel_.shallowCopy(snapshot)
+            failPayload.trackId = nil
+            failPayload.rewarded = nil
+            local reason = hostUnavailable and "host_unavailable" or ((not ok) and "show_failed" or "request_rejected")
+            local errorCode, errorMessage
+            if not ok then
+                errorCode, errorMessage = adFunnel_.extractErrorInfo(tostring(value))
+            elseif received then
+                errorCode, errorMessage = adFunnel_.extractErrorInfo(firstResult)
+            end
+            failPayload.reason = reason
+            if errorCode ~= nil then failPayload.errorCode = errorCode end
+            if errorMessage ~= nil then failPayload.errorMessage = errorMessage end
+            local failAt = resultAt or elapsedTime()
+            if requestedAt and failAt then
+                local elapsed = failAt - requestedAt
+                if elapsed >= 0 and elapsed <= 9007199254740991 then
+                    failPayload.adElapsedMs = elapsed
+                end
+            end
+            return adFunnel_.queueRewardFail(owner, contextAtRequest, queueLimit, adPlacementId, failPayload)
+        end)
+        if not failOk then log("reward ad fail tracking failed: " .. tostring(failErr)) end
+    end
     deliver()
     if not ok then
         log("reward ad request failed: " .. tostring(value))
@@ -3943,6 +4151,7 @@ function GameAlgo.Update()
     end
     -- Inspect queue availability only after a send has actually been requested
     -- or its timer/backoff is due. Empty queues have no automatic deadline.
+    adFunnel_.flushPendingOffers()
     if not hasFlushableEvents() then
         state_.flushRequested = false
         state_.retryFlushAtMs = nil
@@ -3963,6 +4172,7 @@ function GameAlgo.Flush(callback)
     end
 
     local currentTime = clockMs()
+    adFunnel_.flushPendingOffers()
     recoverTimedOutFlush(currentTime)
     if state_.activeEndFlush then recoverTimedOutEndFlush(currentTime) end
     if state_.activeAdFlush then recoverTimedOutAdFlush(currentTime) end
@@ -4016,6 +4226,7 @@ rotateSessionInternal = function(sessionId, callback, skipEndIfSnapshot)
         return nil, "storage not ready"
     end
     local endedAt = clockMs()
+    adFunnel_.flushPendingOffers()
     local previousDurationMs = GameAlgo.GetForegroundTimeMs() - state_.sessionForegroundStartMs
     local skipEnd = skipEndIfSnapshot == true and state_.sessionHasBackgroundSnapshot == true
     if not state_.sessionHasEnd and not skipEnd then
@@ -4047,6 +4258,7 @@ rotateSessionInternal = function(sessionId, callback, skipEndIfSnapshot)
         return nil, persistError
     end
     state_.ordinaryEventCounts["pending:" .. tostring(previousSessionId)] = nil
+    state_.adOfferLastSeenAtMs = {}
     state_.sessionId = nextSessionId
     state_.backgroundWillSnapshotPending = false
     state_.backgroundEnteredAtMs = nil

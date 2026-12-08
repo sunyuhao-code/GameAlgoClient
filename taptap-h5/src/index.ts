@@ -176,6 +176,13 @@ export class GameAlgoWebClient extends GameAlgoRestClient {
         if (trackId) payload.trackId = trackId;
         return this.tracker.trackAdPlacement(id, 0, "taptap", payload);
       },
+      reportFail: (id, payload, reason, details) => {
+        const failPayload: Record<string, JsonValue> = { ...payload };
+        if (details.errorCode !== undefined) failPayload.errorCode = details.errorCode;
+        if (details.errorMessage !== undefined) failPayload.errorMessage = details.errorMessage;
+        if (details.adElapsedMs !== undefined) failPayload.adElapsedMs = details.adElapsedMs;
+        return this.tracker.trackAdFail(id, reason, failPayload);
+      },
     });
     this.deviceOverrides = withoutRuntimeIdentity(options.device);
     this.matchmaking = new GameAlgoMatchmakingClient({
