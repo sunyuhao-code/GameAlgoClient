@@ -87,6 +87,7 @@ const STANDARD_EVENT_TYPES = new Set([
 const AD_OFFER_DEBOUNCE_MS = 1_000;
 const AD_OFFER_AGGREGATE_WINDOW_MS = 120_000;
 const MAX_AD_OFFER_COUNT = 10_000;
+const MAX_PENDING_AD_OFFERS = 128;
 const MAX_AD_FAIL_ERROR_MESSAGE_LENGTH = 256;
 
 export class GameAlgoApiError extends Error {
@@ -1968,6 +1969,9 @@ export class GameAlgoEventTracker {
         this.startTimer();
         return true;
       }
+    }
+    if (this.pendingAdOffers.size >= MAX_PENDING_AD_OFFERS) {
+      return false;
     }
     this.applyAdPlacementFields(merged, adPlacementId);
     this.pendingAdOffers.set(bucketKey, { payload: merged, count: increment, firstAtMs: now });

@@ -347,6 +347,25 @@ do
     assert(#afterWindow == windowOffersBefore + 2, "120s window expiry auto-flushes remaining ad_offer")
     assert(afterWindow[#afterWindow].payload.adPlacementId == id2)
     assert(afterWindow[#afterWindow].payload.offerCount == 1)
+
+    -- Multiple due placements at 120s flush together in ONE HTTP batch, and distinct pending placements are capped at 128.
+    local reqBeforeBatch = #eventRequests
+    now = 800000
+    assert(timed.TrackAdOffer(id, { scene = "batch_a" }) == true)
+    assert(timed.TrackAdOffer(id2, { scene = "batch_b" }) == true)
+    now = 921000
+    timed.Update()
+    assert(#eventRequests == reqBeforeBatch + 1, "multiple due ad_offer placements must flush in one HTTP batch")
+    assert(#eventRequests[#eventRequests].events == 2)
+
+    local offersBeforeCap = #eventsOfType("ad_offer")
+    now = 1100000
+    for i = 1, 200 do
+        local ok = timed.TrackAdOffer(string.format("gap_%032x", i), { scene = "cap" })
+        if i <= 128 then assert(ok == true) else assert(ok == false) end
+    end
+    timed.Flush()
+    assert(#eventsOfType("ad_offer") == offersBeforeCap + 128, "pending ad_offer placements must be capped at 128")
 end
 
 print("Lua registered ad placements and Maker reward ad wrapper contracts passed")

@@ -93,6 +93,8 @@ local adFunnel_ = {
     DEBOUNCE_MS = 1000,
     AGGREGATE_WINDOW_MS = 120000,
     MAX_OFFER_COUNT = 10000,
+    MAX_PENDING_OFFERS = 128,
+    MAX_LAST_SEEN = 256,
     MAX_ERROR_MESSAGE_LENGTH = 256,
 }
 
@@ -3296,6 +3298,29 @@ function adFunnel_.nextDueOfferAtMs()
     return earliest
 end
 
+function adFunnel_.tableCount(tbl)
+    local count = 0
+    for _ in pairs(tbl) do count = count + 1 end
+    return count
+end
+
+function adFunnel_.pruneLastSeen(currentTime)
+    if adFunnel_.tableCount(state_.adOfferLastSeenAtMs) < adFunnel_.MAX_LAST_SEEN then return end
+    local kept = {}
+    local keptCount = 0
+    for key, ts in pairs(state_.adOfferLastSeenAtMs) do
+        if currentTime >= ts and (currentTime - ts) < adFunnel_.DEBOUNCE_MS then
+            kept[key] = ts
+            keptCount = keptCount + 1
+        end
+    end
+    if keptCount >= adFunnel_.MAX_LAST_SEEN then
+        state_.adOfferLastSeenAtMs = {}
+    else
+        state_.adOfferLastSeenAtMs = kept
+    end
+end
+
 function adFunnel_.flushPendingOffers(force)
     if next(state_.adOfferPending) == nil then return end
     local currentTime = clockMs()
@@ -3312,6 +3337,9 @@ function adFunnel_.flushPendingOffers(force)
     end
     if #entries == 0 then return end
     state_.adOfferPending = remaining
+    -- Prevent GameAlgo.Track inside this loop from triggering a premature HTTP
+    -- flush after only the first due placement; caller flushes the whole batch.
+    state_.nextAutoFlushAtMs = nil
     table.sort(entries, function(a, b) return (a.order or 0) < (b.order or 0) end)
     for _, entry in ipairs(entries) do
         local offerPayload = adFunnel_.shallowCopy(entry.payload)
@@ -3345,6 +3373,9 @@ function GameAlgo.TrackAdOffer(adPlacementId, payload)
     if lastSeen ~= nil and currentTime >= lastSeen and (currentTime - lastSeen) < adFunnel_.DEBOUNCE_MS then
         return true, nil
     end
+    if state_.adOfferLastSeenAtMs[placementKey] == nil then
+        adFunnel_.pruneLastSeen(currentTime)
+    end
     state_.adOfferLastSeenAtMs[placementKey] = currentTime
 
     local bucketKey = adFunnel_.offerContextPrefix() .. "\0" .. placementKey
@@ -3361,6 +3392,9 @@ function GameAlgo.TrackAdOffer(adPlacementId, payload)
         end
     end
     if not existing then
+        if adFunnel_.tableCount(state_.adOfferPending) >= adFunnel_.MAX_PENDING_OFFERS then
+            return false, "too many pending ad placements"
+        end
         setAdFields(merged, adPlacementId, nil, nil, nil)
         state_.adOfferOrder = (state_.adOfferOrder or 0) + 1
         state_.adOfferPending[bucketKey] = {

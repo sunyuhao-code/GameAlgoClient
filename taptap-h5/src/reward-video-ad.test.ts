@@ -1247,3 +1247,16 @@ test("TapTap H5 urgent ad lane uploads flushed ad_offer together with ad_view an
   assert.equal(failBatches[0].events[0].payload?.offerCount, 1);
   assert.equal(failBatches[0].events[1].payload?.reason, "show_failed");
 });
+
+test("trackAdOffer caps distinct pending placements at 128 to prevent memory and queue explosion", async t => {
+  const h = await timedHarness(t);
+  h.clock.now = 10_000;
+  for (let i = 1; i <= 200; i += 1) {
+    const id = `gap_${i.toString(16).padStart(32, "0")}`;
+    assert.equal(h.client.trackAdOffer(id, { scene: "cap_test" }), i <= 128);
+  }
+  const before = h.requests.length;
+  await h.client.flush();
+  const flushedOffers = h.requests.slice(before).flatMap(r => r.events).filter(e => e.eventType === "ad_offer");
+  assert.equal(flushedOffers.length, 128);
+});
