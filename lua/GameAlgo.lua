@@ -3536,7 +3536,7 @@ function GameAlgo.ShowRewardVideoAd(adPlacementId, callback, payload)
     end
 
     local hostUnavailable = false
-    local ok, value = pcall(function()
+    local ok, value, returnErr = pcall(function()
         local host = sdk -- Maker globals may be exposed through a metatable.
         if not host or type(host.ShowRewardVideoAd) ~= "function" then
             hostUnavailable = true
@@ -3559,6 +3559,8 @@ function GameAlgo.ShowRewardVideoAd(adPlacementId, callback, payload)
                 errorCode, errorMessage = adFunnel_.extractErrorInfo(tostring(value))
             elseif received then
                 errorCode, errorMessage = adFunnel_.extractErrorInfo(firstResult)
+            elseif returnErr ~= nil then
+                errorCode, errorMessage = adFunnel_.extractErrorInfo(returnErr)
             end
             failPayload.reason = reason
             if errorCode ~= nil then failPayload.errorCode = errorCode end

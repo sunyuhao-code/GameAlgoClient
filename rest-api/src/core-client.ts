@@ -1604,7 +1604,7 @@ export class GameAlgoEventTracker {
       this.persistSessionCheckpoint(true);
     }
     if (milestone?.key) this.rememberMilestone(milestone.key, milestone.durable);
-    if (isBrowserHost(this.platform) && eventType === "ad_view") {
+    if (isBrowserHost(this.platform) && (eventType === "ad_view" || eventType === "ad_fail")) {
       void this.flushUrgent().then(() => this.autoFlush()).catch(() => undefined);
     } else if (isBrowserHost(this.platform) && eventType === "session_end") {
       void this.flushUrgent().catch(() => undefined);
@@ -2108,32 +2108,36 @@ export class GameAlgoEventTracker {
 
   /** H5 critical events start uploading without waiting for browser storage or
    * an ordinary batch. Each event stays queued until the HTTP request succeeds.
-   * Separate lanes keep a pending ad request from blocking session_end. */
+   * Separate lanes keep a pending ad request from blocking session_end, while
+   * keeping ad_offer/ad_fail/ad_view ordered together in one urgent ad batch. */
   async flushUrgent(): Promise<EventBatchResponse[]> {
-    const lanes = ["session_end", "ad_view"].map((eventType) => {
-      const active = this.urgentFlushes.get(eventType);
+    const lanes = ["session_end", "ad"].map((lane) => {
+      const active = this.urgentFlushes.get(lane);
       if (active) return active;
-      if (!this.urgentCandidates(eventType).length) return Promise.resolve([]);
-      const operation = this.drainUrgent(eventType);
-      this.urgentFlushes.set(eventType, operation);
+      if (!this.urgentCandidates(lane).length) return Promise.resolve([]);
+      const operation = this.drainUrgent(lane);
+      this.urgentFlushes.set(lane, operation);
       return operation;
     });
     return (await Promise.all(lanes)).flat();
   }
 
-  private urgentCandidates(eventType: string): GameEvent[] {
+  private urgentCandidates(lane: string): GameEvent[] {
+    const matchesLane = lane === "ad"
+      ? (eventType: string) => eventType === "ad_view" || eventType === "ad_offer" || eventType === "ad_fail"
+      : (eventType: string) => eventType === lane;
     return [...this.retryBatch, ...this.queue].filter((event) =>
-      event.eventType === eventType && !this.urgentEventIds.has(event.eventId!)
+      matchesLane(event.eventType) && !this.urgentEventIds.has(event.eventId!)
       && (clean(event.contextId) || (event.sessionId === this.sessionId && clean(this.contextId)))
     );
   }
 
-  private async drainUrgent(eventType: string): Promise<EventBatchResponse[]> {
+  private async drainUrgent(lane: string): Promise<EventBatchResponse[]> {
     const responses: EventBatchResponse[] = [];
     try {
       if (!this.restored) await this.restorePromise;
       while (true) {
-        const candidates = this.urgentCandidates(eventType);
+        const candidates = this.urgentCandidates(lane);
         if (candidates.length === 0) return responses;
         const batch = eventBatchWithinBudget(candidates, this.maxBatchSize, this.maxBatchBytes);
         const ids = new Set(batch.map((event) => event.eventId!));
@@ -2168,7 +2172,7 @@ export class GameAlgoEventTracker {
         }
       }
     } finally {
-      this.urgentFlushes.delete(eventType);
+      this.urgentFlushes.delete(lane);
     }
   }
 

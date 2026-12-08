@@ -1199,3 +1199,51 @@ test("H5 ad_fail guardrails: preload never reports, recovered retry never report
   assert.equal(h.events()[1].payload?.trackId, "late-close-after-error");
   assert.equal(h.events()[1].payload?.rewarded, false);
 });
+
+test("TapTap H5 urgent ad lane uploads flushed ad_offer together with ad_view and ad_fail in one ordered batch", async t => {
+  const h = await timedHarness(t);
+  let failShow = false;
+  const create = h.host.createRewardedVideoAd;
+  h.host.createRewardedVideoAd = function(options) {
+    const ad = create.call(this, options);
+    const origShow = ad.show.bind(ad);
+    ad.show = async () => {
+      if (failShow) {
+        const err = { errCode: 1004, errMsg: "no fill" };
+        ad.error(err);
+        throw err;
+      }
+      return origShow();
+    };
+    return ad;
+  };
+  const space = h.client.createAdSpace({ adUnitId: "urgent-order-unit" });
+
+  // Buffer ad_offer, then trigger playback -> single urgent batch [ad_offer, ad_view] WITHOUT explicit flush()
+  h.clock.now = 10_000;
+  h.client.trackAdOffer(placement, { scene: "urgent_view" });
+  h.clock.now = 11_500;
+  h.client.trackAdOffer(placement, { scene: "urgent_view" });
+  const beforeView = h.requests.length;
+  await space.show(placement);
+  h.ads.at(-1)!.close({ isEnded: true, trackId: "urgent-view-track" });
+  await h.client.tracker.flushUrgent();
+  const viewBatches = h.requests.slice(beforeView);
+  assert.equal(viewBatches.length, 1, "ad_offer and ad_view must ship together in one urgent batch");
+  assert.deepEqual(viewBatches[0].events.map(e => e.eventType), ["ad_offer", "ad_view"]);
+  assert.equal(viewBatches[0].events[0].payload?.offerCount, 2);
+  assert.equal(viewBatches[0].events[1].payload?.rewarded, true);
+
+  // Buffer ad_offer, then trigger failing playback -> single urgent batch [ad_offer, ad_fail] WITHOUT explicit flush()
+  h.clock.now = 20_000;
+  h.client.trackAdOffer(placement, { scene: "urgent_fail" });
+  failShow = true;
+  const beforeFail = h.requests.length;
+  await assert.rejects(space.show(placement));
+  await h.client.tracker.flushUrgent();
+  const failBatches = h.requests.slice(beforeFail);
+  assert.equal(failBatches.length, 1, "ad_offer and ad_fail must ship together in one urgent batch");
+  assert.deepEqual(failBatches[0].events.map(e => e.eventType), ["ad_offer", "ad_fail"]);
+  assert.equal(failBatches[0].events[0].payload?.offerCount, 1);
+  assert.equal(failBatches[0].events[1].payload?.reason, "show_failed");
+});
