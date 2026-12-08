@@ -317,6 +317,36 @@ do
     assert(#afterRotate == offersBefore + 3)
     assert(afterRotate[#afterRotate].sessionId == prevSessionId)
     assert(afterRotate[#afterRotate].payload.offerCount == 2)
+
+    -- 120s independent aggregation window: 5s/60s Update does NOT flush early,
+    -- ad playback immediately flushes ONLY the clicked placement's offer,
+    -- and >= 120s Update auto-flushes the remaining buffered placement.
+    timed.FetchConfig(function(err) assert(not err) end)
+    local windowOffersBefore = #eventsOfType("ad_offer")
+    now = 500000
+    assert(timed.TrackAdOffer(id, { scene = "battle" }) == true)
+    assert(timed.TrackAdOffer(id2, { scene = "hud" }) == true)
+    now = 506000 -- > 5s ordinary flush interval, < 120s offer window
+    timed.Update()
+    assert(#eventsOfType("ad_offer") == windowOffersBefore, "5s auto-flush must not break 120s ad_offer window")
+    now = 560000 -- 60s, still < 120s
+    assert(timed.TrackAdOffer(id, { scene = "battle" }) == true)
+    timed.Update()
+    assert(#eventsOfType("ad_offer") == windowOffersBefore, "60s auto-flush must still keep ad_offer aggregated")
+    -- Playing ad for `id` immediately flushes `id`'s buffered ad_offer alongside ad_view, leaving `id2` buffered.
+    sdk = { ShowRewardVideoAd = function(_, cb) cb({ success = true, trackId = "offer-pair" }); return true end }
+    assert(timed.ShowRewardVideoAd(id) == true)
+    local afterPlay = eventsOfType("ad_offer")
+    assert(#afterPlay == windowOffersBefore + 1, "playing ad must flush that placement's buffered ad_offer")
+    assert(afterPlay[#afterPlay].payload.adPlacementId == id)
+    assert(afterPlay[#afterPlay].payload.offerCount == 2)
+    -- At >= 120s since id2's first offer (500000 + 120000 = 620000), Update auto-flushes id2.
+    now = 621000
+    timed.Update()
+    local afterWindow = eventsOfType("ad_offer")
+    assert(#afterWindow == windowOffersBefore + 2, "120s window expiry auto-flushes remaining ad_offer")
+    assert(afterWindow[#afterWindow].payload.adPlacementId == id2)
+    assert(afterWindow[#afterWindow].payload.offerCount == 1)
 end
 
 print("Lua registered ad placements and Maker reward ad wrapper contracts passed")

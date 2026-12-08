@@ -1086,6 +1086,39 @@ test("trackAdOffer debounces rapid redraws, aggregates offerCount per flush, and
   assert.equal(offers()[3].payload?.offerCount, 1);
 });
 
+test("trackAdOffer uses 120s independent aggregation window and flushes clicked placement immediately on ad playback", async t => {
+  const h = await timedHarness(t);
+  const offers = () => h.requests.flatMap(r => r.events).filter(e => e.eventType === "ad_offer");
+  const placement2 = "gap_cccccccccccccccccccccccccccccccc";
+
+  h.clock.now = 100_000;
+  assert.equal(h.client.trackAdOffer(placement), true);
+  assert.equal(h.client.trackAdOffer(placement2), true);
+
+  // Within < 120s, flushPendingAdOffers(false) keeps both offers aggregated in memory
+  h.clock.now = 160_000;
+  assert.equal(h.client.trackAdOffer(placement), true);
+  h.client.tracker.flushPendingAdOffers(false);
+  assert.equal(offers().length, 0, "offers < 120s must not flush on periodic tick");
+
+  // Playing an ad for `placement` immediately flushes `placement`'s buffered offer alongside ad_view,
+  // while leaving `placement2` buffered in its 120s window.
+  await h.client.createAdSpace({ adUnitId: "offer-pair-unit" }).show(placement);
+  h.ads.at(-1)!.close({ isEnded: true, trackId: "offer-pair-track" });
+  for (let i = 0; i < 20 && offers().length === 0; i++) await new Promise(setImmediate);
+  assert.equal(offers().length, 1);
+  assert.equal(offers()[0].payload?.adPlacementId, placement);
+  assert.equal(offers()[0].payload?.offerCount, 2);
+
+  // Once >= 120s elapsed since placement2's first offer (100_000 + 120_000 = 220_000), periodic flush releases it.
+  h.clock.now = 221_000;
+  h.client.tracker.flushPendingAdOffers(false);
+  await h.client.flush();
+  assert.equal(offers().length, 2);
+  assert.equal(offers()[1].payload?.adPlacementId, placement2);
+  assert.equal(offers()[1].payload?.offerCount, 1);
+});
+
 test("H5 ad_fail guardrails: preload never reports, recovered retry never reports, final failure reports once, rewarded tracks isEnded", async t => {
   const h = await timedHarness(t);
   const fails = () => h.requests.flatMap(r => r.events).filter(e => e.eventType === "ad_fail");

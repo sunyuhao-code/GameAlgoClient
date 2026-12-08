@@ -91,6 +91,7 @@ local STANDARD_EVENT_TYPES = {
 }
 local adFunnel_ = {
     DEBOUNCE_MS = 1000,
+    AGGREGATE_WINDOW_MS = 120000,
     MAX_OFFER_COUNT = 10000,
     MAX_ERROR_MESSAGE_LENGTH = 256,
 }
@@ -2201,7 +2202,7 @@ local function handleLifecycleSessionEnd(eventName, reason)
     else
         persistEventQueue()
     end
-    adFunnel_.flushPendingOffers()
+    adFunnel_.flushPendingOffers(true)
     flushAutomaticStorage()
     GameAlgo.Flush(nil)
 end
@@ -3128,7 +3129,7 @@ function GameAlgo.Track(eventType, payload)
         persistEventQueue()
     end
     if eventType == "ad_view" then
-        GameAlgo.Flush(nil)
+        adFunnel_.flushInternal(nil, false)
     elseif state_.contextId and state_.contextId ~= ""
         and not state_.activeFlush
         and (#state_.queue >= state_.maxBatchSize
@@ -3277,19 +3278,40 @@ function adFunnel_.mergePendingOfferBucket(fromPrefix, toPrefix)
         local existing = state_.adOfferPending[nextKey]
         if existing then
             existing.count = math.min(adFunnel_.MAX_OFFER_COUNT, existing.count + item.entry.count)
+            if item.entry.firstAtMs and (not existing.firstAtMs or item.entry.firstAtMs < existing.firstAtMs) then
+                existing.firstAtMs = item.entry.firstAtMs
+            end
         else
             state_.adOfferPending[nextKey] = item.entry
         end
     end
 end
 
-function adFunnel_.flushPendingOffers()
-    if next(state_.adOfferPending) == nil then return end
-    local entries = {}
+function adFunnel_.nextDueOfferAtMs()
+    local earliest = nil
     for _, entry in pairs(state_.adOfferPending) do
-        table.insert(entries, entry)
+        local dueAt = (entry.firstAtMs or clockMs()) + adFunnel_.AGGREGATE_WINDOW_MS
+        if earliest == nil or dueAt < earliest then earliest = dueAt end
     end
-    state_.adOfferPending = {}
+    return earliest
+end
+
+function adFunnel_.flushPendingOffers(force)
+    if next(state_.adOfferPending) == nil then return end
+    local currentTime = clockMs()
+    local entries = {}
+    local remaining = {}
+    for key, entry in pairs(state_.adOfferPending) do
+        local firstAt = entry.firstAtMs or currentTime
+        local due = force == true or currentTime < firstAt or (currentTime - firstAt) >= adFunnel_.AGGREGATE_WINDOW_MS
+        if due then
+            table.insert(entries, entry)
+        else
+            remaining[key] = entry
+        end
+    end
+    if #entries == 0 then return end
+    state_.adOfferPending = remaining
     table.sort(entries, function(a, b) return (a.order or 0) < (b.order or 0) end)
     for _, entry in ipairs(entries) do
         local offerPayload = adFunnel_.shallowCopy(entry.payload)
@@ -3344,21 +3366,36 @@ function GameAlgo.TrackAdOffer(adPlacementId, payload)
         state_.adOfferPending[bucketKey] = {
             payload = merged,
             count = increment,
+            firstAtMs = currentTime,
             order = state_.adOfferOrder,
         }
     end
     if state_.storageReady then
-        if not state_.nextAutoFlushAtMs and state_.flushIntervalMs and state_.flushIntervalMs > 0 then
-            state_.nextAutoFlushAtMs = currentTime + state_.flushIntervalMs
+        local dueAt = currentTime + adFunnel_.AGGREGATE_WINDOW_MS
+        if not state_.nextAutoFlushAtMs or dueAt < state_.nextAutoFlushAtMs then
+            state_.nextAutoFlushAtMs = dueAt
         end
     end
     return true, nil
+end
+
+function adFunnel_.flushPendingOfferForPlacement(adPlacementId, payload)
+    if next(state_.adOfferPending) == nil then return end
+    local placementKey = adFunnel_.offerPlacementKey(adPlacementId, payload)
+    local bucketKey = adFunnel_.offerContextPrefix() .. "\0" .. placementKey
+    local entry = state_.adOfferPending[bucketKey]
+    if not entry then return end
+    state_.adOfferPending[bucketKey] = nil
+    local offerPayload = adFunnel_.shallowCopy(entry.payload)
+    offerPayload.offerCount = entry.count
+    GameAlgo.Track("ad_offer", offerPayload)
 end
 
 function adFunnel_.queueRewardFail(owner, contextAtRequest, queueLimit, placement, payload)
     local current = state_.sessionAttribution
     if not owner or not current then return false end
     if current == owner and (not contextAtRequest or contextAtRequest == current.contextId) then
+        adFunnel_.flushPendingOfferForPlacement(placement, payload)
         setAdFields(payload, placement, nil, "taptap", "reward")
         return GameAlgo.Track("ad_fail", payload)
     end
@@ -3389,6 +3426,7 @@ function GameAlgo.TrackAdPlacement(adPlacementId, revenue, network, payload)
     end
     local merged, payloadError = preparePayload(payload)
     if payloadError then return false, payloadError end
+    adFunnel_.flushPendingOfferForPlacement(adPlacementId, merged)
     setAdFields(merged, adPlacementId, revenue, network, nil)
     local tracked = GameAlgo.Track("ad_view", merged)
     return tracked
@@ -4064,7 +4102,7 @@ local function finishActiveFlush(lifecycleGeneration, sequence, error, result, l
     state_.pendingFlushRejected = 0
     state_.pendingFlushSkipped = 0
     state_.pendingFlushTapdbAttempted = 0
-    state_.nextAutoFlushAtMs = nil
+    state_.nextAutoFlushAtMs = adFunnel_.nextDueOfferAtMs()
     completeFlushCallbacks(nil, {
         ok = true,
         accepted = totalAccepted,
@@ -4151,11 +4189,11 @@ function GameAlgo.Update()
     end
     -- Inspect queue availability only after a send has actually been requested
     -- or its timer/backoff is due. Empty queues have no automatic deadline.
-    adFunnel_.flushPendingOffers()
+    adFunnel_.flushPendingOffers(false)
     if not hasFlushableEvents() then
         state_.flushRequested = false
         state_.retryFlushAtMs = nil
-        state_.nextAutoFlushAtMs = nil
+        state_.nextAutoFlushAtMs = adFunnel_.nextDueOfferAtMs()
         return
     end
     startFlush(false)
@@ -4163,16 +4201,14 @@ function GameAlgo.Update()
     sendAdBatch()
 end
 
---- Checkpoints pending events and requests immediate delivery, including during backoff.
----@param callback function|nil Receives (error, receipt) with HTTP and TapDB delivery counts.
-function GameAlgo.Flush(callback)
+function adFunnel_.flushInternal(callback, forcePendingOffers)
     if not state_.storageReady then
         safeCallback(callback, "storage not ready", nil)
         return
     end
 
     local currentTime = clockMs()
-    adFunnel_.flushPendingOffers()
+    adFunnel_.flushPendingOffers(forcePendingOffers == true)
     recoverTimedOutFlush(currentTime)
     if state_.activeEndFlush then recoverTimedOutEndFlush(currentTime) end
     if state_.activeAdFlush then recoverTimedOutAdFlush(currentTime) end
@@ -4206,6 +4242,12 @@ function GameAlgo.Flush(callback)
     sendAdBatch()
 end
 
+--- Checkpoints pending events and requests immediate delivery, including during backoff.
+---@param callback function|nil Receives (error, receipt) with HTTP and TapDB delivery counts.
+function GameAlgo.Flush(callback)
+    adFunnel_.flushInternal(callback, true)
+end
+
 --- Ends the current session with `reason = "new_session"` and starts another one.
 --- The switch happens only after the previous ending is durable in the local queue (or
 --- already acknowledged); when the queue is full or the write fails, the current session
@@ -4226,7 +4268,7 @@ rotateSessionInternal = function(sessionId, callback, skipEndIfSnapshot)
         return nil, "storage not ready"
     end
     local endedAt = clockMs()
-    adFunnel_.flushPendingOffers()
+    adFunnel_.flushPendingOffers(true)
     local previousDurationMs = GameAlgo.GetForegroundTimeMs() - state_.sessionForegroundStartMs
     local skipEnd = skipEndIfSnapshot == true and state_.sessionHasBackgroundSnapshot == true
     if not state_.sessionHasEnd and not skipEnd then
