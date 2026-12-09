@@ -121,7 +121,7 @@ export class RewardVideoAdPool {
   notifyBackground(): void {
     if (this.closed) return;
     for (const slot of this.activeSlots()) {
-      if (slot.playback && slot.playback.showResolvedAt !== undefined) {
+      if (slot.playback) {
         slot.playback.foregroundReturnedAt = undefined;
       }
     }
@@ -131,7 +131,7 @@ export class RewardVideoAdPool {
     if (this.closed) return;
     const now = this.safeNow();
     for (const slot of this.activeSlots()) {
-      if (slot.playback && slot.playback.showResolvedAt !== undefined && slot.playback.foregroundReturnedAt === undefined) {
+      if (slot.playback && slot.playback.foregroundReturnedAt === undefined) {
         slot.playback.foregroundReturnedAt = now;
       }
     }
@@ -151,11 +151,16 @@ export class RewardVideoAdPool {
         return this.wait(slot.load(false, timeoutMs), options?.signal);
       },
       acceptClose: (trackId) => slot.acceptClose(trackId),
-      consume: () => { slot.ready = false; },
+      consume: () => {
+        slot.ready = false;
+        // Each native show attempt starts a fresh lifecycle window, excluding
+        // foreground events from loading or an earlier failed show attempt.
+        if (slot.playback?.lease === playback) slot.playback.foregroundReturnedAt = undefined;
+      },
       markShowResolved: (recoverStale) => {
         if (slot.playback?.lease !== playback) return;
         slot.playback.showResolvedAt = this.safeNow();
-        slot.playback.foregroundReturnedAt = undefined;
+        // Host lifecycle callbacks can arrive before the show Promise settles.
         slot.playback.recoverStale = recoverStale;
       },
       finish: (reusable, prepareNext = false) => {

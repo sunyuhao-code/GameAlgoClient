@@ -918,6 +918,27 @@ async function timedHarness(t: TestContext) {
   return { ...h, client, clock };
 }
 
+async function timedLifecycleHarness(t: TestContext) {
+  const h = await timedHarness(t);
+  h.client.close();
+  const hideListeners = new Set<() => void>();
+  const showListeners = new Set<() => void>();
+  Object.assign(h.host, {
+    onHide(cb: () => void) { hideListeners.add(cb); },
+    offHide(cb: () => void) { hideListeners.delete(cb); },
+    onShow(cb: () => void) { showListeners.add(cb); },
+    offShow(cb: () => void) { showListeners.delete(cb); },
+  });
+  const client = h.makeClient({ now: () => h.clock.now, autoLifecycle: true });
+  t.after(() => client.close());
+  assert.equal(await client.waitForReady(), true);
+  return {
+    ...h, client,
+    hide: () => { for (const cb of hideListeners) cb(); },
+    foreground: () => { for (const cb of showListeners) cb(); },
+  };
+}
+
 test("TapTap ad elapsed excludes preload and business work, overrides stale fields and reports once", async t => {
   const h = await timedHarness(t);
   const create = h.host.createRewardedVideoAd;
@@ -1316,6 +1337,115 @@ test("missed onClose recovers after returning to foreground past grace period wi
   assert.equal(freshCloses, 1);
   assert.equal(h.events().length, 1);
   assert.equal(h.events()[0].payload?.trackId, "fresh-after-stale");
+});
+
+test("foreground recovery retains lifecycle events before native show resolves", async t => {
+  for (const hideAgain of [false, true]) {
+    await t.test(hideAgain ? "background resets grace while show is pending" : "foreground arrives while show is pending", async t => {
+      const h = await timedLifecycleHarness(t);
+      const pendingShow = deferred();
+      const create = h.host.createRewardedVideoAd;
+      h.host.createRewardedVideoAd = function (options) {
+        const ad = create.call(this, options);
+        if (h.ads.length === 1) ad.show = () => {
+          h.ads[0].calls.push("show");
+          return pendingShow.promise;
+        };
+        return ad;
+      };
+      const space = h.client.createAdSpace({ adUnitId: "pending-show-unit" });
+      let staleCloses = 0;
+      const showing = space.show(placement, { onClose() { staleCloses++; } });
+      await waitUntil(() => h.ads[0]?.calls.includes("show") === true);
+      const orphanedClose = h.ads[0].closeCallbacks[0];
+
+      h.clock.now = 15_000;
+      h.hide();
+      h.clock.now = 40_000;
+      h.foreground();
+      h.clock.now = 46_000;
+      // Even an elapsed foreground grace cannot retire an unresolved show.
+      await assert.rejects(space.show(placement), /busy/);
+      if (hideAgain) h.hide();
+      pendingShow.resolve();
+      await showing;
+
+      if (hideAgain) {
+        // The earlier foreground timestamp must have been cleared by hide.
+        await assert.rejects(space.show(placement), /busy/);
+        h.clock.now = 50_000;
+        h.foreground();
+        h.clock.now = 54_999;
+        await assert.rejects(space.show(placement), /busy/);
+        h.clock.now = 55_000;
+      }
+      await space.show(placement);
+      assert.equal(h.ads.length, 2);
+      assert.equal(h.ads[0].calls.filter(c => c === "destroy").length, 1);
+      orphanedClose({ isEnded: true, trackId: "pending-show-late-close" });
+      assert.equal(staleCloses, 0);
+      h.ads[1].close({ isEnded: true, trackId: "pending-show-recovered" });
+      await h.client.flush();
+      assert.deepEqual(h.events().map(event => event.payload?.trackId), ["pending-show-recovered"]);
+    });
+  }
+});
+
+test("foreground events during load do not make a newly shown ad stale", async t => {
+  const h = await timedLifecycleHarness(t);
+  const pendingLoad = deferred();
+  const create = h.host.createRewardedVideoAd;
+  h.host.createRewardedVideoAd = function (options) {
+    const ad = create.call(this, options);
+    ad.load = () => pendingLoad.promise;
+    return ad;
+  };
+  const space = h.client.createAdSpace({ adUnitId: "load-lifecycle-unit" });
+  const showing = space.show(placement);
+  h.clock.now = 15_000;
+  h.hide();
+  h.clock.now = 40_000;
+  h.foreground();
+  h.clock.now = 46_000;
+  pendingLoad.resolve();
+  await showing;
+
+  h.clock.now = 52_000;
+  await assert.rejects(space.show(placement), /busy/);
+  assert.equal(h.ads.length, 1);
+  assert.equal(h.ads[0].calls.filter(c => c === "destroy").length, 0);
+  h.ads[0].close({ isEnded: true, trackId: "load-lifecycle-close" });
+  await h.client.flush();
+  assert.equal(h.events()[0].payload?.trackId, "load-lifecycle-close");
+});
+
+test("foreground events from a rejected show do not make its retry stale", async t => {
+  const h = await timedLifecycleHarness(t);
+  const create = h.host.createRewardedVideoAd;
+  let shows = 0;
+  h.host.createRewardedVideoAd = function (options) {
+    const ad = create.call(this, options);
+    ad.show = async () => {
+      if (++shows === 1) {
+        h.clock.now = 15_000;
+        h.hide();
+        h.clock.now = 40_000;
+        h.foreground();
+        throw new Error("cached ad unavailable");
+      }
+    };
+    return ad;
+  };
+  const space = h.client.createAdSpace({ adUnitId: "retry-lifecycle-unit" });
+  await space.show(placement);
+  assert.equal(shows, 2);
+  h.clock.now = 46_000;
+  await assert.rejects(space.show(placement), /busy/);
+  assert.equal(h.ads.length, 1);
+  assert.equal(h.ads[0].calls.filter(c => c === "destroy").length, 0);
+  h.ads[0].close({ isEnded: true, trackId: "retry-lifecycle-close" });
+  await h.client.flush();
+  assert.equal(h.events()[0].payload?.trackId, "retry-lifecycle-close");
 });
 
 test("missed onClose without lifecycle signals preserves active ads under 120s and self-heals at 120s across ad units", async t => {
