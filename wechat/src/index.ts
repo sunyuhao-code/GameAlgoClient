@@ -43,6 +43,7 @@ export class GameAlgoWechatClient extends GameAlgoRestClient {
   private readonly onHide = (): void => {
     if (this.closed) return;
     this.background = true;
+    this.ads.notifyBackground();
     this.tracker.observeSessionDurationVisibility();
     this.tracker.recordBackgroundEntered();
     this.endSessionSnapshot();
@@ -53,6 +54,7 @@ export class GameAlgoWechatClient extends GameAlgoRestClient {
     const wasHidden = this.background;
     this.background = false;
     this.endedSessionId = undefined;
+    this.ads.notifyForeground();
     this.tracker.observeSessionDurationVisibility();
     const rotated = wasHidden && this.autoSessionLifecycle && this.tracker.rotateSessionIfIdle(this.sessionIdleTimeoutMs);
     this.flushInBackground();
@@ -97,6 +99,7 @@ export class GameAlgoWechatClient extends GameAlgoRestClient {
     this.ads = new RewardVideoManager({
       host: () => typeof host.createRewardedVideoAd === "function" ? host as Required<Pick<WechatHost, "createRewardedVideoAd">> : undefined,
       logger: message => { try { if (typeof options.logger === "function") options.logger(message); } catch { /* Optional diagnostics. */ } },
+      now: options.now,
       report: (id, payload) => {
         // WeChat's documented close callback does not provide per-impression revenue.
         // Zero is an explicitly marked placeholder, never settled ad income.

@@ -256,7 +256,13 @@ The default native singleton is shared, including its playback lock across
 WebClients. Normal close keeps the instance and removes only this playback's
 listeners/context. Different GameAlgo placements can reuse one native unit.
 Changing native units is allowed only while idle; loading/playing conflicts
-reject as busy, without queuing another ad. Automatic preparation keeps only the
+reject as busy, without queuing another ad. If the host drops `onClose` after
+`show()` resolves (for example after jumping to an external app), a subsequent
+`show()` automatically recovers once the game has returned to foreground for at
+least 5 seconds (or 120 seconds have elapsed since `show()` resolved): it
+retires the orphaned native instance, invalidates its retained callbacks without
+fabricating `ad_view` or rewards, logs a diagnostic notice, and lets the new
+request proceed. Automatic preparation keeps only the
 current native unit warm and never switches away from another handle. A native
 onLoad that already marked the next ad ready prevents a redundant SDK load. Hosts
 without reliable listener removal retire the instance instead of accumulating
@@ -312,8 +318,11 @@ when upgrading from 2.1.6 and call `show()` for playback.
 
 Automatic preparation errors only use the optional SDK logger, without invoking
 business `onError`, reporting an exposure or starting an infinite background retry
-loop. A later `show()` can load on demand. Loading times out after 30 seconds and
-retires the slot so the next explicit show can try again. A late host bridge is
+loop. A later `show()` can load on demand. Background preload times out after 30
+seconds, while foreground `show()` loading defaults to 15 seconds and accepts
+`loadTimeoutMs` and `signal` (`AbortSignal`) in its options/callbacks; timing
+out or aborting during load retires the stuck slot and releases the playback
+lock immediately so the next explicit show can retry without hitting `busy`. A late host bridge is
 discovered for up to 10 seconds after handle creation; show can still acquire it
 on demand afterward.
 
