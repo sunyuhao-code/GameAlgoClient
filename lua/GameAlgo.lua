@@ -3354,7 +3354,10 @@ end
 ---@param payload table|nil Optional extra payload fields.
 ---@return boolean accepted
 ---@return string|nil error
-function GameAlgo.TrackAdOffer(adPlacementId, payload)
+function GameAlgo.TrackAdOffer(adPlacementId, payload, extra)
+    if adPlacementId == GameAlgo then
+        adPlacementId, payload = payload, extra
+    end
     local merged, payloadError = preparePayload(payload)
     if payloadError then return false, payloadError end
     local increment = 1
@@ -3450,7 +3453,10 @@ function adFunnel_.queueRewardFail(owner, contextAtRequest, queueLimit, placemen
     return true
 end
 
-function GameAlgo.TrackAdPlacement(adPlacementId, revenue, network, payload)
+function GameAlgo.TrackAdPlacement(adPlacementId, revenue, network, payload, extra)
+    if adPlacementId == GameAlgo then
+        adPlacementId, revenue, network, payload = revenue, network, payload, extra
+    end
     if type(revenue) ~= "number" or revenue ~= revenue or revenue == math.huge or revenue == -math.huge then
         return false, "revenue must be a finite number"
     end
@@ -3505,7 +3511,11 @@ end
 ---@param payload table|nil Additional event properties, captured at request time.
 ---@return boolean accepted
 ---@return string|nil error
-function GameAlgo.ShowRewardVideoAd(adPlacementId, callback, payload)
+function GameAlgo.ShowRewardVideoAd(adPlacementId, callback, payload, extra)
+    if adPlacementId == GameAlgo then
+        log("ShowRewardVideoAd called with colon syntax (:); prefer GameAlgo.ShowRewardVideoAd(...)")
+        adPlacementId, callback, payload = callback, payload, extra
+    end
     if callback ~= nil and type(callback) ~= "function" then
         return false, "callback must be a function or nil"
     end

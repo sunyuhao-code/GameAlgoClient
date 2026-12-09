@@ -366,6 +366,29 @@ do
     end
     timed.Flush()
     assert(#eventsOfType("ad_offer") == offersBeforeCap + 128, "pending ad_offer placements must be capped at 128")
+
+    -- Colon-call compatibility (e.g. GameAlgo:ShowRewardVideoAd / TrackAdOffer / TrackAdPlacement)
+    -- protects Maker games porting directly from sdk:ShowRewardVideoAd(cb).
+    local colonOffersBefore = #eventsOfType("ad_offer")
+    local colonViewsBefore = #eventsOfType("ad_view")
+    now = 1300000
+    assert(timed:TrackAdOffer(id, { scene = "colon_offer" }) == true)
+    local colonCbResult
+    sdk = { ShowRewardVideoAd = function(_, cb) cb({ success = true, trackId = "colon-show" }); return true end }
+    assert(timed:ShowRewardVideoAd(id, function(res) colonCbResult = res end, { scene = "colon_show" }) == true)
+    assert(colonCbResult and colonCbResult.trackId == "colon-show")
+    assert(timed:TrackAdPlacement(id, 0.25, "taptap", { scene = "colon_manual" }) == true)
+    timed.Flush()
+    local colonOffers = eventsOfType("ad_offer")
+    assert(#colonOffers == colonOffersBefore + 1)
+    assert(colonOffers[#colonOffers].payload.adPlacementId == id)
+    assert(colonOffers[#colonOffers].payload.scene == "colon_offer")
+    local colonViews = eventsOfType("ad_view")
+    assert(#colonViews == colonViewsBefore + 2)
+    assert(colonViews[colonViewsBefore + 1].payload.trackId == "colon-show")
+    assert(colonViews[colonViewsBefore + 1].payload.scene == "colon_show")
+    assert(colonViews[colonViewsBefore + 2].payload.revenue == 0.25)
+    assert(colonViews[colonViewsBefore + 2].payload.scene == "colon_manual")
 end
 
 print("Lua registered ad placements and Maker reward ad wrapper contracts passed")
