@@ -1583,3 +1583,157 @@ test("AbortSignal cancels pre-aborted and mid-load requests, releases lock immed
   assert.equal(h.events().length, 1);
   assert.equal(h.events()[0].payload?.trackId, "after-abort-retry");
 });
+
+test("pending native show() times out while in foreground, retires the stuck instance, and permits immediate retry", async t => {
+  const h = await harness(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const create = h.host.createRewardedVideoAd;
+  h.host.createRewardedVideoAd = function (options) {
+    const ad = create.call(this, options);
+    if (h.ads.length === 1) {
+      ad.show = () => {
+        h.ads[0].calls.push("show");
+        return new Promise<void>(() => {});
+      };
+    }
+    return ad;
+  };
+  const space = h.client.createAdSpace({ adUnitId: "show-timeout-unit" });
+  let staleCloses = 0;
+  let rejected: unknown;
+  const pending = space.show(placement, { loadTimeoutMs: 10_000, onClose() { staleCloses++; } }).catch(err => { rejected = err; });
+  for (let i = 0; i < 10 && !h.ads[0]?.calls.includes("show"); i++) await Promise.resolve();
+  assert.equal(h.ads[0].calls.includes("show"), true);
+  const abandonedClose = h.ads[0].closeCallbacks[0];
+
+  t.mock.timers.tick(9_999);
+  await Promise.resolve();
+  assert.equal(rejected, undefined);
+
+  t.mock.timers.tick(1);
+  await pending;
+  assert.match(String(rejected), /show timed out/);
+  assert.equal(h.ads[0].calls.filter(c => c === "destroy").length, 1);
+
+  // Late close from the abandoned hung show() must be ignored.
+  abandonedClose({ isEnded: true, trackId: "abandoned-show-close" });
+  assert.equal(staleCloses, 0);
+
+  // Immediate retry creates a fresh native instance instead of reusing the hung one.
+  await space.show(placement);
+  assert.equal(h.ads.length, 2);
+  h.ads[1].close({ isEnded: true, trackId: "after-show-timeout" });
+  await h.client.flush();
+  const fails = h.requests.flatMap(r => r.events).filter(e => e.eventType === "ad_fail");
+  assert.equal(fails.length, 1);
+  assert.equal(fails[0].payload?.reason, "load_timeout");
+  assert.deepEqual(h.events().map(e => e.payload?.trackId), ["after-show-timeout"]);
+});
+
+test("AbortSignal cancels a pending native show(), retires the stuck instance, and permits immediate retry", async t => {
+  const h = await harness(t);
+  const create = h.host.createRewardedVideoAd;
+  h.host.createRewardedVideoAd = function (options) {
+    const ad = create.call(this, options);
+    if (h.ads.length === 1) {
+      ad.show = () => {
+        h.ads[0].calls.push("show");
+        return new Promise<void>(() => {});
+      };
+    }
+    return ad;
+  };
+  const space = h.client.createAdSpace({ adUnitId: "show-abort-unit" });
+  const controller = new AbortController();
+  let staleCloses = 0;
+  const pending = space.show(placement, { signal: controller.signal, onClose() { staleCloses++; } });
+  await waitUntil(() => h.ads[0]?.calls.includes("show") === true);
+  const abandonedClose = h.ads[0].closeCallbacks[0];
+
+  controller.abort("user_cancelled");
+  await assert.rejects(pending, (err: unknown) => err instanceof Error && err.name === "AbortError");
+  assert.equal(h.ads[0].calls.filter(c => c === "destroy").length, 1);
+  abandonedClose({ isEnded: true, trackId: "abandoned-abort-close" });
+  assert.equal(staleCloses, 0);
+
+  await space.show(placement);
+  assert.equal(h.ads.length, 2);
+  h.ads[1].close({ isEnded: true, trackId: "after-show-abort" });
+  await h.client.flush();
+  const fails = h.requests.flatMap(r => r.events).filter(e => e.eventType === "ad_fail");
+  assert.equal(fails.length, 1);
+  assert.equal(fails[0].payload?.reason, "cancelled");
+  assert.deepEqual(h.events().map(e => e.payload?.trackId), ["after-show-abort"]);
+});
+
+test("permanently pending native show() after backgrounding is not killed early and self-heals at 120s hard ceiling", async t => {
+  const h = await timedLifecycleHarness(t);
+  const create = h.host.createRewardedVideoAd;
+  h.host.createRewardedVideoAd = function (options) {
+    const ad = create.call(this, options);
+    if (h.ads.length === 1) {
+      ad.show = () => {
+        h.ads[0].calls.push("show");
+        return new Promise<void>(() => {});
+      };
+    }
+    return ad;
+  };
+  const space = h.client.createAdSpace({ adUnitId: "pending-hard-ceiling-unit" });
+  h.clock.now = 10_000;
+  const firstShow = space.show(placement);
+  await waitUntil(() => h.ads[0]?.calls.includes("show") === true);
+  const orphanedClose = h.ads[0].closeCallbacks[0];
+
+  // App backgrounds (fullscreen ad may have opened while host never resolves show()).
+  h.clock.now = 12_000;
+  h.hide();
+  h.clock.now = 70_000;
+  await assert.rejects(space.show(placement), /busy/);
+  assert.equal(h.ads[0].calls.filter(c => c === "destroy").length, 0);
+
+  // At 120s hard ceiling (10_000 + 120_000 = 130_000), next show() self-heals cleanly.
+  h.clock.now = 130_000;
+  await space.show(placement);
+  await firstShow;
+  assert.equal(h.ads.length, 2);
+  assert.equal(h.ads[0].calls.filter(c => c === "destroy").length, 1);
+  assert.ok(h.logs.some(line => line.includes("show_pending_hard_timeout(120000ms)")));
+
+  orphanedClose({ isEnded: true, trackId: "orphaned-pending-hard-close" });
+  h.ads[1].close({ isEnded: true, trackId: "recovered-pending-hard-close" });
+  await h.client.flush();
+  assert.deepEqual(h.events().map(e => e.payload?.trackId), ["recovered-pending-hard-close"]);
+});
+
+test("native 1003 already pending/showing skips retry on the poisoned instance and destroys it for next click", async t => {
+  const h = await harness(t);
+  let firstShowAttempts = 0;
+  const create = h.host.createRewardedVideoAd;
+  h.host.createRewardedVideoAd = function (options) {
+    const ad = create.call(this, options);
+    if (h.ads.length === 1) {
+      ad.show = async () => {
+        firstShowAttempts += 1;
+        h.ads[0].calls.push("show");
+        throw { errCode: 1003, errMsg: "1003 ad show already pending or showing" };
+      };
+    }
+    return ad;
+  };
+  const space = h.client.createAdSpace({ adUnitId: "native-1003-unit" });
+  await assert.rejects(space.show(placement), (err: unknown) =>
+    typeof err === "object" && err !== null && (err as { errCode?: number }).errCode === 1003);
+  assert.equal(firstShowAttempts, 1, "must NOT retry show() on the same poisoned 1003 instance");
+  assert.equal(h.ads[0].calls.filter(c => c === "destroy").length, 1, "poisoned 1003 instance must be destroyed");
+
+  // Next click gets a brand-new native ad instance and succeeds.
+  await space.show(placement);
+  assert.equal(h.ads.length, 2);
+  h.ads[1].close({ isEnded: true, trackId: "after-1003-destroy" });
+  await h.client.flush();
+  const fails = h.requests.flatMap(r => r.events).filter(e => e.eventType === "ad_fail");
+  assert.equal(fails.length, 1);
+  assert.equal(fails[0].payload?.errorCode, 1003);
+  assert.deepEqual(h.events().map(e => e.payload?.trackId), ["after-1003-destroy"]);
+});

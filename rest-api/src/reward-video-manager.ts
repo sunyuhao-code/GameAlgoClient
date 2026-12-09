@@ -81,6 +81,16 @@ function isLoadTimeoutError(error: unknown): boolean {
   return message.includes("timed out") || message.includes("timeout");
 }
 
+function isNativeBusyError(source: unknown): boolean {
+  if (source === undefined) return false;
+  const details = extractFailDetails(source);
+  if (details.errorCode === 1003 || details.errorCode === "1003") return true;
+  const message = (details.errorMessage ?? "").toLowerCase();
+  return /\b1003\b/.test(message)
+    || message.includes("already pending")
+    || message.includes("already showing");
+}
+
 function classifyFailReason(phase: "begin" | "load" | "show", error: unknown): string {
   if (isAbortError(error)) return "cancelled";
   if (isLoadTimeoutError(error)) return "load_timeout";
@@ -286,7 +296,7 @@ export class RewardVideoManager {
       failed = true;
       emitFail(phase === "load" ? "load_failed" : "show_failed", values);
       log("native onError");
-      cleanup();
+      cleanup(false, isNativeBusyError(values));
       invoke(gameOnError, values);
     };
     const listen = (): void => {
@@ -327,7 +337,9 @@ export class RewardVideoManager {
         pendingShowError = undefined;
         try {
           showStartedAt = elapsedTime();
-          await ad.show();
+          playback.markShowStarted(recoverStale);
+          const showResult = ad.show();
+          await playback.waitShow(showResult, { timeoutMs: loadTimeoutMs, signal });
           finishShowRequest();
           if (!reported && !failed && !released) {
             playback.markShowResolved(recoverStale);
@@ -335,7 +347,9 @@ export class RewardVideoManager {
           break;
         } catch (error) {
           showPending = false;
-          if (attempt === 1 || this.closed || reported || failed) {
+          const nonRetryable = isAbortError(error) || isLoadTimeoutError(error)
+            || isNativeBusyError(error) || isNativeBusyError(pendingShowError);
+          if (attempt === 1 || nonRetryable || this.closed || reported || failed) {
             finishShowRequest();
             throw error;
           }
@@ -356,7 +370,13 @@ export class RewardVideoManager {
         }
       }
     } catch (error) {
-      const shouldRetire = phase === "load" && (isAbortError(error) || isLoadTimeoutError(error));
+      const retireOnTimeoutOrAbort = (phase === "load" || phase === "show") && (isAbortError(error) || isLoadTimeoutError(error));
+      const retireOnNativeBusy = isNativeBusyError(error) || isNativeBusyError(pendingShowError);
+      const shouldRetire = retireOnTimeoutOrAbort || retireOnNativeBusy;
+      if (phase === "show" && retireOnTimeoutOrAbort) {
+        // Invalidate retained close/error callbacks from an abandoned pending show().
+        listenerVersion++;
+      }
       failed = true;
       emitFail(classifyFailReason(phase, error), error);
       cleanup(false, shouldRetire);

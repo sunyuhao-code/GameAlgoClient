@@ -23,9 +23,12 @@ type LoadOperation = {
 type ActivePlayback = {
   owner: RewardVideoAdPool;
   lease: RewardVideoPlayback;
+  showStartedAt?: number;
   showResolvedAt?: number;
+  backgroundedDuringShow?: boolean;
   foregroundReturnedAt?: number;
   recoverStale?: () => void;
+  cancelShowWait?: () => void;
 };
 const hostSlots = new WeakMap<RewardVideoHost, RewardVideoSlot>();
 const PRELOAD_LOAD_TIMEOUT_MS = 30_000;
@@ -45,6 +48,8 @@ export type RewardVideoPlayback = {
   load: (options?: RewardVideoLoadOptions) => Promise<LoadResult>;
   acceptClose: (trackId: string | undefined) => boolean;
   consume: () => void;
+  markShowStarted: (recoverStale: () => void) => void;
+  waitShow: (showResult: unknown, options?: RewardVideoLoadOptions) => Promise<void>;
   markShowResolved: (recoverStale: () => void) => void;
   finish: (reusable: boolean, prepareNext?: boolean) => void;
 };
@@ -122,6 +127,9 @@ export class RewardVideoAdPool {
     if (this.closed) return;
     for (const slot of this.activeSlots()) {
       if (slot.playback) {
+        if (slot.playback.showStartedAt !== undefined) {
+          slot.playback.backgroundedDuringShow = true;
+        }
         slot.playback.foregroundReturnedAt = undefined;
       }
     }
@@ -155,7 +163,31 @@ export class RewardVideoAdPool {
         slot.ready = false;
         // Each native show attempt starts a fresh lifecycle window, excluding
         // foreground events from loading or an earlier failed show attempt.
-        if (slot.playback?.lease === playback) slot.playback.foregroundReturnedAt = undefined;
+        if (slot.playback?.lease === playback) {
+          slot.playback.foregroundReturnedAt = undefined;
+          slot.playback.backgroundedDuringShow = false;
+        }
+      },
+      markShowStarted: (recoverStale) => {
+        if (slot.playback?.lease !== playback) return;
+        slot.playback.showStartedAt = this.safeNow();
+        slot.playback.recoverStale = recoverStale;
+      },
+      waitShow: (showResult, options?: RewardVideoLoadOptions) => {
+        if (!showResult || typeof (showResult as PromiseLike<unknown>).then !== "function") {
+          return Promise.resolve();
+        }
+        const promise = Promise.resolve(showResult);
+        if (this.closed) {
+          void promise.catch(() => undefined);
+          return Promise.reject(new Error("GameAlgo client is closed"));
+        }
+        if (options?.signal?.aborted) {
+          void promise.catch(() => undefined);
+          return Promise.reject(createAbortError(options.signal));
+        }
+        const timeoutMs = options?.timeoutMs ?? DEFAULT_SHOW_LOAD_TIMEOUT_MS;
+        return this.waitShowPromise(slot, playback, promise, timeoutMs, options?.signal);
       },
       markShowResolved: (recoverStale) => {
         if (slot.playback?.lease !== playback) return;
@@ -166,7 +198,9 @@ export class RewardVideoAdPool {
       finish: (reusable, prepareNext = false) => {
         // Retained callbacks from an old playback cannot release a newer one.
         if (slot.playback?.lease !== playback) return;
+        const cancelShowWait = slot.playback.cancelShowWait;
         slot.playback = undefined;
+        cancelShowWait?.();
         if (!reusable) {
           const owners = [...slot.owners];
           slot.destroy();
@@ -231,6 +265,71 @@ export class RewardVideoAdPool {
     });
   }
 
+  private waitShowPromise(
+    slot: RewardVideoSlot,
+    playback: RewardVideoPlayback,
+    promise: Promise<unknown>,
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const cleanup = () => {
+        clearTimeout(timer);
+        timer = undefined;
+        this.waiting.delete(cancel);
+        signal?.removeEventListener("abort", onAbort);
+        if (slot.playback?.lease === playback && slot.playback.cancelShowWait === cancelWait) {
+          slot.playback.cancelShowWait = undefined;
+        }
+      };
+      const settleResolve = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve();
+      };
+      const settleReject = (reason: unknown) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(reason);
+      };
+      const cancel = (reason: Error) => settleReject(reason);
+      const onAbort = () => settleReject(createAbortError(signal));
+      const cancelWait = () => settleResolve();
+      if (this.closed) {
+        settleReject(new Error("GameAlgo client is closed"));
+        void promise.catch(() => undefined);
+        return;
+      }
+      if (signal?.aborted) {
+        settleReject(createAbortError(signal));
+        void promise.catch(() => undefined);
+        return;
+      }
+      this.waiting.add(cancel);
+      signal?.addEventListener("abort", onAbort, { once: true });
+      if (slot.playback?.lease === playback) {
+        slot.playback.cancelShowWait = cancelWait;
+      }
+      timer = setTimeout(() => {
+        if (settled) return;
+        if (slot.playback?.lease !== playback) {
+          settleResolve();
+          return;
+        }
+        // If the app already backgrounded after show() started, a fullscreen ad may
+        // have opened while the host is slow to settle show(); do not kill it early.
+        if (slot.playback.backgroundedDuringShow) return;
+        settleReject(new Error("Host rewarded ad show timed out"));
+      }, timeoutMs);
+      timer.unref?.();
+      void promise.then(() => settleResolve(), (error) => settleReject(error));
+    });
+  }
+
   private safeNow(): number {
     try {
       const value = this.nowProvider?.();
@@ -251,15 +350,25 @@ export class RewardVideoAdPool {
 
   private tryRecoverStalePlayback(slot: RewardVideoSlot): boolean {
     const active = slot.playback;
-    if (!active || active.showResolvedAt === undefined) return false;
+    if (!active) return false;
     const now = this.safeNow();
-    const sinceShowMs = now - active.showResolvedAt;
-    const sinceForegroundMs = active.foregroundReturnedAt !== undefined ? now - active.foregroundReturnedAt : undefined;
-    const reason = sinceForegroundMs !== undefined && sinceForegroundMs >= STALE_FOREGROUND_GRACE_MS
-      ? `foreground_grace(${Math.round(sinceForegroundMs)}ms)`
-      : sinceShowMs >= STALE_PLAYBACK_HARD_TIMEOUT_MS
-        ? `hard_timeout(${Math.round(sinceShowMs)}ms)`
-        : undefined;
+    let reason: string | undefined;
+    if (active.showResolvedAt !== undefined) {
+      const sinceShowMs = now - active.showResolvedAt;
+      const sinceForegroundMs = active.foregroundReturnedAt !== undefined ? now - active.foregroundReturnedAt : undefined;
+      reason = sinceForegroundMs !== undefined && sinceForegroundMs >= STALE_FOREGROUND_GRACE_MS
+        ? `foreground_grace(${Math.round(sinceForegroundMs)}ms)`
+        : sinceShowMs >= STALE_PLAYBACK_HARD_TIMEOUT_MS
+          ? `hard_timeout(${Math.round(sinceShowMs)}ms)`
+          : undefined;
+    } else if (active.showStartedAt !== undefined) {
+      // Unresolved show() is not retired by short foreground grace, but a permanently
+      // pending show() still self-heals once the 120s hard ceiling elapses.
+      const sinceStartedMs = now - active.showStartedAt;
+      if (sinceStartedMs >= STALE_PLAYBACK_HARD_TIMEOUT_MS) {
+        reason = `show_pending_hard_timeout(${Math.round(sinceStartedMs)}ms)`;
+      }
+    }
     if (!reason) return false;
     this.log(`stale playback recovered reason=${reason}`);
     if (active.recoverStale) {
