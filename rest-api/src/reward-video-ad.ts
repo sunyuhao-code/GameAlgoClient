@@ -164,6 +164,8 @@ export class RewardVideoAdPool {
         // Each native show attempt starts a fresh lifecycle window, excluding
         // foreground events from loading or an earlier failed show attempt.
         if (slot.playback?.lease === playback) {
+          slot.playback.showStartedAt = undefined;
+          slot.playback.showResolvedAt = undefined;
           slot.playback.foregroundReturnedAt = undefined;
           slot.playback.backgroundedDuringShow = false;
         }
@@ -185,6 +187,13 @@ export class RewardVideoAdPool {
         if (options?.signal?.aborted) {
           void promise.catch(() => undefined);
           return Promise.reject(createAbortError(options.signal));
+        }
+        // A synchronous close/fatal error can release the lease inside ad.show(),
+        // before its returned Promise has an SDK waiter attached.
+        if (slot.playback?.lease !== playback) {
+          // Preserve an already-settled native rejection, but do not await a
+          // still-pending Promise after its terminal callback released the slot.
+          return Promise.race([promise, Promise.resolve()]).then(() => undefined);
         }
         const timeoutMs = options?.timeoutMs ?? DEFAULT_SHOW_LOAD_TIMEOUT_MS;
         return this.waitShowPromise(slot, playback, promise, timeoutMs, options?.signal);

@@ -15,9 +15,9 @@ export type RewardVideoAdOptions = {
   adUnitId: string;
   onClose?: (result: RewardVideoCloseResult | undefined, ...values: unknown[]) => void | Promise<void>;
   onError?: (...values: unknown[]) => void | Promise<void>;
-  /** Maximum milliseconds to wait for native ad load before failing and releasing the lock. Defaults to 15000. */
+  /** Per-operation timeout for native load/pending show waits. Defaults to 15000. */
   loadTimeoutMs?: number;
-  /** Optional AbortSignal to cancel waiting for ad load and immediately release the lock. */
+  /** Optional AbortSignal to cancel a native load/pending show wait and release its lock. */
   signal?: AbortSignal;
 };
 export type RewardAdSpaceOptions = Pick<RewardVideoAdOptions, "adUnitId">;
@@ -236,6 +236,9 @@ export class RewardVideoManager {
       }
       released = true;
       cleaning = true;
+      // A retired native instance can still have already-queued callbacks. Its
+      // terminal errors must never turn a late close into an exposure or reward.
+      if (forceRetire) listenerVersion++;
       this.rewardVideoCleanups.delete(cleanup);
       // Keep the native instance; only this playback's listeners/context end.
       // Hosts without reliable listener removal, or timed-out/aborted/stale playbacks,
@@ -287,16 +290,18 @@ export class RewardVideoManager {
     };
     const onError: RewardVideoCallback = (...values) => {
       if (this.closed || cleaning || playback?.cleaning || reported || failed) return;
+      const nativeBusy = isNativeBusyError(values);
       // A host may report the same unsuccessful show via onError and rejection.
-      // Delay the business error until that request either recovers or ends.
-      if (showPending) {
+      // Only retryable errors wait for show(): 1003 is terminal even when the
+      // native Promise hangs, and releasing the lease also settles that wait.
+      if (showPending && !nativeBusy) {
         pendingShowError ??= values;
         return;
       }
       failed = true;
       emitFail(phase === "load" ? "load_failed" : "show_failed", values);
       log("native onError");
-      cleanup(false, isNativeBusyError(values));
+      cleanup(false, nativeBusy);
       invoke(gameOnError, values);
     };
     const listen = (): void => {
@@ -350,6 +355,9 @@ export class RewardVideoManager {
           const nonRetryable = isAbortError(error) || isLoadTimeoutError(error)
             || isNativeBusyError(error) || isNativeBusyError(pendingShowError);
           if (attempt === 1 || nonRetryable || this.closed || reported || failed) {
+            // A queued ordinary onError may otherwise release this as reusable
+            // before the outer timeout/abort catch gets a chance to retire it.
+            if (nonRetryable) cleanup(false, true);
             finishShowRequest();
             throw error;
           }
@@ -373,10 +381,6 @@ export class RewardVideoManager {
       const retireOnTimeoutOrAbort = (phase === "load" || phase === "show") && (isAbortError(error) || isLoadTimeoutError(error));
       const retireOnNativeBusy = isNativeBusyError(error) || isNativeBusyError(pendingShowError);
       const shouldRetire = retireOnTimeoutOrAbort || retireOnNativeBusy;
-      if (phase === "show" && retireOnTimeoutOrAbort) {
-        // Invalidate retained close/error callbacks from an abandoned pending show().
-        listenerVersion++;
-      }
       failed = true;
       emitFail(classifyFailReason(phase, error), error);
       cleanup(false, shouldRetire);

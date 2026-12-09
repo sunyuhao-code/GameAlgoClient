@@ -243,7 +243,8 @@ after a previous failure. A ready instance calls native show in the caller's
 click stack without an intervening await.
 Its Promise follows load/show calls, does **not** wait for close, and does not
 confirm completion, a reward or ingestion. If the first native show throws or
-rejects before a real close, the SDK reloads and retries show once. A recovered
+rejects before a real close, the SDK reloads and retries show once, except for
+timeouts, cancellation and native `1003` (`already pending` / `already showing`). A recovered
 request does not invoke the business `onError`. Recovery keeps the playback lock;
 callbacks retained from the failed attempt cannot complete the retry. Creation,
 load and final show exceptions/rejections reject unchanged. A final native
@@ -262,7 +263,13 @@ reject as busy, without queuing another ad. If the host drops `onClose` after
 least 5 seconds (or 120 seconds have elapsed since `show()` resolved): it
 retires the orphaned native instance, invalidates its retained callbacks without
 fabricating `ad_view` or rewards, logs a diagnostic notice, and lets the new
-request proceed. Automatic preparation keeps only the
+request proceed. If `show()` itself never settles after opening/backgrounding,
+the next explicit request can recover after 120 seconds from the native show call;
+the short 5-second foreground grace applies once the native show Promise has resolved.
+Native `1003` errors retire the instance immediately, including an `onError`
+received while the native show Promise is still pending. Queued callbacks from
+that retired instance cannot report an exposure or invoke game reward callbacks.
+Automatic preparation keeps only the
 current native unit warm and never switches away from another handle. A native
 onLoad that already marked the next ad ready prevents a redundant SDK load. Hosts
 without reliable listener removal retire the instance instead of accumulating
@@ -319,12 +326,30 @@ when upgrading from 2.1.6 and call `show()` for playback.
 Automatic preparation errors only use the optional SDK logger, without invoking
 business `onError`, reporting an exposure or starting an infinite background retry
 loop. A later `show()` can load on demand. Background preload times out after 30
-seconds, while foreground `show()` loading defaults to 15 seconds and accepts
-`loadTimeoutMs` and `signal` (`AbortSignal`) in its options/callbacks; timing
-out or aborting during load retires the stuck slot and releases the playback
-lock immediately so the next explicit show can retry without hitting `busy`. A late host bridge is
+seconds, while foreground `show()` accepts `loadTimeoutMs` (default 15 seconds)
+and `signal` (`AbortSignal`) in its options/callbacks. The timeout applies to each
+native load and each pending native show call, rather than the whole request.
+If the app backgrounded after show started, the pending-show timeout is skipped
+to avoid interrupting a real fullscreen ad; the next-request 120-second recovery
+still applies. Timeout or cancellation during load/pending show retires the stuck
+slot and releases its playback lock immediately, so the next explicit show can
+retry without hitting `busy`. An already-resolved show is not cancelled by its signal.
+
+For a stuck-ad UI, handle both Promise rejection and native `onError` to leave the
+loading state and let the player retry. Grant rewards only from a real `onClose`
+whose `isEnded` is true. Do not permanently disable the ad button after a `busy`
+error: orphan recovery runs on the next explicit SDK show request. Recovery does
+not manufacture a close callback or reward for the abandoned request. If the
+native fullscreen UI itself freezes or prevents JavaScript from running, these
+SDK state protections cannot guarantee that the host closes that UI.
+
+A late host bridge is
 discovered for up to 10 seconds after handle creation; show can still acquire it
 on demand afterward.
+
+Run `npm run check:ads:stress` for deterministic simulated-host fault stress;
+`-- --rounds 10000 --seed 42` changes its workload. This checks SDK lock recovery,
+callback isolation and resource cleanup, rather than native-device ad throughput.
 
 Existing TapTap H5 rewarded-ad integrations should route playback through this
 wrapper, reusing the game's real ad unit ID and reward/cleanup callbacks.

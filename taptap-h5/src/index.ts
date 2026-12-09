@@ -46,9 +46,9 @@ export type GameAlgoRewardVideoAdOptions = {
   adUnitId: string;
   onClose?: (result: GameAlgoRewardVideoCloseResult | undefined, ...values: unknown[]) => void | Promise<void>;
   onError?: (...values: unknown[]) => void | Promise<void>;
-  /** Maximum milliseconds to wait for native ad load before failing and releasing the lock. Defaults to 15000. */
+  /** Per-operation timeout for native load/pending show waits. Defaults to 15000. */
   loadTimeoutMs?: number;
-  /** Optional AbortSignal to cancel waiting for ad load and immediately release the lock. */
+  /** Optional AbortSignal to cancel a native load/pending show wait and release its lock. */
   signal?: AbortSignal;
 };
 export type GameAlgoRewardAdSpaceOptions = Pick<GameAlgoRewardVideoAdOptions, "adUnitId">;

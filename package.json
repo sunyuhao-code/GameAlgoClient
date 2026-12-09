@@ -25,6 +25,7 @@
     "build:wechat": "node scripts/build-wechat.mjs",
     "check:wechat": "npm run build:wechat && node --test wechat/src/*.test.ts",
     "check:wechat:pack": "node scripts/check-wechat-package.mjs",
+    "check:ads:stress": "node scripts/check-reward-video-stress.mjs",
     "build:crazygames": "node scripts/build-crazygames.mjs",
     "check:crazygames": "npm run build:crazygames && node --test crazygames/src/*.test.ts",
     "check:crazygames:pack": "node scripts/check-crazygames-package.mjs",
