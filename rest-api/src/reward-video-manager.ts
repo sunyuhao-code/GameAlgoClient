@@ -1,11 +1,24 @@
 import type { JsonValue } from "./types.ts";
-import { RewardVideoAdPool, validateRewardVideoAdUnit, type RewardVideoHost, type RewardVideoCallback, type RewardVideoPlayback, type NativeRewardVideoAd } from "./reward-video-ad.ts";
+import {
+  createAbortError,
+  DEFAULT_SHOW_LOAD_TIMEOUT_MS,
+  RewardVideoAdPool,
+  validateRewardVideoAdUnit,
+  type RewardVideoHost,
+  type RewardVideoCallback,
+  type RewardVideoPlayback,
+  type NativeRewardVideoAd,
+} from "./reward-video-ad.ts";
 
 export type RewardVideoCloseResult = { isEnded?: boolean; [key: string]: unknown };
 export type RewardVideoAdOptions = {
   adUnitId: string;
   onClose?: (result: RewardVideoCloseResult | undefined, ...values: unknown[]) => void | Promise<void>;
   onError?: (...values: unknown[]) => void | Promise<void>;
+  /** Per-operation timeout for native load/pending show waits. Defaults to 15000. */
+  loadTimeoutMs?: number;
+  /** Optional AbortSignal to cancel a native load/pending show wait and release its lock. */
+  signal?: AbortSignal;
 };
 export type RewardAdSpaceOptions = Pick<RewardVideoAdOptions, "adUnitId">;
 export type RewardVideoAdCallbacks = Omit<RewardVideoAdOptions, "adUnitId">;
@@ -18,6 +31,7 @@ export type RewardVideoFailDetails = {
 type ManagerOptions = {
   host: () => RewardVideoHost | undefined;
   logger?: (message: string) => void;
+  now?: () => number;
   closeId?: (values: unknown[]) => string | undefined;
   elapsed?: { source: string; now: () => number };
   report: (placementId: string, payload: Record<string, JsonValue>, values: unknown[], closeId: string | undefined) => boolean;
@@ -56,12 +70,34 @@ function extractFailDetails(source: unknown): { errorCode?: string | number; err
   return {};
 }
 
+function isAbortError(error: unknown): boolean {
+  return error instanceof Error && error.name === "AbortError";
+}
+
+function isLoadTimeoutError(error: unknown): boolean {
+  if (error instanceof Error && error.name === "TimeoutError") return true;
+  const details = extractFailDetails(error);
+  const message = (details.errorMessage ?? "").toLowerCase();
+  return message.includes("timed out") || message.includes("timeout");
+}
+
+function isNativeBusyError(source: unknown): boolean {
+  if (source === undefined) return false;
+  const details = extractFailDetails(source);
+  if (details.errorCode === 1003 || details.errorCode === "1003") return true;
+  const message = (details.errorMessage ?? "").toLowerCase();
+  return /\b1003\b/.test(message)
+    || message.includes("already pending")
+    || message.includes("already showing");
+}
+
 function classifyFailReason(phase: "begin" | "load" | "show", error: unknown): string {
+  if (isAbortError(error)) return "cancelled";
+  if (isLoadTimeoutError(error)) return "load_timeout";
   const details = extractFailDetails(error);
   const message = (details.errorMessage ?? "").toLowerCase();
   if (message.includes("unavailable") || message.includes("incomplete host rewarded ad api")) return "host_unavailable";
   if (message.includes("busy")) return "busy";
-  if (message.includes("timed out") || message.includes("timeout")) return "load_timeout";
   if (phase === "load") return "load_failed";
   if (phase === "show") return "show_failed";
   return "show_failed";
@@ -78,7 +114,17 @@ export class RewardVideoManager {
 
   constructor(options: ManagerOptions) {
     this.options = options;
-    this.rewardVideoAds = new RewardVideoAdPool(options.host, options.logger);
+    this.rewardVideoAds = new RewardVideoAdPool(options.host, options.logger, options.now);
+  }
+
+  notifyBackground(): void {
+    if (this.closed) return;
+    this.rewardVideoAds.notifyBackground();
+  }
+
+  notifyForeground(): void {
+    if (this.closed) return;
+    this.rewardVideoAds.notifyForeground();
   }
 
   /** Bind a native ad unit and automatically prepare it without blocking startup. */
@@ -113,7 +159,9 @@ export class RewardVideoManager {
     }
     validateRewardVideoAdUnit(options);
     if ((options.onClose !== undefined && typeof options.onClose !== "function")
-      || (options.onError !== undefined && typeof options.onError !== "function")) {
+      || (options.onError !== undefined && typeof options.onError !== "function")
+      || (options.loadTimeoutMs !== undefined && (typeof options.loadTimeoutMs !== "number" || !Number.isFinite(options.loadTimeoutMs) || options.loadTimeoutMs <= 0))
+      || (options.signal !== undefined && (!options.signal || typeof options.signal !== "object" || typeof options.signal.aborted !== "boolean" || typeof options.signal.addEventListener !== "function"))) {
       throw new Error("Invalid Host rewarded ad options");
     }
     if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new Error("Ad payload must be an object");
@@ -126,7 +174,8 @@ export class RewardVideoManager {
       delete snapshot.adElapsedMs;
       delete snapshot.adElapsedSource;
     }
-    const { adUnitId, onClose: gameOnClose, onError: gameOnError } = options;
+    const { adUnitId, onClose: gameOnClose, onError: gameOnError, signal } = options;
+    const loadTimeoutMs = options.loadTimeoutMs ?? DEFAULT_SHOW_LOAD_TIMEOUT_MS;
     const requestId = ++this.rewardVideoSequence;
     const log = (message: string): void => {
       try { this.options.logger?.(`[GameAlgoSDK] reward ad requestId=${requestId} ${message}`); } catch { /* Optional diagnostics. */ }
@@ -180,17 +229,21 @@ export class RewardVideoManager {
     const listeners: Array<{ close: RewardVideoCallback; error: RewardVideoCallback }> = [];
     let released = false;
     let cleaning = false;
-    const cleanup = (prepareNext = false): void => {
+    const cleanup = (prepareNext = false, forceRetire = false): void => {
       if (released) {
         if (prepareNext) this.rewardVideoAds.register(adUnitId);
         return;
       }
       released = true;
       cleaning = true;
+      // A retired native instance can still have already-queued callbacks. Its
+      // terminal errors must never turn a late close into an exposure or reward.
+      if (forceRetire) listenerVersion++;
       this.rewardVideoCleanups.delete(cleanup);
       // Keep the native instance; only this playback's listeners/context end.
-      // Hosts without reliable listener removal fall back to retiring the instance.
-      let reusable = typeof ad?.offClose === "function" && (!ad.onError || typeof ad.offError === "function");
+      // Hosts without reliable listener removal, or timed-out/aborted/stale playbacks,
+      // retire the native instance so the next attempt starts cleanly.
+      let reusable = !forceRetire && typeof ad?.offClose === "function" && (!ad.onError || typeof ad.offError === "function");
       for (const listener of listeners) {
         for (const release of [() => ad?.offClose?.(listener.close), () => ad?.offError?.(listener.error)]) {
           try { release(); } catch { reusable = false; log("host cleanup failed"); }
@@ -198,6 +251,15 @@ export class RewardVideoManager {
       }
       playback?.finish(reusable, prepareNext);
       cleaning = false;
+    };
+    const recoverStale = (): void => {
+      if (released) return;
+      // Invalidate retained callbacks so a late onClose from an orphaned native ad
+      // can never trigger rewards or fabricate ad_view after recovery.
+      listenerVersion++;
+      failed = true;
+      log("stale playback recovered; releasing orphaned ad lock");
+      cleanup(false, true);
     };
     const onClose: RewardVideoCallback = (...values) => {
       if (this.closed || cleaning || playback?.cleaning || !showStarted) return;
@@ -228,16 +290,18 @@ export class RewardVideoManager {
     };
     const onError: RewardVideoCallback = (...values) => {
       if (this.closed || cleaning || playback?.cleaning || reported || failed) return;
+      const nativeBusy = isNativeBusyError(values);
       // A host may report the same unsuccessful show via onError and rejection.
-      // Delay the business error until that request either recovers or ends.
-      if (showPending) {
+      // Only retryable errors wait for show(): 1003 is terminal even when the
+      // native Promise hangs, and releasing the lease also settles that wait.
+      if (showPending && !nativeBusy) {
         pendingShowError ??= values;
         return;
       }
       failed = true;
       emitFail(phase === "load" ? "load_failed" : "show_failed", values);
       log("native onError");
-      cleanup();
+      cleanup(false, nativeBusy);
       invoke(gameOnError, values);
     };
     const listen = (): void => {
@@ -257,6 +321,7 @@ export class RewardVideoManager {
 
     try {
       phase = "begin";
+      if (signal?.aborted) throw createAbortError(signal);
       playback = this.rewardVideoAds.begin(adUnitId);
       ad = playback.ad;
       this.rewardVideoCleanups.add(cleanup);
@@ -264,24 +329,35 @@ export class RewardVideoManager {
       listen();
       if (!reported && !failed && !playback.ready) {
         phase = "load";
-        const loaded = await playback.load();
+        const loaded = await playback.load({ timeoutMs: loadTimeoutMs, signal });
         if (!loaded.ok && !reported && !failed) onError(...loaded.values);
       }
       if (this.closed) throw new Error("GameAlgo client is closed");
       for (let attempt = 0; attempt < 2 && !reported && !failed; attempt++) {
         phase = "show";
+        if (signal?.aborted) throw createAbortError(signal);
         playback.consume();
         showStarted = true;
         showPending = true;
         pendingShowError = undefined;
         try {
           showStartedAt = elapsedTime();
-          await ad.show();
+          playback.markShowStarted(recoverStale);
+          const showResult = ad.show();
+          await playback.waitShow(showResult, { timeoutMs: loadTimeoutMs, signal });
           finishShowRequest();
+          if (!reported && !failed && !released) {
+            playback.markShowResolved(recoverStale);
+          }
           break;
         } catch (error) {
           showPending = false;
-          if (attempt === 1 || this.closed || reported || failed) {
+          const nonRetryable = isAbortError(error) || isLoadTimeoutError(error)
+            || isNativeBusyError(error) || isNativeBusyError(pendingShowError);
+          if (attempt === 1 || nonRetryable || this.closed || reported || failed) {
+            // A queued ordinary onError may otherwise release this as reusable
+            // before the outer timeout/abort catch gets a chance to retire it.
+            if (nonRetryable) cleanup(false, true);
             finishShowRequest();
             throw error;
           }
@@ -292,7 +368,7 @@ export class RewardVideoManager {
           listenerVersion++;
           playback.consume();
           phase = "load";
-          const loaded = await playback.load();
+          const loaded = await playback.load({ timeoutMs: loadTimeoutMs, signal });
           if (!loaded.ok) onError(...loaded.values);
           if (this.closed) throw new Error("GameAlgo client is closed");
           if (!reported && !failed) {
@@ -302,9 +378,12 @@ export class RewardVideoManager {
         }
       }
     } catch (error) {
+      const retireOnTimeoutOrAbort = (phase === "load" || phase === "show") && (isAbortError(error) || isLoadTimeoutError(error));
+      const retireOnNativeBusy = isNativeBusyError(error) || isNativeBusyError(pendingShowError);
+      const shouldRetire = retireOnTimeoutOrAbort || retireOnNativeBusy;
       failed = true;
       emitFail(classifyFailReason(phase, error), error);
-      cleanup();
+      cleanup(false, shouldRetire);
       log("load/show rejected");
       // Preserve the native Promise failure; do not manufacture an onError event.
       throw error;

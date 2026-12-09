@@ -918,6 +918,27 @@ async function timedHarness(t: TestContext) {
   return { ...h, client, clock };
 }
 
+async function timedLifecycleHarness(t: TestContext) {
+  const h = await timedHarness(t);
+  h.client.close();
+  const hideListeners = new Set<() => void>();
+  const showListeners = new Set<() => void>();
+  Object.assign(h.host, {
+    onHide(cb: () => void) { hideListeners.add(cb); },
+    offHide(cb: () => void) { hideListeners.delete(cb); },
+    onShow(cb: () => void) { showListeners.add(cb); },
+    offShow(cb: () => void) { showListeners.delete(cb); },
+  });
+  const client = h.makeClient({ now: () => h.clock.now, autoLifecycle: true });
+  t.after(() => client.close());
+  assert.equal(await client.waitForReady(), true);
+  return {
+    ...h, client,
+    hide: () => { for (const cb of hideListeners) cb(); },
+    foreground: () => { for (const cb of showListeners) cb(); },
+  };
+}
+
 test("TapTap ad elapsed excludes preload and business work, overrides stale fields and reports once", async t => {
   const h = await timedHarness(t);
   const create = h.host.createRewardedVideoAd;
@@ -1259,4 +1280,616 @@ test("trackAdOffer caps distinct pending placements at 128 to prevent memory and
   await h.client.flush();
   const flushedOffers = h.requests.slice(before).flatMap(r => r.events).filter(e => e.eventType === "ad_offer");
   assert.equal(flushedOffers.length, 128);
+});
+
+test("missed onClose recovers after returning to foreground past grace period without fabricating ad_view", async t => {
+  const h = await timedHarness(t);
+  h.client.close();
+  const hideListeners = new Set<() => void>();
+  const showListeners = new Set<() => void>();
+  Object.assign(h.host, {
+    onHide(cb: () => void) { hideListeners.add(cb); },
+    offHide(cb: () => void) { hideListeners.delete(cb); },
+    onShow(cb: () => void) { showListeners.add(cb); },
+    offShow(cb: () => void) { showListeners.delete(cb); },
+  });
+  const client = h.makeClient({ now: () => h.clock.now, autoLifecycle: true });
+  t.after(() => client.close());
+  assert.equal(await client.waitForReady(), true);
+
+  const space = client.createAdSpace({ adUnitId: "stale-fg-unit" });
+  let staleCloses = 0;
+  let freshCloses = 0;
+  h.clock.now = 10_000;
+  await space.show(placement, { onClose() { staleCloses++; } });
+  const orphanedClose = h.ads[0].closeCallbacks[0];
+
+  // App goes background during ad, returns to foreground, goes background again, then returns.
+  h.clock.now = 15_000;
+  for (const cb of hideListeners) cb();
+  h.clock.now = 40_000;
+  for (const cb of showListeners) cb();
+  // Within 5s grace window, busy is preserved so a slightly delayed onClose still wins.
+  h.clock.now = 43_000;
+  await assert.rejects(space.show(placement), /busy/);
+  // Re-backgrounding resets the foreground grace timer.
+  for (const cb of hideListeners) cb();
+  h.clock.now = 50_000;
+  for (const cb of showListeners) cb();
+  h.clock.now = 54_000;
+  await assert.rejects(space.show(placement), /busy/);
+
+  // Past 5s foreground grace (55_000 - 50_000 = 5_000ms), next show() self-heals.
+  h.clock.now = 55_000;
+  await space.show(placement, { onClose() { freshCloses++; } });
+  assert.equal(h.ads.length, 2, "stale recovery must retire the orphaned ad and create a fresh instance");
+  assert.equal(h.ads[0].calls.filter(c => c === "destroy").length, 1);
+  assert.ok(h.logs.some(line => line.includes("stale playback recovered reason=foreground_grace(5000ms)")));
+
+  // A late onClose on the orphaned ad must NEVER fabricate ad_view or invoke old callbacks.
+  orphanedClose({ isEnded: true, trackId: "orphaned-late-close" });
+  assert.equal(staleCloses, 0);
+
+  // The recovered playback closes and reports normally.
+  h.clock.now = 60_000;
+  h.ads[1].close({ isEnded: true, trackId: "fresh-after-stale" });
+  await client.flush();
+  assert.equal(freshCloses, 1);
+  assert.equal(h.events().length, 1);
+  assert.equal(h.events()[0].payload?.trackId, "fresh-after-stale");
+});
+
+test("foreground recovery retains lifecycle events before native show resolves", async t => {
+  for (const hideAgain of [false, true]) {
+    await t.test(hideAgain ? "background resets grace while show is pending" : "foreground arrives while show is pending", async t => {
+      const h = await timedLifecycleHarness(t);
+      const pendingShow = deferred();
+      const create = h.host.createRewardedVideoAd;
+      h.host.createRewardedVideoAd = function (options) {
+        const ad = create.call(this, options);
+        if (h.ads.length === 1) ad.show = () => {
+          h.ads[0].calls.push("show");
+          return pendingShow.promise;
+        };
+        return ad;
+      };
+      const space = h.client.createAdSpace({ adUnitId: "pending-show-unit" });
+      let staleCloses = 0;
+      const showing = space.show(placement, { onClose() { staleCloses++; } });
+      await waitUntil(() => h.ads[0]?.calls.includes("show") === true);
+      const orphanedClose = h.ads[0].closeCallbacks[0];
+
+      h.clock.now = 15_000;
+      h.hide();
+      h.clock.now = 40_000;
+      h.foreground();
+      h.clock.now = 46_000;
+      // Even an elapsed foreground grace cannot retire an unresolved show.
+      await assert.rejects(space.show(placement), /busy/);
+      if (hideAgain) h.hide();
+      pendingShow.resolve();
+      await showing;
+
+      if (hideAgain) {
+        // The earlier foreground timestamp must have been cleared by hide.
+        await assert.rejects(space.show(placement), /busy/);
+        h.clock.now = 50_000;
+        h.foreground();
+        h.clock.now = 54_999;
+        await assert.rejects(space.show(placement), /busy/);
+        h.clock.now = 55_000;
+      }
+      await space.show(placement);
+      assert.equal(h.ads.length, 2);
+      assert.equal(h.ads[0].calls.filter(c => c === "destroy").length, 1);
+      orphanedClose({ isEnded: true, trackId: "pending-show-late-close" });
+      assert.equal(staleCloses, 0);
+      h.ads[1].close({ isEnded: true, trackId: "pending-show-recovered" });
+      await h.client.flush();
+      assert.deepEqual(h.events().map(event => event.payload?.trackId), ["pending-show-recovered"]);
+    });
+  }
+});
+
+test("foreground events during load do not make a newly shown ad stale", async t => {
+  const h = await timedLifecycleHarness(t);
+  const pendingLoad = deferred();
+  const create = h.host.createRewardedVideoAd;
+  h.host.createRewardedVideoAd = function (options) {
+    const ad = create.call(this, options);
+    ad.load = () => pendingLoad.promise;
+    return ad;
+  };
+  const space = h.client.createAdSpace({ adUnitId: "load-lifecycle-unit" });
+  const showing = space.show(placement);
+  h.clock.now = 15_000;
+  h.hide();
+  h.clock.now = 40_000;
+  h.foreground();
+  h.clock.now = 46_000;
+  pendingLoad.resolve();
+  await showing;
+
+  h.clock.now = 52_000;
+  await assert.rejects(space.show(placement), /busy/);
+  assert.equal(h.ads.length, 1);
+  assert.equal(h.ads[0].calls.filter(c => c === "destroy").length, 0);
+  h.ads[0].close({ isEnded: true, trackId: "load-lifecycle-close" });
+  await h.client.flush();
+  assert.equal(h.events()[0].payload?.trackId, "load-lifecycle-close");
+});
+
+test("foreground events from a rejected show do not make its retry stale", async t => {
+  const h = await timedLifecycleHarness(t);
+  const create = h.host.createRewardedVideoAd;
+  let shows = 0;
+  h.host.createRewardedVideoAd = function (options) {
+    const ad = create.call(this, options);
+    ad.show = async () => {
+      if (++shows === 1) {
+        h.clock.now = 15_000;
+        h.hide();
+        h.clock.now = 40_000;
+        h.foreground();
+        throw new Error("cached ad unavailable");
+      }
+    };
+    return ad;
+  };
+  const space = h.client.createAdSpace({ adUnitId: "retry-lifecycle-unit" });
+  await space.show(placement);
+  assert.equal(shows, 2);
+  h.clock.now = 46_000;
+  await assert.rejects(space.show(placement), /busy/);
+  assert.equal(h.ads.length, 1);
+  assert.equal(h.ads[0].calls.filter(c => c === "destroy").length, 0);
+  h.ads[0].close({ isEnded: true, trackId: "retry-lifecycle-close" });
+  await h.client.flush();
+  assert.equal(h.events()[0].payload?.trackId, "retry-lifecycle-close");
+});
+
+test("missed onClose without lifecycle signals preserves active ads under 120s and self-heals at 120s across ad units", async t => {
+  const h = await timedHarness(t);
+  const first = h.client.createAdSpace({ adUnitId: "stale-hard-unit-1" });
+  const second = h.client.createAdSpace({ adUnitId: "stale-hard-unit-2" });
+
+  h.clock.now = 10_000;
+  await first.show(placement);
+  const orphanedClose = h.ads[0].closeCallbacks[0];
+
+  // Active 60s playable ad must NOT be interrupted.
+  h.clock.now = 70_000;
+  await assert.rejects(first.show(placement), /busy/);
+  await assert.rejects(second.show(placement), /busy/);
+
+  // At 120s ceiling (10_000 + 120_000 = 130_000), next show() recovers even on a different adUnitId.
+  h.clock.now = 130_000;
+  await second.show(placement);
+  assert.equal(h.ads.length, 2);
+  assert.equal(h.createdUnits[1], "stale-hard-unit-2");
+  assert.equal(h.ads[0].calls.filter(c => c === "destroy").length, 1);
+  assert.ok(h.logs.some(line => line.includes("stale playback recovered reason=hard_timeout(120000ms)")));
+
+  orphanedClose({ isEnded: true, trackId: "orphaned-hard-timeout" });
+  h.clock.now = 135_000;
+  h.ads[1].close({ isEnded: true, trackId: "recovered-hard-timeout" });
+  await h.client.flush();
+  assert.equal(h.events().length, 1);
+  assert.equal(h.events()[0].payload?.trackId, "recovered-hard-timeout");
+});
+
+test("custom loadTimeoutMs overrides in-flight preload timeout, emits load_timeout ad_fail, and allows immediate retry", async t => {
+  const h = await harness(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const create = h.host.createRewardedVideoAd;
+  h.host.createRewardedVideoAd = function (options) {
+    const ad = create.call(this, options);
+    if (h.ads.length === 1) ad.load = () => new Promise<void>(() => {});
+    return ad;
+  };
+  const space = h.client.createAdSpace({ adUnitId: "custom-timeout-unit" });
+  // Start automatic background preload (30s preload timer).
+  t.mock.timers.tick(0);
+  assert.equal(h.ads.length, 1);
+  t.mock.timers.tick(2_000);
+
+  // Foreground show asks for 10s loadTimeoutMs.
+  let rejected: unknown;
+  const pending = space.show(placement, { loadTimeoutMs: 10_000 }).catch(err => { rejected = err; });
+  t.mock.timers.tick(9_999);
+  await Promise.resolve();
+  assert.equal(rejected, undefined, "must not time out before requested 10s loadTimeoutMs");
+
+  t.mock.timers.tick(1);
+  await pending;
+  assert.match(String(rejected), /load timed out/);
+  assert.equal(h.ads[0].calls.filter(c => c === "destroy").length, 1);
+
+  // Immediate retry succeeds on a fresh native ad without hitting busy.
+  await space.show(placement);
+  assert.equal(h.ads.length, 2);
+  h.ads[1].close({ isEnded: true, trackId: "after-custom-timeout" });
+  await h.client.flush();
+  const fails = h.requests.flatMap(r => r.events).filter(e => e.eventType === "ad_fail");
+  assert.equal(fails.length, 1);
+  assert.equal(fails[0].payload?.reason, "load_timeout");
+  assert.equal(h.events().length, 1);
+  assert.equal(h.events()[0].payload?.trackId, "after-custom-timeout");
+});
+
+test("default foreground load timeout is tightened to 15s", async t => {
+  const h = await harness(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const create = h.host.createRewardedVideoAd;
+  h.host.createRewardedVideoAd = function (options) {
+    const ad = create.call(this, options);
+    if (h.ads.length === 1) ad.load = () => new Promise<void>(() => {});
+    return ad;
+  };
+  const space = h.client.createAdSpace({ adUnitId: "default-15s-unit" });
+  let rejected: unknown;
+  const pending = space.show(placement).catch(err => { rejected = err; });
+  t.mock.timers.tick(14_999);
+  await Promise.resolve();
+  assert.equal(rejected, undefined);
+  t.mock.timers.tick(1);
+  await pending;
+  assert.match(String(rejected), /load timed out/);
+  assert.equal(h.ads[0].calls.filter(c => c === "destroy").length, 1);
+});
+
+test("AbortSignal cancels pre-aborted and mid-load requests, releases lock immediately, and validates options", async t => {
+  const h = await harness(t);
+  const space = h.client.createAdSpace({ adUnitId: "abort-unit" });
+
+  // Invalid loadTimeoutMs / signal rejected cleanly
+  await assert.rejects(space.show(placement, { loadTimeoutMs: 0 }), /Invalid Host rewarded ad options/);
+  await assert.rejects(space.show(placement, { loadTimeoutMs: -5 }), /Invalid Host rewarded ad options/);
+  await assert.rejects(space.show(placement, { loadTimeoutMs: Number.NaN }), /Invalid Host rewarded ad options/);
+  await assert.rejects(space.show(placement, { signal: {} as AbortSignal }), /Invalid Host rewarded ad options/);
+
+  // 1. Pre-aborted signal emits cancelled ad_fail without creating or destroying a slot
+  const preAborted = new AbortController();
+  preAborted.abort("already_closed");
+  await assert.rejects(
+    space.show(placement, { signal: preAborted.signal }),
+    (err: unknown) => err instanceof Error && err.name === "AbortError",
+  );
+  assert.equal(h.ads.length, 0);
+
+  // 2. Mid-load abort immediately tears down hung load & permits immediate retry
+  const create = h.host.createRewardedVideoAd;
+  h.host.createRewardedVideoAd = function (options) {
+    const ad = create.call(this, options);
+    if (h.ads.length === 1) ad.load = () => new Promise<void>(() => {});
+    return ad;
+  };
+  const controller = new AbortController();
+  const inFlight = space.show(placement, { signal: controller.signal });
+  await Promise.resolve();
+  assert.equal(h.ads.length, 1);
+  controller.abort("ui_timeout");
+  await assert.rejects(inFlight, (err: unknown) => err instanceof Error && err.name === "AbortError");
+  assert.equal(h.ads[0].calls.filter(c => c === "destroy").length, 1);
+
+  // Immediate retry succeeds cleanly
+  await space.show(placement);
+  assert.equal(h.ads.length, 2);
+  h.ads[1].close({ isEnded: true, trackId: "after-abort-retry" });
+  await h.client.flush();
+  const fails = h.requests.flatMap(r => r.events).filter(e => e.eventType === "ad_fail");
+  assert.equal(fails.length, 2);
+  assert.deepEqual(fails.map(f => f.payload?.reason), ["cancelled", "cancelled"]);
+  assert.equal(h.events().length, 1);
+  assert.equal(h.events()[0].payload?.trackId, "after-abort-retry");
+});
+
+test("pending native show() times out while in foreground, retires the stuck instance, and permits immediate retry", async t => {
+  const h = await harness(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const create = h.host.createRewardedVideoAd;
+  h.host.createRewardedVideoAd = function (options) {
+    const ad = create.call(this, options);
+    if (h.ads.length === 1) {
+      ad.show = () => {
+        h.ads[0].calls.push("show");
+        return new Promise<void>(() => {});
+      };
+    }
+    return ad;
+  };
+  const space = h.client.createAdSpace({ adUnitId: "show-timeout-unit" });
+  let staleCloses = 0;
+  let rejected: unknown;
+  const pending = space.show(placement, { loadTimeoutMs: 10_000, onClose() { staleCloses++; } }).catch(err => { rejected = err; });
+  for (let i = 0; i < 10 && !h.ads[0]?.calls.includes("show"); i++) await Promise.resolve();
+  assert.equal(h.ads[0].calls.includes("show"), true);
+  const abandonedClose = h.ads[0].closeCallbacks[0];
+
+  t.mock.timers.tick(9_999);
+  await Promise.resolve();
+  assert.equal(rejected, undefined);
+
+  t.mock.timers.tick(1);
+  await pending;
+  assert.match(String(rejected), /show timed out/);
+  assert.equal(h.ads[0].calls.filter(c => c === "destroy").length, 1);
+
+  // Late close from the abandoned hung show() must be ignored.
+  abandonedClose({ isEnded: true, trackId: "abandoned-show-close" });
+  assert.equal(staleCloses, 0);
+
+  // Immediate retry creates a fresh native instance instead of reusing the hung one.
+  await space.show(placement);
+  assert.equal(h.ads.length, 2);
+  h.ads[1].close({ isEnded: true, trackId: "after-show-timeout" });
+  await h.client.flush();
+  const fails = h.requests.flatMap(r => r.events).filter(e => e.eventType === "ad_fail");
+  assert.equal(fails.length, 1);
+  assert.equal(fails[0].payload?.reason, "load_timeout");
+  assert.deepEqual(h.events().map(e => e.payload?.trackId), ["after-show-timeout"]);
+});
+
+test("AbortSignal cancels a pending native show(), retires the stuck instance, and permits immediate retry", async t => {
+  const h = await harness(t);
+  const create = h.host.createRewardedVideoAd;
+  h.host.createRewardedVideoAd = function (options) {
+    const ad = create.call(this, options);
+    if (h.ads.length === 1) {
+      ad.show = () => {
+        h.ads[0].calls.push("show");
+        return new Promise<void>(() => {});
+      };
+    }
+    return ad;
+  };
+  const space = h.client.createAdSpace({ adUnitId: "show-abort-unit" });
+  const controller = new AbortController();
+  let staleCloses = 0;
+  const pending = space.show(placement, { signal: controller.signal, onClose() { staleCloses++; } });
+  await waitUntil(() => h.ads[0]?.calls.includes("show") === true);
+  const abandonedClose = h.ads[0].closeCallbacks[0];
+
+  controller.abort("user_cancelled");
+  await assert.rejects(pending, (err: unknown) => err instanceof Error && err.name === "AbortError");
+  assert.equal(h.ads[0].calls.filter(c => c === "destroy").length, 1);
+  abandonedClose({ isEnded: true, trackId: "abandoned-abort-close" });
+  assert.equal(staleCloses, 0);
+
+  await space.show(placement);
+  assert.equal(h.ads.length, 2);
+  h.ads[1].close({ isEnded: true, trackId: "after-show-abort" });
+  await h.client.flush();
+  const fails = h.requests.flatMap(r => r.events).filter(e => e.eventType === "ad_fail");
+  assert.equal(fails.length, 1);
+  assert.equal(fails[0].payload?.reason, "cancelled");
+  assert.deepEqual(h.events().map(e => e.payload?.trackId), ["after-show-abort"]);
+});
+
+test("permanently pending native show() after backgrounding is not killed early and self-heals at 120s hard ceiling", async t => {
+  const h = await timedLifecycleHarness(t);
+  const create = h.host.createRewardedVideoAd;
+  h.host.createRewardedVideoAd = function (options) {
+    const ad = create.call(this, options);
+    if (h.ads.length === 1) {
+      ad.show = () => {
+        h.ads[0].calls.push("show");
+        return new Promise<void>(() => {});
+      };
+    }
+    return ad;
+  };
+  const space = h.client.createAdSpace({ adUnitId: "pending-hard-ceiling-unit" });
+  h.clock.now = 10_000;
+  const firstShow = space.show(placement);
+  await waitUntil(() => h.ads[0]?.calls.includes("show") === true);
+  const orphanedClose = h.ads[0].closeCallbacks[0];
+
+  // App backgrounds (fullscreen ad may have opened while host never resolves show()).
+  h.clock.now = 12_000;
+  h.hide();
+  h.clock.now = 70_000;
+  await assert.rejects(space.show(placement), /busy/);
+  assert.equal(h.ads[0].calls.filter(c => c === "destroy").length, 0);
+
+  // At 120s hard ceiling (10_000 + 120_000 = 130_000), next show() self-heals cleanly.
+  h.clock.now = 130_000;
+  await space.show(placement);
+  await firstShow;
+  assert.equal(h.ads.length, 2);
+  assert.equal(h.ads[0].calls.filter(c => c === "destroy").length, 1);
+  assert.ok(h.logs.some(line => line.includes("show_pending_hard_timeout(120000ms)")));
+
+  orphanedClose({ isEnded: true, trackId: "orphaned-pending-hard-close" });
+  h.ads[1].close({ isEnded: true, trackId: "recovered-pending-hard-close" });
+  await h.client.flush();
+  assert.deepEqual(h.events().map(e => e.payload?.trackId), ["recovered-pending-hard-close"]);
+});
+
+test("native 1003 already pending/showing skips retry on the poisoned instance and destroys it for next click", async t => {
+  const h = await harness(t);
+  let firstShowAttempts = 0;
+  const create = h.host.createRewardedVideoAd;
+  h.host.createRewardedVideoAd = function (options) {
+    const ad = create.call(this, options);
+    if (h.ads.length === 1) {
+      ad.show = async () => {
+        firstShowAttempts += 1;
+        h.ads[0].calls.push("show");
+        throw { errCode: 1003, errMsg: "1003 ad show already pending or showing" };
+      };
+    }
+    return ad;
+  };
+  const space = h.client.createAdSpace({ adUnitId: "native-1003-unit" });
+  let staleCloses = 0;
+  await assert.rejects(space.show(placement, { onClose() { staleCloses++; } }), (err: unknown) =>
+    typeof err === "object" && err !== null && (err as { errCode?: number }).errCode === 1003);
+  assert.equal(firstShowAttempts, 1, "must NOT retry show() on the same poisoned 1003 instance");
+  assert.equal(h.ads[0].calls.filter(c => c === "destroy").length, 1, "poisoned 1003 instance must be destroyed");
+  h.ads[0].closeCallbacks[0]({ isEnded: true, trackId: "retired-1003-close" });
+  assert.equal(staleCloses, 0, "retired 1003 callbacks must be inert");
+
+  // Next click gets a brand-new native ad instance and succeeds.
+  await space.show(placement);
+  assert.equal(h.ads.length, 2);
+  h.ads[1].close({ isEnded: true, trackId: "after-1003-destroy" });
+  await h.client.flush();
+  const fails = h.requests.flatMap(r => r.events).filter(e => e.eventType === "ad_fail");
+  assert.equal(fails.length, 1);
+  assert.equal(fails[0].payload?.errorCode, 1003);
+  assert.deepEqual(h.events().map(e => e.payload?.trackId), ["after-1003-destroy"]);
+});
+
+test("native 1003 error events release pending shows immediately and invalidate abandoned callbacks", async t => {
+  for (const timing of ["synchronous", "foreground", "background", "resolved"] as const) {
+    await t.test(timing, async t => {
+      const h = await timedLifecycleHarness(t);
+      const pendingShow = deferred();
+      const started = deferred();
+      const nativeError = { errCode: 1003, errMsg: "already pending or showing" };
+      const create = h.host.createRewardedVideoAd;
+      h.host.createRewardedVideoAd = function (options) {
+        const ad = create.call(this, options);
+        if (h.ads.length === 1) ad.show = () => {
+          started.resolve();
+          if (timing === "synchronous") h.ads[0].error(nativeError, "native detail");
+          return timing === "resolved" ? Promise.resolve() : pendingShow.promise;
+        };
+        return ad;
+      };
+      const space = h.client.createAdSpace({ adUnitId: `native-1003-event-${timing}` });
+      let staleCloses = 0;
+      let requestSettled = false;
+      let retry: Promise<void> | undefined;
+      const errors: unknown[][] = [];
+      const request = space.show(placement, {
+        onClose() { staleCloses++; },
+        onError(...values) {
+          errors.push(values);
+          // Reentrant business retries must see a fresh, unlocked native instance.
+          retry = space.show(placement);
+        },
+      }).then(() => { requestSettled = true; });
+      await started.promise;
+      if (timing === "resolved") await request;
+      if (timing === "background") h.hide();
+      if (timing !== "synchronous") h.ads[0].error(nativeError, "native detail");
+      h.ads[0].error(nativeError, "duplicate error");
+      assert.equal(h.ads[0].calls.filter(c => c === "destroy").length, 1);
+      assert.deepEqual(errors, [[nativeError, "native detail"]]);
+      for (let i = 0; i < 20 && !requestSettled; i++) await Promise.resolve();
+      assert.equal(requestSettled, true, "1003 must settle without waiting for a timer or native Promise");
+      await request;
+      assert.ok(retry);
+      await retry;
+      assert.equal(h.ads.length, 2);
+      // Both a queued close and a delayed Promise rejection from the retired host are harmless.
+      h.ads[0].closeCallbacks[0]({ isEnded: true, trackId: "abandoned-1003-event" });
+      if (timing !== "resolved") pendingShow.reject(nativeError);
+      assert.equal(staleCloses, 0);
+      h.ads[1].close({ isEnded: true, trackId: "after-1003-event" });
+      await h.client.flush();
+      const fails = h.requests.flatMap(r => r.events).filter(e => e.eventType === "ad_fail");
+      assert.equal(fails.length, 1);
+      assert.equal(fails[0].payload?.errorCode, 1003);
+      assert.deepEqual(h.events().map(e => e.payload?.trackId), ["after-1003-event"]);
+    });
+  }
+});
+
+test("a pending native error cannot bypass instance retirement on show timeout or abort", async t => {
+  for (const terminal of ["timeout", "abort"] as const) {
+    await t.test(terminal, async t => {
+      const h = await harness(t);
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      const started = deferred();
+      const create = h.host.createRewardedVideoAd;
+      h.host.createRewardedVideoAd = function (options) {
+        const ad = create.call(this, options);
+        if (h.ads.length === 1) ad.show = () => {
+          started.resolve();
+          return new Promise<void>(() => {});
+        };
+        return ad;
+      };
+      const controller = new AbortController();
+      const errors: unknown[][] = [];
+      let staleCloses = 0;
+      const space = h.client.createAdSpace({ adUnitId: `pending-error-${terminal}` });
+      const pending = space.show(placement, {
+        loadTimeoutMs: 10_000, signal: controller.signal,
+        onClose() { staleCloses++; }, onError(...values) { errors.push(values); },
+      });
+      const rejection = assert.rejects(pending, terminal === "timeout" ? /show timed out/ : /aborted/);
+      await started.promise;
+      const nativeError = { errCode: 1004, errMsg: "temporary native error" };
+      h.ads[0].error(nativeError);
+      if (terminal === "timeout") t.mock.timers.tick(10_000);
+      else controller.abort();
+      await rejection;
+      assert.deepEqual(errors, [[nativeError]]);
+      assert.equal(h.ads[0].calls.filter(c => c === "destroy").length, 1);
+      h.ads[0].closeCallbacks[0]({ isEnded: true, trackId: "abandoned-after-native-error" });
+      assert.equal(staleCloses, 0);
+      await space.show(placement);
+      assert.equal(h.ads.length, 2);
+      h.ads[1].close({ isEnded: true, trackId: "after-native-error-retirement" });
+      await h.client.flush();
+      assert.equal(h.requests.flatMap(r => r.events).filter(e => e.eventType === "ad_fail").length, 1);
+      assert.deepEqual(h.events().map(e => e.payload?.trackId), ["after-native-error-retirement"]);
+    });
+  }
+});
+
+test("a retry load cannot inherit the failed show's 120-second recovery deadline", async t => {
+  const h = await timedLifecycleHarness(t);
+  const pendingShow = deferred();
+  const pendingReload = deferred();
+  const showStarted = deferred();
+  const reloadStarted = deferred();
+  const create = h.host.createRewardedVideoAd;
+  let loads = 0;
+  let shows = 0;
+  h.host.createRewardedVideoAd = function (options) {
+    const ad = create.call(this, options);
+    ad.load = () => {
+      if (++loads === 1) return Promise.resolve();
+      reloadStarted.resolve();
+      return pendingReload.promise;
+    };
+    ad.show = () => {
+      showStarted.resolve();
+      return ++shows === 1 ? pendingShow.promise : Promise.resolve();
+    };
+    return ad;
+  };
+  const space = h.client.createAdSpace({ adUnitId: "late-show-retry-load" });
+  h.clock.now = 10_000;
+  const request = space.show(placement);
+  await showStarted.promise;
+  h.hide();
+  h.clock.now = 129_000;
+  pendingShow.reject(new Error("cached ad unavailable"));
+  await reloadStarted.promise;
+  h.clock.now = 130_000;
+  const concurrent = space.show(placement);
+  // Reject within microtasks; an incorrectly started replacement load must not hang the test.
+  let concurrentError: unknown;
+  let concurrentSettled = false;
+  const observed = concurrent.then(() => { concurrentSettled = true; }, error => {
+    concurrentError = error;
+    concurrentSettled = true;
+  });
+  for (let i = 0; i < 20 && !concurrentSettled; i++) await Promise.resolve();
+  pendingReload.resolve();
+  const [originalResult] = await Promise.allSettled([request, observed]);
+  assert.equal(originalResult.status, "fulfilled");
+  assert.match(String(concurrentError), /busy/);
+  assert.equal(h.ads.length, 1);
+  assert.equal(h.ads[0].calls.filter(c => c === "destroy").length, 0);
+  assert.equal(shows, 2);
+  h.ads[0].close({ isEnded: true, trackId: "after-late-show-retry" });
+  await h.client.flush();
+  assert.deepEqual(h.events().map(e => e.payload?.trackId), ["after-late-show-retry"]);
 });

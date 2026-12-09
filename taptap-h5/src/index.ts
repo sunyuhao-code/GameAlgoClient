@@ -17,7 +17,7 @@ import type { RewardVideoHost } from "../../rest-api/src/reward-video-ad.ts";
 import { TapTapTelemetryRouter, telemetryPath, type TapDbProperties } from "./telemetry-routing.ts";
 import { fetchWithDeadline } from "./http-transport.ts";
 
-export const GAMEALGO_WEB_SDK_VERSION = "2.5.0";
+export const GAMEALGO_WEB_SDK_VERSION = "2.5.1";
 const WEB_KEEPALIVE_BODY_LIMIT_BYTES = 60 * 1024;
 const WEB_EVENT_BATCH_BODY_BUDGET_BYTES = 48 * 1024;
 const TAPDB_CONTEXT_LINK_EVENT = "gamealgo_context_link";
@@ -46,6 +46,10 @@ export type GameAlgoRewardVideoAdOptions = {
   adUnitId: string;
   onClose?: (result: GameAlgoRewardVideoCloseResult | undefined, ...values: unknown[]) => void | Promise<void>;
   onError?: (...values: unknown[]) => void | Promise<void>;
+  /** Per-operation timeout for native load/pending show waits. Defaults to 15000. */
+  loadTimeoutMs?: number;
+  /** Optional AbortSignal to cancel a native load/pending show wait and release its lock. */
+  signal?: AbortSignal;
 };
 export type GameAlgoRewardAdSpaceOptions = Pick<GameAlgoRewardVideoAdOptions, "adUnitId">;
 export type GameAlgoRewardVideoAdCallbacks = Omit<GameAlgoRewardVideoAdOptions, "adUnitId">;
@@ -170,6 +174,7 @@ export class GameAlgoWebClient extends GameAlgoRestClient {
     this.rewardVideos = new RewardVideoManager({
       host: () => (globalThis as { tap?: RewardVideoHost }).tap,
       logger: message => this.webLogger?.(message),
+      now: options.now,
       closeId: values => values.map(extractAdTrackId).find(id => id !== undefined),
       elapsed: { source: "show_call_to_close", now: options.now ?? (() => globalThis.performance?.now?.() ?? Date.now()) },
       report: (id, payload, _values, trackId) => {
@@ -202,17 +207,28 @@ export class GameAlgoWebClient extends GameAlgoRestClient {
     this.onVisibilityChange = () => {
       this.attachTapLifecycle();
       if (this.documentTarget?.visibilityState === "hidden") {
+        this.rewardVideos.notifyBackground();
         this.endSessionAndFlush("visibility_hidden");
       } else if (this.documentTarget?.visibilityState === "visible") {
+        this.rewardVideos.notifyForeground();
         this.resumeSession();
       }
     };
-    this.onPageHide = () => this.endSessionAndFlush("pagehide");
+    this.onPageHide = () => {
+      this.rewardVideos.notifyBackground();
+      this.endSessionAndFlush("pagehide");
+    };
     this.onPageShow = () => {
       this.attachTapLifecycle();
-      if (!this.documentTarget || this.documentTarget.visibilityState === "visible") this.resumeSession();
+      if (!this.documentTarget || this.documentTarget.visibilityState === "visible") {
+        this.rewardVideos.notifyForeground();
+        this.resumeSession();
+      }
     };
-    this.onTapHide = () => this.endSessionAndFlush("taptap_hide");
+    this.onTapHide = () => {
+      this.rewardVideos.notifyBackground();
+      this.endSessionAndFlush("taptap_hide");
+    };
     this.onLoad = () => { this.attachTapLifecycle(); };
     this.onOnline = () => this.flushInBackground();
     if (options.autoLifecycle !== false) this.attachLifecycle();
