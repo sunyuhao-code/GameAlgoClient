@@ -113,11 +113,62 @@ These are host-correctness and short lifecycle tests. The apps deliberately stal
 and write JSON frequently, so their FPS values cannot measure production SDK
 overhead, GPU behavior, real-device performance, or sustained memory stability.
 
+## Independent HTTP delivery validation
+
+The optional delivery modules add a separate bounded queue and explicit HTTP
+transport. The ordinary SDK and the collector entries retain their original
+import isolation. They do not start or import the new sender automatically.
+
+- Six JavaScript queue/adapter tests cover immutable admission, stable IDs after
+  lost/malformed ACKs, one-flight batching, queue/session bounds, 429/backoff,
+  eight-attempt ceiling, expiry, terminal 4xx, disposal, restricted miniapp globals
+  and bounded streamed ACKs. Existing adapter tests remain green (14 together).
+- All five installed npm packages pass collector/delivery ESM/CJS (where supported),
+  declaration and import-boundary checks. WeChat/Douyin CJS delivery imports and
+  constructs without URL, fetch, DOM, AbortController, Buffer or TextEncoder.
+- Actual loopback HTTP through the server application passes for H5, Web,
+  CrazyGames, WeChat, Douyin, REST, Java, Swift, Unity managed, Lua and Godot.
+  Each source produces environment/loading/window records. The fixture commits
+  each first batch and returns 503 instead of its ACK; retries preserve IDs.
+  Exactly 33 events and 33 quota units remain, with 11 lost-ACK injections,
+  duplicate acknowledgements, zero ordinary event-sink calls and a successful
+  authenticated summary query. Closing and reopening the file database retains
+  all 33 records. This test uses the actual SQL store against file SQLite.
+- Java uses the production HttpURLConnection/org.json adapter on JDK 17. A pinned
+  test-only org.json jar substitutes for Android's built-in JSON; it is not shipped.
+  The adapter also compiles against the actual Android API 35 SDK, Java 8 target.
+- Swift uses the production URLSession transport on macOS. The new source also
+  typechecks against the iOS 27 simulator SDK with deployment target iOS 13.
+  All 50 existing Swift SDK tests pass.
+- Unity's managed sender runs on .NET 8 with a test WebClient transport. The actual
+  UnityWebRequest component compiles against Unity 6000.3.28f1 CoreModule,
+  UnityWebRequestModule and JSONSerializeModule. Unity's standalone Mono could
+  not run WebClient due to a missing System.Console.IsRunningOnAndroid field;
+  the .NET host is used explicitly, without claiming an executed Unity player.
+- Godot 4.7.2 runs the production HTTPRequest node in the headless engine.
+- WeChat/Douyin use request-shaped test hosts backed by real fetch. Lua 5.5/cjson
+  runs PerformanceMakerHttp against a fluent Maker-contract host backed by curl.
+  The actual miniapp/Maker hosts are not launched by this HTTP test.
+
+Reproduce from the companion server checkout:
+`npm run check:performance:e2e -- /absolute/path/to/GameAlgoClient`.
+Required tool paths: `PERFORMANCE_JDK`, `PERFORMANCE_UNITY`, `PERFORMANCE_DOTNET`,
+`GODOT_BIN`; optional `PERFORMANCE_JSON_JAR` must match the pinned test checksum.
+Missing toolchains fail the command; no source is silently skipped. Generated
+HTTP evidence is in the server's `.build/performance/delivery-e2e.json`.
+Server transaction/auth tests and the disposable MySQL check are documented in
+the companion server's `docs/performance-ingestion.md`.
+The production adapter passed on disposable MySQL 8.4.13: event/quota rollback,
+20 concurrent retries, deduplication, limits, conflicts, environment isolation,
+pagination, connection reopening and retention cleanup. A prepared LIMIT numeric
+binding issue found by this check was fixed with a bound decimal-string parameter.
+
 ## Remaining rollout work
 
-Mobile H5/miniapp hosts and real native devices have not been profiled. Native
-synchronous admission callbacks require a fast, bounded sink; the stress numbers
-above must not be attributed to native collectors or network delivery. Production
-server event registration, separate quotas/queue, remote sampling/kill switch and
-histogram-aware reporting remain separate work. Nothing was published or enabled
+The mobile simulator results above test collectors, not this new HTTP transport.
+Miniapp/Maker players, Unity player networking, mobile network transitions and
+real-device overhead still need host validation. The earlier collector stress
+numbers must not be attributed to network delivery. Server deployment, game
+integration, request-domain settings, remote sampling/kill-switch wiring and
+dashboard presentation remain deployment work. Nothing was published or enabled
 in a live game by these checks.

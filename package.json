@@ -5,6 +5,8 @@
   "description": "GameGrowth client SDK development workspace",
   "type": "module",
   "scripts": {
+    "check:performance:delivery": "node --test performance/delivery.test.ts",
+    "check:performance:delivery:native": "node scripts/check-performance-delivery-native.mjs",
     "build:runtime": "cargo build --locked --manifest-path runtime/rust/Cargo.toml --bin gamealgo-script-runtime",
     "build:web": "npm run build:taptap-h5",
     "check:web:pack": "node scripts/check-h5-packages.mjs && npm run check:web:bundle",

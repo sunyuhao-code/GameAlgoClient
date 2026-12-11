@@ -40,9 +40,23 @@ try {
     const config = { absWorkingDir: directory, bundle: true, write: false, metafile: true, platform: "browser", format: "esm" };
     const optional = await build({ ...config, entryPoints: [specifier] });
     const ordinary = await build({ ...config, entryPoints: [pkg.name] });
-    assert.ok(Object.keys(ordinary.metafile.inputs).every(path => !/\/performance(?:\/|\.)/.test(path)), `${platform}: default entry includes monitor`);
+    assert.ok(Object.keys(ordinary.metafile.inputs).every(path => !/\/performance(?:\/|\.|-delivery)/.test(path)), `${platform}: default entry includes performance code`);
     assert.ok(Object.keys(optional.metafile.inputs).every(path => /\/(?:performance|protocol|collector|frames|manual|miniapp|public-core)\.js$/.test(path)), `${platform}: monitor imports unrelated code`);
     assert.doesNotMatch(optional.outputFiles[0].text, /navigator\.locks|localStorage|indexedDB|fetch\(|XMLHttpRequest|WebSocket/);
+    const deliverySpecifier = `${pkg.name}/performance-delivery`;
+    const factory = platform === "wechat" || platform === "douyin" ? "createMiniappPerformanceDelivery" : "createFetchPerformanceDelivery";
+    const deliveryExercise = `const q = ${factory}({ baseUrl: "https://example.test", gameKey: "test", userId: "user", contextId: "context", sessionId: "session", platform: "web", autoStart: false${factory === "createMiniappPerformanceDelivery" ? ", host: { request() {} }" : ""} }); if (q.status().pending !== 0) throw Error("queue"); q.dispose();`;
+    await writeFile(join(directory, "delivery.mjs"), `import { ${factory} } from "${deliverySpecifier}"; ${deliveryExercise}`);
+    await run(process.execPath, [join(directory, "delivery.mjs")]);
+    if (pkg.exports["./performance-delivery"].require) {
+      await writeFile(join(directory, "delivery.cjs"), `const { ${factory} } = require("${deliverySpecifier}"); ${deliveryExercise}`);
+      await run(process.execPath, [join(directory, "delivery.cjs")]);
+    }
+    await writeFile(join(directory, "delivery.mts"), `import { ${factory} } from "${deliverySpecifier}"; ${deliveryExercise}`);
+    await run(process.execPath, [join(root, "node_modules/typescript/bin/tsc"), "--noEmit", "--strict", "--lib", "ES2022,DOM", "--target", "ES2022", "--module", "NodeNext", join(directory, "delivery.mts")]);
+    const deliveryBundle = await build({ ...config, entryPoints: [deliverySpecifier] });
+    assert.ok(Object.keys(deliveryBundle.metafile.inputs).every(path => /\/(?:performance-delivery|delivery|http-delivery|protocol)\.js$/.test(path)), `${platform}: delivery imports collector or legacy SDK`);
+    assert.doesNotMatch(deliveryBundle.outputFiles[0].text, /localStorage|indexedDB|\/v1\/events\/batch|navigator\.locks/);
     if (platform === "wechat" || platform === "douyin") {
       const source = await readFile(join(directory, "node_modules", pkg.name, "dist/commonjs/performance.js"), "utf8");
       assert.doesNotMatch(source, /\brequire\s*\(|\bimport\s*\(/);
@@ -52,8 +66,15 @@ try {
       const p = exports.createPerformanceMonitor({ ...options, enabled: true, sampleRate: 1, now: () => 0, wallNow: () => 0 });
       p.frame(0); p.frame(16); p.dispose();
       assert.equal(p.pendingEvents().filter(e => e.type === "_sdk_perf_window").length, 1);
+      const deliverySource = await readFile(join(directory, "node_modules", pkg.name, "dist/commonjs/performance-delivery.js"), "utf8");
+      const deliveryExports = {};
+      runInNewContext(deliverySource, { module: { exports: deliveryExports }, exports: deliveryExports,
+        URL: undefined, fetch: undefined, AbortController: undefined, window: undefined, document: undefined,
+        require: undefined, process: undefined, TextEncoder: undefined, Buffer: undefined });
+      const q = deliveryExports.createMiniappPerformanceDelivery({baseUrl:"https://example.test",gameKey:"key",userId:"user",contextId:"context",sessionId:"session",platform,autoStart:false,host:{request(){}}});
+      assert.equal(q.status().pending,0);q.dispose();
     }
-    console.log(`${platform}: installed optional entry, declarations, import isolation and supported module formats passed`);
+    console.log(`${platform}: installed collector/delivery entries, declarations, import isolation and supported module formats passed`);
   }
 } finally {
   await rm(directory, { recursive: true, force: true });

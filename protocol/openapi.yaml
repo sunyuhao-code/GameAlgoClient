@@ -155,6 +155,43 @@ paths:
         "500":
           $ref: "#/components/responses/ServerError"
 
+  /v1/performance/batch:
+    post:
+      summary: Upload optional performance events through an isolated queue and budget.
+      description: >
+        Disabled unless the server explicitly configures performance ingestion.
+        At most 16 events of 4096 UTF-8 bytes each and 70 KiB per request. Game,
+        environment and region come from the game key. Acknowledgements are sent
+        after the SQL transaction commits. Retry lost responses with unchanged
+        IDs; do not retry terminal dropped records. This endpoint never uses
+        the ordinary event sink, queue or event quota.
+      operationId: uploadPerformanceEvents
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PerformanceBatchRequest"
+      responses:
+        "200":
+          description: One stored, identical duplicate, or terminal dropped result per submitted ID; order may differ.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PerformanceBatchResponse"
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/MissingGameKey"
+        "403":
+          $ref: "#/components/responses/InvalidGameKey"
+        "404":
+          description: Performance ingestion is disabled.
+        "413":
+          description: Request body exceeds 70 KiB.
+        "500":
+          $ref: "#/components/responses/ServerError"
+
   /v1/events/batch:
     post:
       summary: Upload game events in batches.
@@ -428,6 +465,69 @@ components:
             $ref: "#/components/schemas/ErrorResponse"
 
   schemas:
+    PerformanceBatchRequest:
+      type: object
+      required: [version, userId, contextId, platform, events]
+      properties:
+        version: { type: integer, const: 1 }
+        userId: { type: string, minLength: 1, maxLength: 128 }
+        contextId: { type: string, minLength: 1, maxLength: 256 }
+        platform: { type: string, enum: [ios, android, maker, web, wechat, crazygames, douyin] }
+        events:
+          type: array
+          minItems: 1
+          maxItems: 16
+          items: { $ref: "#/components/schemas/PerformanceEvent" }
+    PerformanceEvent:
+      type: object
+      additionalProperties: false
+      required: [id, type, sessionId, occurredAt, payload]
+      description: >
+        Entire JSON event is at most 4096 UTF-8 bytes. id equals monitoring_id
+        followed by a colon and sequence. Event date may be at most 24 hours old
+        or 5 minutes ahead. Window events require histogram_version=1 and 32
+        hist_00..hist_31 integer counts whose sum equals interval_count,
+        observed_ms=interval_sum_ms, interval_max_ms and nested threshold counts.
+        Loading events require nonnegative duration_ms; faults require count_delta.
+      properties:
+        id: { type: string, minLength: 1, maxLength: 256 }
+        type:
+          type: string
+          enum: [_sdk_perf_environment, _sdk_perf_window, _sdk_perf_loading, _sdk_perf_fault]
+        sessionId: { type: string, minLength: 1, maxLength: 128 }
+        occurredAt: { type: string, format: date-time, maxLength: 64 }
+        payload:
+          type: object
+          maxProperties: 100
+          required: [schema_version, policy_version, monitoring_id, sequence, build_id, scene, frame_source, target_fps, sample_rate]
+          propertyNames: { pattern: "^[a-z][a-z0-9_]{0,63}$" }
+          additionalProperties: { type: [string, number, boolean, "null"] }
+          properties:
+            schema_version: { type: integer, const: 1 }
+            policy_version: { type: string, minLength: 1, maxLength: 64 }
+            monitoring_id: { type: string, minLength: 1, maxLength: 128 }
+            sequence: { type: integer, minimum: 1, maximum: 9007199254740991 }
+            build_id: { type: string, minLength: 1, maxLength: 128 }
+            scene: { type: string, minLength: 1, maxLength: 64 }
+            frame_source: { type: string, enum: [engine, raf, display, none] }
+            target_fps: { type: [number, "null"], minimum: 1, maximum: 1000 }
+            sample_rate: { type: number, exclusiveMinimum: 0, maximum: 1 }
+    PerformanceBatchResponse:
+      type: object
+      required: [version, results]
+      properties:
+        version: { type: integer, const: 1 }
+        results:
+          type: array
+          minItems: 1
+          maxItems: 16
+          items:
+            type: object
+            required: [id, status]
+            properties:
+              id: { type: string }
+              status: { type: string, enum: [stored, duplicate, dropped] }
+              code: { type: string }
     MultiplayerAccessTokenRequest:
       type: object
       required: [userId, sessionId]

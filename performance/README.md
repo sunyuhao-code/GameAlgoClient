@@ -1,7 +1,7 @@
 # Portable performance module and SDK rollout
 
 `src/` is a platform-independent TypeScript implementation: no DOM types, globals,
-SDK internals, storage or transport. `tsconfig.json` checks against ES2022 only.
+SDK internals, storage or direct networking. `tsconfig.json` checks against ES2022 only.
 The H5 adapter is the optional `taptap-h5/src/performance.ts` entry. Import graph
 checks ensure the ordinary H5 SDK never pulls it in and the monitor never pulls
 in the ordinary SDK. There is no `navigator.locks` requirement.
@@ -21,9 +21,10 @@ state, quotas, queues and transport are unchanged. No monitor starts automatical
 | iOS | `GameAlgoPerformance`; optional `GameAlgoPerformanceDisplayLink` | Swift contracts, existing SDK tests, UIKit branch compile against iOS SDK |
 | REST/headless | `rest-api/src/performance.ts`; `createManualPerformanceMonitor`, `frameSource: "none"` | No-frame and stalled-sink tests, ES2022-only types |
 
-See [integration examples](INTEGRATION.md), [H5 semantics](../taptap-h5/PERFORMANCE.md)
-and [validation evidence](VALIDATION.md). Mobile host/device performance remains
-unverified. The native collectors are separate implementations, not TS runtimes.
+See [integration examples](INTEGRATION.md), [optional HTTP delivery](DELIVERY.md),
+[H5 semantics](../taptap-h5/PERFORMANCE.md) and [validation evidence](VALIDATION.md).
+Native/Godot mobile collector lifecycle has been checked in simulators; real-device
+overhead remains unverified. Native collectors are separate implementations, not TS runtimes.
 
 ## Resource and delivery boundaries
 
@@ -38,6 +39,9 @@ unverified. The native collectors are separate implementations, not TS runtimes.
 - Sink is optional. Omit it for local inspection. `accepted` transfers ownership
   to the sink, `retry` retains the record/ID, `drop` removes it. No native collector
   implements networking, persistence, retry timers or a cross-session delivery queue.
+  The separately imported [delivery module](DELIVERY.md) supplies an independent
+  64-event sender with HTTP batching/retry; ordinary SDK and collector imports
+  still do not include or start it.
 - Browser sinks are async and timeout-aware; a timed-out but unsettled call blocks
   further sink calls. Manual TS sinks can be async, also only one at a time; manual
   `flush`/`dispose` return synchronously. Both TS adapters discard records older
@@ -90,15 +94,15 @@ are scrubbed/truncated and each serialized event stays within 4096 bytes. An
 unsupported observer is missing data rather than a measured zero. Performance
 records do not establish crash-free sessions or detect process termination/OOM.
 
-## Production rollout gates still outstanding
+## Production rollout gates
 
-1. Server-owned event registration/schema and independent performance budgets,
-   with idempotent quota reservation and event acceptance.
-2. A bounded isolated production sink with explicit admission/delivery semantics;
-   the optional existing-tracker pilot consumes its original quotas/queue.
-3. Remote policy, sampling, expiry/kill switch and game/user cost protection.
-4. Histogram-aware reports, weighted aggregation, sample/coverage/censoring display.
-5. Mobile host testing and overhead validation, followed by 1%/5%/10% rollout.
+The optional sender and corresponding server module now implement isolated
+delivery, validated schemas, committed idempotent receipts, separate daily budgets,
+7-day storage and weighted histogram-aware query APIs. They are not deployed or
+enabled by this change. Complete server provisioning, game integration and request
+domain configuration before rollout. Dynamic remote sampling/kill-switch wiring,
+dashboard presentation, device networking/overhead checks and 1%/5%/10% rollout
+remain deployment work. See [delivery semantics and limits](DELIVERY.md).
 
 Adapters use the same fixtures before cross-platform comparison is enabled.
 Keep startup scopes and target frame rates separate, and

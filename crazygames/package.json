@@ -22,6 +22,11 @@
       "types": "./dist/types/crazygames/src/performance.d.ts",
       "import": "./dist/performance.js",
       "require": "./dist/commonjs/performance.js"
+    },
+    "./performance-delivery": {
+      "types": "./dist/types/crazygames/src/performance-delivery.d.ts",
+      "import": "./dist/performance-delivery.js",
+      "require": "./dist/commonjs/performance-delivery.js"
     }
   },
   "files": [

@@ -6,7 +6,7 @@ import { build } from "vite";
 const root = resolve(import.meta.dirname, "..");
 // Build independent entries separately: miniapp hosts also load index.js as a
 // standalone script without require(), so shared helper chunks are not allowed.
-for (const entry of ["index", "performance"]) await build({
+for (const entry of ["index", "performance", "performance-delivery"]) await build({
   configFile: false,
   publicDir: false,
   logLevel: "warn",

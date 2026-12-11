@@ -4,6 +4,8 @@ All examples explicitly enable local measurement and use a 100% sample for testi
 Omit `enabled` to keep it off. Supply the current session ID and build ID; create a
 new monitor on session/identity changes. A monitor owns its own memory and never
 reads the legacy SDK's private state. No sink means no upload.
+For the separate bounded HTTPS sender, use [DELIVERY.md](DELIVERY.md); attach its
+admission callback as the sink when constructing the collector.
 
 Use stable, non-sensitive scene/loading/pause names. Keep the monitor on one
 thread (the main/game thread for host drivers). A frame callback measures callback
