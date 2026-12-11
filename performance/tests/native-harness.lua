@@ -6,12 +6,15 @@ for _,key in ipairs(fixture.hashKeys)do result.hashes[key]=P.hash(key)end
 for _,case in ipairs(fixture.cases)do
     local now=0;local o=case.options
     if o.enabled==nil then o.enabled=true end
-    o.sampleRate=o.sampleRate or 1;o.sessionId='session';o.monitoringId=case.name;o.buildId='fixture';o.now=function()return now end
+    o.sampleRate=o.sampleRate or 1;o.sessionId='session';o.monitoringId=case.name;o.buildId='fixture';o.now=function()return now end;o.wallNow=function()return now end
+    o.context=function()return case.context or {} end;o.snapshot=function()return case.snapshot or {} end
     local p=P.new(o)
     for _,op in ipairs(case.ops)do
         local kind=op[1]
         if kind=='frame' then now=op[2];p:frame(now)
         elseif kind=='frames' then for i=0,op[2] do now=i*op[3];p:frame(now)end
+        elseif kind=='breadcrumb' then p:breadcrumb(op[2])
+        elseif kind=='render' then p:reportRenderFault(op[2],op[3])
         elseif kind=='invalid' then p:frame(0/0)
         elseif kind=='clock' then now=op[2]
         elseif kind=='scene' then p:setScene(op[2])

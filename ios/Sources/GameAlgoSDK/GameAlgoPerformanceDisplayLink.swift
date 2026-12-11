@@ -25,10 +25,10 @@ public final class GameAlgoPerformanceDisplayLink {
     }
     private func tick(_ link: CADisplayLink) {
         monitor.frame(link.timestamp * 1000)
-        if !monitor.isActive { stop() }
+        if !monitor.isMeasuring { self.link?.invalidate(); self.link=nil }
     }
     public func pause() { monitor.pause("host:application"); link?.isPaused = true }
-    public func resume() { monitor.resume("host:application"); link?.isPaused = !monitor.isActive }
+    public func resume() { monitor.resume("host:application"); link?.isPaused = !monitor.isMeasuring }
     public func stop() {
         link?.invalidate(); link = nil
         for observer in observers { NotificationCenter.default.removeObserver(observer) }; observers.removeAll()

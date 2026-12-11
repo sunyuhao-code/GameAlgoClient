@@ -1,68 +1,69 @@
 package com.gamealgo.sdk;
 
+import java.io.*;
+import java.nio.channels.*;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.text.SimpleDateFormat;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
-import java.nio.charset.StandardCharsets;
-import java.text.SimpleDateFormat;
 
-/** Independent bounded delivery queue. HTTP runs on its own worker, never a frame callback. */
+/** Optional bounded admission bridge. The existing tracker owns HTTP, persistence and ACKs. */
 public final class GameAlgoPerformanceDelivery implements AutoCloseable {
-    public interface Transport { Reply send(String body) throws Exception; }
-    public static final class Reply {
-        public final int status, version;
-        public final Map<String,String> results;
-        public final long retryAfterMs;
-        public Reply(int status,int version,Map<String,String> results,long retryAfterMs) { this.status=status;this.version=version;this.results=results;this.retryAfterMs=retryAfterMs; }
+    public interface Tracker { boolean track(String type,Map<String,Object> payload) throws Exception; }
+    private static final Object BUDGET_LOCK=new Object();
+    private final ArrayDeque<GameAlgoPerformance.Event> queue=new ArrayDeque<>();
+    private final ExecutorService worker=Executors.newSingleThreadExecutor(r->{Thread t=new Thread(r,"GameAlgoPerformanceAdmission");t.setDaemon(true);return t;});
+    private final File file,lockFile;
+    private final Tracker tracker;private final BooleanSupplier current;private final LongSupplier now;
+    private final String session;
+    private boolean closed,draining;private long accepted,dropped;
+    public GameAlgoPerformanceDelivery(File directory,String scope,String session,Tracker tracker,BooleanSupplier isCurrentIdentity){this(directory,scope,session,tracker,isCurrentIdentity,System::currentTimeMillis);}
+    public GameAlgoPerformanceDelivery(File directory,String scope,String session,Tracker tracker,BooleanSupplier isCurrentIdentity,LongSupplier clock){
+        if(scope==null||scope.trim().isEmpty()||scope.length()>256||session==null||session.trim().isEmpty())throw new IllegalArgumentException("Invalid performance scope/session");
+        this.session=session;this.tracker=Objects.requireNonNull(tracker);this.current=Objects.requireNonNull(isCurrentIdentity);this.now=clock;
+        if(!directory.isDirectory()&&!directory.mkdirs())throw new IllegalArgumentException("Cannot create performance budget directory");
+        String name=sha(scope);file=new File(directory,name+".budget");lockFile=new File(directory,name+".lock");
     }
-    private static final class Item { final String id,json; final long time; int attempts; Item(GameAlgoPerformance.Event e,long time){id=e.id;json=e.toJson();this.time=time;} }
-    private final String session, prefix;
-    private final Transport transport;
-    private final LongSupplier clock;
-    private final ArrayList<Item> queue=new ArrayList<>();
-    private final ScheduledExecutorService worker=Executors.newSingleThreadScheduledExecutor(r->{Thread t=new Thread(r,"GameAlgoPerformanceDelivery");t.setDaemon(true);return t;});
-    private boolean closed,busy;
-    private long next,delivered,dropped;
-    private int failures;
-    public GameAlgoPerformanceDelivery(String user,String context,String session,String platform,Transport transport) { this(user,context,session,platform,transport,System::currentTimeMillis,true); }
-    public GameAlgoPerformanceDelivery(String user,String context,String session,String platform,Transport transport,LongSupplier clock,boolean autoStart) {
-        for(String s:new String[]{user,context,session,platform})if(s==null||s.isEmpty()||s.length()>256)throw new IllegalArgumentException("Invalid performance identity");
-        this.session=session;this.transport=Objects.requireNonNull(transport);this.clock=clock;
-        prefix="{\"version\":1,\"userId\":"+quote(user)+",\"contextId\":"+quote(context)+",\"platform\":"+quote(platform)+",\"events\":[";
-        if(autoStart)worker.scheduleWithFixedDelay(this::flush,5,5,TimeUnit.SECONDS);
+    public synchronized GameAlgoPerformance.Admission accept(GameAlgoPerformance.Event e){
+        if(closed||!session.equals(e.sessionId))return GameAlgoPerformance.Admission.DROP;
+        if(queue.size()>=64)return GameAlgoPerformance.Admission.RETRY;
+        for(GameAlgoPerformance.Event old:queue)if(old.id.equals(e.id))return GameAlgoPerformance.Admission.ACCEPTED;
+        queue.add(e);if(!draining){draining=true;worker.execute(this::drain);}return GameAlgoPerformance.Admission.ACCEPTED;
     }
-    public synchronized GameAlgoPerformance.Admission accept(GameAlgoPerformance.Event event) {
-        if(closed)return GameAlgoPerformance.Admission.DROP;
-        long time;
-        try { SimpleDateFormat f=new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",Locale.ROOT);f.setTimeZone(TimeZone.getTimeZone("UTC"));time=f.parse(event.occurredAt).getTime(); }
-        catch(Exception e){dropped++;return GameAlgoPerformance.Admission.DROP;}
-        Item item=new Item(event,time);
-        if(!session.equals(event.sessionId)||item.json.getBytes(StandardCharsets.UTF_8).length>4096||clock.getAsLong()-time>=86400000){dropped++;return GameAlgoPerformance.Admission.DROP;}
-        for(Item old:queue)if(old.id.equals(item.id))return old.json.equals(item.json)?GameAlgoPerformance.Admission.ACCEPTED:GameAlgoPerformance.Admission.DROP;
-        prune();if(queue.size()>=64)return GameAlgoPerformance.Admission.RETRY;queue.add(item);return GameAlgoPerformance.Admission.ACCEPTED;
+    private void drain(){
+        for(;;){GameAlgoPerformance.Event e;synchronized(this){if(closed||queue.isEmpty()){draining=false;return;}e=queue.peek();}
+            boolean ok=false;try{ok=current.getAsBoolean()&&reserve(e)&&!isClosed()&&current.getAsBoolean()&&tracker.track(e.type,e.payload);}catch(Exception ignored){}
+            synchronized(this){if(closed){draining=false;return;}queue.remove(e);if(ok)accepted++;else dropped++;}
+        }
     }
-    private void prune(){if(busy)return;for(Iterator<Item> i=queue.iterator();i.hasNext();){Item e=i.next();if(clock.getAsLong()-e.time>=86400000||e.attempts>=8){i.remove();dropped++;}}}
-    public synchronized CompletableFuture<Void> flush() {
-        if(closed||busy||clock.getAsLong()<next)return CompletableFuture.completedFuture(null);
-        prune();if(queue.isEmpty())return CompletableFuture.completedFuture(null);
-        busy=true;List<Item> batch=new ArrayList<>(queue.subList(0,Math.min(16,queue.size())));
-        for(Item i:batch)i.attempts++;
-        return CompletableFuture.runAsync(()->{
-            Reply reply=null;try{StringJoiner json=new StringJoiner(",",prefix,"]}");for(Item i:batch)json.add(i.json);reply=transport.send(json.toString());}catch(Exception ignored){}
-            synchronized(this){
-                if(closed){busy=false;return;}
-                boolean success=reply!=null&&reply.status>=200&&reply.status<300&&reply.version==1&&reply.results!=null&&reply.results.size()==batch.size();
-                if(success)for(Item i:batch)if(!Arrays.asList("stored","duplicate","dropped").contains(reply.results.get(i.id))){success=false;break;}
-                boolean terminal=reply!=null&&reply.status>=400&&reply.status<500&&reply.status!=408&&reply.status!=425&&reply.status!=429;
-                if(success||terminal){for(Item i:batch){queue.remove(i);if(success&&!"dropped".equals(reply.results.get(i.id)))delivered++;else dropped++;}failures=0;next=0;}
-                else{failures++;long delay=(long)(Math.min(60000,1000L<<Math.min(failures-1,6))*(.8+Math.random()*.4));next=clock.getAsLong()+Math.max(delay,reply==null?0:Math.min(300000,Math.max(0,reply.retryAfterMs)));}
-                busy=false;
-            }
-        },worker);
+    private boolean reserve(GameAlgoPerformance.Event e)throws Exception{
+        synchronized(BUDGET_LOCK){try(RandomAccessFile lock=new RandomAccessFile(lockFile,"rw");FileLock held=lock.getChannel().lock()){
+            Properties s=new Properties();if(file.exists()){if(file.length()>16384)return false;try(InputStream in=new FileInputStream(file)){s.load(in);}if(!s.containsKey("day"))return false;}
+            SimpleDateFormat format=new SimpleDateFormat("yyyy-MM-dd",Locale.ROOT);format.setTimeZone(TimeZone.getTimeZone("UTC"));String day=format.format(new Date(now.getAsLong())),old=s.getProperty("day",day);
+            if(old.compareTo(day)>0)return false;if(old.compareTo(day)<0)s.clear();s.setProperty("day",day);
+            String kind=String.valueOf(e.payload.get("fault_kind"));boolean error=e.type.equals("_sdk_perf_fault")&&(kind.equals("error")||kind.equals("unhandledrejection"));
+            String type=error?"error":e.type.equals("_sdk_perf_fault")?"render":e.type;
+            String signature=error?"error:"+kind+":"+e.payload.get("fingerprint"):
+                type.equals("_sdk_perf_window")?"window":type.equals("_sdk_perf_loading")?"loading:"+e.payload.get("build_id")+":"+e.payload.get("loading_name"):
+                type.equals("render")?"render:"+e.payload.get("build_id")+":"+kind:"env:"+Arrays.asList(e.payload.get("build_id"),e.payload.get("render_backend"),e.payload.get("gl_version"),e.payload.get("gpu_renderer"),e.payload.get("antialias"),e.payload.get("render_resolution"));
+            String key="key."+sha(signature);if(s.containsKey(key))return false;
+            long minute=now.getAsLong()/60000,oldMinute=number(s,"minute");if(minute>oldMinute){s.setProperty("minute",Long.toString(minute));s.setProperty("minuteErrors","0");}
+            if(error){if(number(s,"errors")>=20||number(s,"minuteErrors")>=3)return false;increment(s,"errors");increment(s,"minuteErrors");}
+            else{if(!Arrays.asList("_sdk_perf_environment","_sdk_perf_window","_sdk_perf_loading","render").contains(type))return false;
+                if(number(s,"diagnostics")>=24||number(s,type)>=(type.equals("_sdk_perf_window")?1:4))return false;increment(s,"diagnostics");increment(s,type);}
+            s.setProperty(key,"1");File tmp=new File(file.getPath()+".tmp");try(FileOutputStream out=new FileOutputStream(tmp)){s.store(out,"Performance daily admission");out.getFD().sync();}
+            if(!tmp.renameTo(file)){tmp.delete();throw new IOException("Cannot commit performance budget");}return true;
+        }}
     }
+    private static long number(Properties s,String key){long n=Long.parseLong(s.getProperty(key,"0"));if(n<0)throw new IllegalArgumentException("Corrupt performance budget");return n;}
+    private static void increment(Properties s,String k){s.setProperty(k,Long.toString(number(s,k)+1));}
+    private static String sha(String s){try{StringBuilder b=new StringBuilder();for(byte v:MessageDigest.getInstance("SHA-256").digest(s.getBytes(StandardCharsets.UTF_8)))b.append(String.format(Locale.ROOT,"%02x",v&255));return b.toString();}catch(Exception e){throw new IllegalStateException(e);}}
+    private synchronized boolean isClosed(){return closed;}
     public synchronized int pending(){return queue.size();}
-    public synchronized long delivered(){return delivered;}
+    public synchronized long acceptedByTracker(){return accepted;}
     public synchronized long dropped(){return dropped;}
     @Override public synchronized void close(){closed=true;dropped+=queue.size();queue.clear();worker.shutdownNow();}
-    public static String quote(String s){StringBuilder b=new StringBuilder("\"");for(char c:s.toCharArray()){if(c=='"'||c=='\\')b.append('\\').append(c);else if(c<32)b.append(String.format(Locale.ROOT,"\\u%04x",(int)c));else b.append(c);}return b.append('"').toString();}
 }

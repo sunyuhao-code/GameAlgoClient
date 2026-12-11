@@ -40,13 +40,13 @@ function host() {
     longTask(start: number, duration: number) { longTask?.(start, duration); },
     fireTimeout(ms: number) { for (const [id, timer] of [...timers]) if (timer.ms === ms) { timers.delete(id); timer.callback(); } },
     create(options: Partial<H5PerformanceOptions> = {}) {
-      return createPerformanceMonitor({ enabled: true, sampleRate: 1, sessionId: "session", monitoringId: "monitor", buildId: "build", runtime, ...options });
+      return createPerformanceMonitor({ enabled: true, sampleRate: 1, sessionId: "session", monitoringId: "monitor", buildId: "build", firstWindowMs: 30000, windowMs: 60000, maxWindows: 20, emitPartialWindows: true, runtime, ...options });
     },
   };
 }
 
 test("disabled and unsampled H5 monitors install no hooks, observers, frames or timers", async () => {
-  for (const options of [{ enabled: undefined }, { sampleRate: 0 }]) {
+  for (const options of [{ enabled: undefined }, { sampleRate: 0, faultSampleRate: 0 }]) {
     const h = host();
     const monitor = h.create({ ...options, sink: () => { throw new Error("must not run"); } });
     monitor.frame(); monitor.markReady(); await monitor.flush(); await monitor.dispose();
@@ -113,7 +113,8 @@ test("hidden construction and exhausted budgets stop frame and observer work", a
   h.document.dispatchEvent(new Event("visibilitychange"));
   h.tick(100); h.tick(110); h.drain();
   assert.equal(monitor.status().budgetExhausted, true);
-  assert.equal(h.frames.size + h.observers + h.window.listeners + h.document.listeners, 0);
+  assert.equal(h.frames.size + h.observers, 0);
+  assert.ok(h.window.listeners > 0, "fault observation survives frame exhaustion");
   await monitor.dispose();
 });
 
@@ -277,4 +278,34 @@ test("optional public-API sink works with the existing client without patching i
     assert.ok(events.some(event => event.eventType === "level_start"));
     assert.ok(events.every(event => event.sessionId === client.tracker.currentSessionId()));
   } finally { await monitor?.dispose(); client.close(); }
+});
+
+test("default window aggregates foreground intervals across scenes and keeps fault observation alive", async()=>{
+ const h=host(),m=h.create({firstWindowMs:300000,windowMs:300000,maxWindows:1,emitPartialWindows:false});
+ h.tick(0);h.tick(100);m.setScene("battle");m.pause("ad");h.tick(9999);m.resume("ad");
+ h.tick(10000);for(let t=10100;t<=309900;t+=100){h.tick(t);h.drain();}
+ assert.equal(m.status().windows,1);assert.equal(h.frames.size,0);
+ const w=m.pendingEvents().find(e=>e.type==="_sdk_perf_window")!;assert.equal(w.payload.interval_sum_ms,300000);assert.equal(w.payload.mixed_scenes,true);assert.equal(w.payload.partial,false);
+ h.window.dispatchEvent(Object.assign(new Event("error"),{error:new Error("after full sample")}));
+ assert.equal(m.pendingEvents().filter(e=>e.type==="_sdk_perf_fault").length,1);
+ await m.dispose();assert.equal(h.window.listeners+h.document.listeners+h.timers.size,0);
+});
+test("fault-only sampling captures context, bounds breadcrumbs and times out renderer rebuild",async()=>{
+ const h=host(),canvas=new Target();let phase="battle";
+ const m=h.create({sampleRate:0,faultSampleRate:1,canvas,context:()=>({phase,credential:"Bearer private"}),rendererRecoveryTimeoutMs:15000});
+ for(let i=0;i<100;i++)m.breadcrumb("step"+i);
+ m.reportError(new Error("Script error."),{opaque:true,source:"https://game.test/main.js?token=secret"});
+ canvas.dispatchEvent(new Event("webglcontextlost"));h.time(1000);canvas.dispatchEvent(new Event("webglcontextrestored"));h.time(15100);h.fireTimeout(15000);
+ const e=m.pendingEvents();assert.equal(h.frames.size,0);assert.ok(e.some(e=>e.payload.fault_kind==="restore_timeout"));
+ const f=e.find(e=>e.payload.fault_kind==="error")!;assert.equal(f.payload.ctx_phase,"battle");assert.equal(String(f.payload.breadcrumbs).split(" | ").length,8);assert.doesNotMatch(JSON.stringify(e),/Bearer private|token=secret/);
+ phase="menu";m.reportError(new Error("another"));assert.equal(m.pendingEvents().at(-1)!.payload.ctx_phase,"menu");await m.dispose();
+});
+
+test("GPU queries are lazy and cached; heap snapshot is refreshed only when emitting",async()=>{
+ const h=host();let queries=0,memory=10;
+ const gl={VERSION:1,VENDOR:2,RENDERER:3,getExtension:()=>null,getParameter:(key:number)=>{queries++;return [null,"WebGL 2","vendor","gpu"][key];},getContextAttributes:()=>({antialias:false})} as unknown as WebGLRenderingContext;
+ h.runtime.memory=()=>({js_heap_available:true,js_heap_used_mib:memory});
+ const off=h.create({enabled:false,gl});await off.dispose();assert.equal(queries,0);
+ const m=h.create({gl});const env=m.pendingEvents()[0];assert.equal(queries,3);assert.equal(env.payload.gpu_renderer,"gpu");assert.equal(env.payload.antialias,false);assert.equal(env.payload.js_heap_used_mib,10);
+ memory=12;m.reportError(new Error("diagnostic"));assert.equal(m.pendingEvents().at(-1)!.payload.js_heap_used_mib,12);assert.equal(queries,3);await m.dispose();
 });

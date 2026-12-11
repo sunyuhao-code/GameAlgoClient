@@ -7,10 +7,10 @@ func _init() -> void: set_process(false)
 func configure(options: Dictionary) -> void:
 	if monitor != null: monitor.dispose()
 	monitor = PerformanceModule.new(options)
-	set_process(monitor.is_active())
+	set_process(monitor.is_measuring())
 func _process(_delta: float) -> void:
 	monitor.frame()
-	if not monitor.is_active(): set_process(false)
+	if not monitor.is_measuring(): set_process(false)
 func _notification(what: int) -> void:
 	if monitor == null: return
 	if what == NOTIFICATION_APPLICATION_PAUSED: monitor.pause("host:application")

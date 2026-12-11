@@ -8,6 +8,7 @@ function fixture(extra: Partial<PerformanceCollectorOptions> = {}) {
   let now = 100;
   const collector = new PerformanceCollector({
     enabled: true, sampleRate: 1, sessionId: "session", monitoringId: "monitor", buildId: "build",
+    firstWindowMs: 30000, windowMs: 60000, maxWindows: 20, maxFaults: 4, emitPartialWindows: true,
     frameSource: "engine", now: () => now, wallNow: () => 1_800_000_000_000 + now, ...extra,
   });
   return { collector, time(value: number) { now = value; }, frame(value: number) { now = value; return collector.frame(value); } };

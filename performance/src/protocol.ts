@@ -15,7 +15,7 @@ export type FrameSource = "engine" | "raf" | "display" | "none";
 export type WindowCloseReason = "interval" | "manual" | "scene" | "pause" | "dispose" | "budget_exhausted";
 
 export interface PerformanceEvent {
-  /** Stable across sink retries. A transport should preserve this as its idempotency key. */
+  /** Stable across sink retries. The existing tracker owns HTTP event IDs; monitoring_id + sequence correlates this record. */
   readonly id: string;
   readonly type: PerformanceEventType;
   readonly sessionId: string;

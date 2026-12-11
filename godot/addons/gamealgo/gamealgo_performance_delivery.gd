@@ -1,92 +1,94 @@
 extends Node
-## Explicit HTTP delivery node. Configure once per identity; feed accept() as sink.
-var _request: HTTPRequest
-var _queue: Array = []
-var _batch: Array = []
-var _identity: Dictionary = {}
-var _session := ""
-var _endpoint := ""
-var _key := ""
-var _busy := false
+## Optional bridge into a public tracker Callable. No HTTPRequest or separate network sender.
+static var _budget_mutex := Mutex.new()
+var _options: Dictionary = {}
+var _queue: Array[Dictionary] = []
 var _closed := true
-var _next := 0.0
-var _failures := 0
-var delivered := 0
+var _busy := false
+var accepted_by_tracker := 0
 var dropped := 0
+var _file := ""
 
 func _init() -> void: set_process(false)
-
 func configure(options: Dictionary) -> bool:
 	dispose()
-	for key in ["userId","contextId","sessionId","platform","gameKey"]:
-		if not options.get(key) is String or options[key].is_empty() or options[key].length() > 256:
-			push_error("Invalid performance identity"); return false
-	var base: String = options.get("baseUrl", "")
-	var valid := RegEx.new(); valid.compile("^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[^?#@\\s]*)?$")
-	var local := RegEx.new(); local.compile("^http://(127\\.0\\.0\\.1|localhost)(:[0-9]+)?(/[^?#@\\s]*)?$")
-	if valid.search(base) == null and not (options.get("allowLocalHttp", false) and local.search(base) != null):
-		push_error("Performance endpoint requires HTTPS"); return false
-	_identity = {"version":1,"userId":options.userId,"contextId":options.contextId,"platform":options.platform}
-	_session = options.sessionId; _key = options.gameKey; _endpoint = base.trim_suffix("/") + "/v1/performance/batch"
-	_request = HTTPRequest.new(); _request.timeout = 10; _request.body_size_limit = 16384; _request.max_redirects = 0
-	add_child(_request); _request.request_completed.connect(_completed)
-	_closed = false; _next = 0; _failures = 0; set_process(true)
-	return true
+	for key in ["scope","sessionId"]:
+		if not options.get(key) is String or options[key].is_empty() or options[key].length() > 256: return false
+	if not options.get("track") is Callable or not options.get("isCurrentIdentity") is Callable: return false
+	var directory := str(options.get("directory","user://gamepropel-perf-budget"))
+	if DirAccess.make_dir_recursive_absolute(directory) != OK: return false
+	_file = directory.path_join(options.scope.sha256_text()+".json")
+	_options = options.duplicate(); _closed = false; set_process(true); return true
 
 func accept(event: Dictionary) -> String:
-	if _closed: return "drop"
-	var json := JSON.stringify(event)
-	if event.get("sessionId") != _session or json.to_utf8_buffer().size() > 4096: dropped += 1; return "drop"
+	if _closed or event.get("sessionId") != _options.sessionId: return "drop"
 	for old in _queue:
-		if old.id == event.id: return "accepted" if old.json == json else "drop"
-	_prune()
+		if old.id == event.id: return "accepted"
 	if _queue.size() >= 64: return "retry"
-	_queue.append({"id":event.id,"json":json,"time":Time.get_ticks_msec(),"attempts":0})
-	return "accepted"
-
-func _prune() -> void:
-	if _busy: return
-	for i in range(_queue.size()-1,-1,-1):
-		if Time.get_ticks_msec()-_queue[i].time >= 86400000 or _queue[i].attempts >= 8: _queue.remove_at(i); dropped += 1
+	_queue.append(event.duplicate(true)); return "accepted"
 
 func _process(_delta: float) -> void: flush()
 func flush() -> void:
-	if _closed or _busy or Time.get_ticks_msec() < _next: return
-	_prune()
-	if _queue.is_empty(): return
-	_batch = _queue.slice(0,16); var events: Array = []
-	for item in _batch: item.attempts += 1; events.append(JSON.parse_string(item.json))
-	var body := _identity.duplicate(); body.events = events; _busy = true
-	var error := _request.request(_endpoint, PackedStringArray(["Content-Type: application/json","X-GameAlgo-Key: " + _key]), HTTPClient.METHOD_POST, JSON.stringify(body))
-	if error != OK: _completed(HTTPRequest.RESULT_CANT_CONNECT,0,PackedStringArray(),PackedByteArray())
+	if _closed or _busy: return
+	_busy = true
+	for i in 16:
+		if _closed or _queue.is_empty(): break
+		var event: Dictionary = _queue.pop_front()
+		var ok := false
+		if _options.isCurrentIdentity.call():
+			_budget_mutex.lock()
+			var reserved := _reserve(event)
+			_budget_mutex.unlock()
+			if reserved and not _closed and _options.isCurrentIdentity.call(): ok = _options.track.call(event.type,event.payload) == true
+		if ok: accepted_by_tracker += 1
+		else: dropped += 1
+	_busy = false
 
-func _completed(result: int, status: int, headers: PackedStringArray, body: PackedByteArray) -> void:
-	if _closed or not _busy: return
-	var ack: Variant = JSON.parse_string(body.get_string_from_utf8())
-	var valid: bool = result == HTTPRequest.RESULT_SUCCESS and status >= 200 and status < 300 and ack is Dictionary and ack.get("version") == 1 and ack.get("results") is Array and ack.results.size() == _batch.size()
-	var ids: Dictionary = {}; var results: Dictionary = {}
-	for item in _batch: ids[item.id] = true
-	if valid:
-		for row in ack.results:
-			if not row is Dictionary or not ids.has(row.get("id")) or results.has(row.get("id")) or not row.get("status") in ["stored","duplicate","dropped"]: valid = false; break
-			results[row.id] = row.status
-	var terminal := status >= 400 and status < 500 and not status in [408,425,429]
-	if valid or terminal:
-		for i in range(_queue.size()-1,-1,-1):
-			if ids.has(_queue[i].id): _queue.remove_at(i)
-		for id in ids:
-			if valid and results[id] != "dropped": delivered += 1
-			else: dropped += 1
-		_failures = 0; _next = Time.get_ticks_msec() + 5000
+func _reserve(event: Dictionary) -> bool:
+	var clock: Variant = _options.get("now")
+	var now_ms := float(clock.call()) if clock is Callable else Time.get_unix_time_from_system()*1000
+	var day := Time.get_datetime_string_from_unix_time(int(now_ms/1000)).substr(0,10)
+	var state: Dictionary = {"day":day,"diagnostics":0,"errors":0,"minute":0,"minuteErrors":0,"types":{},"keys":[]}
+	if FileAccess.file_exists(_file):
+		var input := FileAccess.open(_file,FileAccess.READ)
+		if input == null or input.get_length() > 16384: return false
+		var value: Variant = JSON.parse_string(input.get_as_text()); input.close()
+		if not value is Dictionary or not value.get("day") is String: return false
+		if value.day > day: return false
+		if value.day == day: state = value
+	if not state.get("keys") is Array or state["keys"].size() > 64 or not state.get("types") is Dictionary: return false
+	for key in ["diagnostics","errors","minuteErrors","minute"]:
+		if not (state.get(key) is float or state.get(key) is int) or state[key] < 0: return false
+	var p: Dictionary = event.payload; var kind := str(p.get("fault_kind",""))
+	var error: bool = event.type == "_sdk_perf_fault" and kind in ["error","unhandledrejection"]
+	var type: String = "error" if error else "render" if event.type == "_sdk_perf_fault" else event.type
+	var signature := ""
+	if error: signature = "error:"+kind+":"+str(p.get("fingerprint",""))
+	elif type == "_sdk_perf_window": signature = "window"
+	elif type == "_sdk_perf_loading": signature = "loading:"+str(p.get("build_id",""))+":"+str(p.get("loading_name",""))
+	elif type == "render": signature = "render:"+str(p.get("build_id",""))+":"+kind
+	else: signature = "env:"+JSON.stringify([p.get("build_id"),p.get("render_backend"),p.get("gl_version"),p.get("gpu_renderer"),p.get("antialias"),p.get("render_resolution")])
+	var key := signature.sha256_text()
+	if key in state["keys"]: return false
+	var minute := int(now_ms/60000)
+	if minute > state.minute: state.minute = minute; state.minuteErrors = 0
+	if error:
+		if state.errors >= 20 or state.minuteErrors >= 3: return false
+		state.errors += 1; state.minuteErrors += 1
 	else:
-		var retry := 0.0
-		for header in headers:
-			if header.to_lower().begins_with("retry-after:"): retry = clampf(float(header.substr(12))*1000,0,300000)
-		_failures += 1; _next = Time.get_ticks_msec() + maxf(retry,minf(60000,1000*pow(2,mini(_failures-1,6)))*randf_range(.8,1.2))
-	_busy = false; _batch = []
+		if not type in ["_sdk_perf_environment","_sdk_perf_window","_sdk_perf_loading","render"]: return false
+		var used := int(state.types.get(type,0))
+		if used < 0 or state.diagnostics >= 24 or used >= (1 if type == "_sdk_perf_window" else 4): return false
+		state.diagnostics += 1; state.types[type] = used+1
+	state["keys"].append(key)
+	var output := FileAccess.open(_file+".tmp",FileAccess.WRITE)
+	if output == null: return false
+	output.store_string(JSON.stringify(state)); output.flush()
+	var status := output.get_error(); output.close()
+	if status != OK: return false
+	return DirAccess.rename_absolute(_file+".tmp",_file) == OK
 
 func pending_count() -> int: return _queue.size()
 func dispose() -> void:
-	_closed = true; set_process(false); dropped += _queue.size(); _queue = []; _batch = []; _busy = false
-	if is_instance_valid(_request): _request.cancel_request(); _request.queue_free(); _request = null
+	_closed = true; set_process(false); dropped += _queue.size(); _queue.clear()
 func _exit_tree() -> void: dispose()

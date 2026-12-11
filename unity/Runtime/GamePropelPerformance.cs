@@ -14,13 +14,15 @@ namespace GamePropel
         public enum Admission { Accepted, Retry, Drop }
         public sealed class Options
         {
-            public bool Enabled;
-            public double SampleRate = .1, TargetFps, FirstWindowMs = 30000, WindowMs = 60000;
+            public bool Enabled, EmitPartialWindows;
+            public double SampleRate = .1, FaultSampleRate=1, TargetFps, FirstWindowMs = 300000, WindowMs = 300000;
             public double? BootStartMs;
-            public int MaxWindows = 20, MaxFaults = 4, MaxLoadings = 4;
-            public string SessionId, BuildId, MonitoringId = Guid.NewGuid().ToString(), Scene = "unknown", FrameSource = "engine", PolicyVersion = "local-v1", SampleKey;
+            public int MaxWindows = 1, MaxFaults = 20, MaxLoadings = 4;
+            public string SessionId, BuildId, MonitoringId = Guid.NewGuid().ToString(), Scene = "unknown", FrameSource = "engine", PolicyVersion = "local-v2", SampleKey;
             public Func<double> Now = () => Stopwatch.GetTimestamp() * 1000.0 / Stopwatch.Frequency;
             public Func<Event, Admission> Sink;
+            public Func<IDictionary<string,object>> Context, Snapshot;
+            public Func<double> WallNow=()=>DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         }
         public sealed class Event
         {
@@ -35,7 +37,8 @@ namespace GamePropel
         }
         private static readonly double[] Bounds = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,25,34,50,75,100,150,250,500,1000,2000,5000,double.PositiveInfinity};
         private readonly Options o;
-        private readonly bool sampled;
+        private readonly bool sampled, faultsSampled;
+        private bool mixedScenes;private int minuteFaults,renderFaults,losses,restores;private double faultMinute=-1;private readonly List<string> breadcrumbs=new List<string>();
         private readonly double startedAt;
         private readonly long[] bins = new long[32];
         private readonly HashSet<string> pauses = new HashSet<string>();
@@ -55,18 +58,22 @@ namespace GamePropel
             o = new Options {
                 SessionId = Required(input.SessionId), MonitoringId = Required(input.MonitoringId), BuildId = Required(input.BuildId),
                 SampleRate = Finite(input.SampleRate) ? Math.Max(0, Math.Min(1, input.SampleRate)) : 0,
+                FaultSampleRate=Finite(input.FaultSampleRate)?Math.Max(0,Math.Min(1,input.FaultSampleRate)):0, EmitPartialWindows=input.EmitPartialWindows, Context=input.Context,Snapshot=input.Snapshot,WallNow=input.WallNow,
                 TargetFps = Finite(input.TargetFps) && input.TargetFps > 0 ? input.TargetFps : 0,
                 FrameSource = input.FrameSource == "display" ? "display" : "engine", PolicyVersion = Text(input.PolicyVersion, 64),
-                FirstWindowMs = Duration(input.FirstWindowMs, 30000), WindowMs = Duration(input.WindowMs, 60000),
-                MaxWindows = Math.Max(1, Math.Min(20, input.MaxWindows)), MaxFaults = Math.Max(0, Math.Min(4, input.MaxFaults)), MaxLoadings = Math.Max(0, Math.Min(4, input.MaxLoadings)),
+                FirstWindowMs = Duration(input.FirstWindowMs, 300000), WindowMs = Duration(input.WindowMs, 300000),
+                MaxWindows = Math.Max(1, Math.Min(20, input.MaxWindows)), MaxFaults = Math.Max(0, Math.Min(20, input.MaxFaults)), MaxLoadings = Math.Max(0, Math.Min(4, input.MaxLoadings)),
                 Now = input.Now, Sink = input.Sink, BootStartMs = input.BootStartMs
             };
             scene = Text(input.Scene, 64); startedAt = o.Now();
             sampled = input.Enabled && Hash(input.SampleKey ?? o.SessionId) / 4294967296.0 < o.SampleRate;
+            faultsSampled=input.Enabled && Hash(input.SampleKey??o.SessionId)/4294967296.0<o.FaultSampleRate;
             if (sampled) Emit("_sdk_perf_environment", Map("platform", "unity", "long_tasks_supported", false));
         }
-        public bool IsActive => sampled && !disposed && !exhausted;
-        public bool IsCollecting => IsActive && pauses.Count == 0 && !pauseLimitReached;
+        public bool IsActive => !disposed && (IsMeasuring||faultsSampled);
+        public bool IsMeasuring => sampled && !disposed && !exhausted;
+        public bool FaultsActive => faultsSampled && !disposed;
+        public bool IsCollecting => IsMeasuring && pauses.Count == 0 && !pauseLimitReached;
         public bool PauseLimitReached => pauseLimitReached;
         public bool BudgetExhausted => exhausted;
         public string FrameSource => o.FrameSource;
@@ -89,7 +96,7 @@ namespace GamePropel
             bins[low]++;
             if (totalMs >= (windows == 0 ? o.FirstWindowMs : o.WindowMs)) { CloseWindow("interval"); Transfer(); }
         }
-        public void SetScene(string value) { string next = Text(value, 64); if (IsActive && scene != next) { CloseWindow("scene"); scene = next; } }
+        public void SetScene(string value) { string next = Text(value, 64); if (IsActive && scene != next) { CloseWindow("scene");if(count>0)mixedScenes=true;previous=double.NaN;scene = next;Breadcrumb("scene:"+next); } }
         public void Pause(string reason)
         {
             string key = Text(reason, 64);
@@ -100,12 +107,12 @@ namespace GamePropel
         public void Resume(string reason) { if (pauses.Remove(Text(reason, 64)) && pauses.Count == 0) previous = double.NaN; }
         public void MarkReady()
         {
-            if (!IsActive || ready) return; ready = true;
+            if (!sampled || disposed || ready) return; ready = true;
             bool valid = o.BootStartMs.HasValue && Finite(o.BootStartMs.Value) && o.BootStartMs >= 0 && o.BootStartMs <= startedAt;
             Loading("startup", valid ? o.BootStartMs.Value : startedAt, 0, valid ? "boot_to_ready" : "monitor_to_ready");
         }
-        public void StartLoading(string name) { string key = Text(name, 64); if (IsActive && loadings.Count < 4 && !loadings.ContainsKey(key)) loadings[key] = new[] { o.Now(), pauseEpoch }; }
-        public void EndLoading(string name) { string key = Text(name, 64); if (!loadings.TryGetValue(key, out var value)) return; loadings.Remove(key); if (IsActive) Loading(key, value[0], (int)value[1], "explicit_span"); }
+        public void StartLoading(string name) { string key = Text(name, 64); if (sampled && !disposed && loadings.Count < 4 && !loadings.ContainsKey(key)) loadings[key] = new[] { o.Now(), pauseEpoch }; }
+        public void EndLoading(string name) { string key = Text(name, 64); if (!loadings.TryGetValue(key, out var value)) return; loadings.Remove(key); if (sampled && !disposed) Loading(key, value[0], (int)value[1], "explicit_span"); }
         private void Loading(string name, double start, int epoch, string scope)
         {
             double elapsed = o.Now() - start;
@@ -114,19 +121,19 @@ namespace GamePropel
         }
         public void ReportError(string name, string message, string stack = "")
         {
-            if (!IsCollecting) return; errors++;
+            if(!FaultsActive)return;if(IsCollecting)errors++;
             string n = Scrub(name, 80), m = Scrub(message, 300), s = Scrub(stack, 1200), key = Hash("error|" + n + "|" + m + "|" + s).ToString("x", CultureInfo.InvariantCulture);
             if (!faults.TryGetValue(key, out var fault)) {
-                if (faults.Count >= 8) { suppressed++; return; }
+                if (faults.Count >= 20) { suppressed++; return; }
                 fault = new Fault { Key = key, Name = n, Message = m, Stack = s }; faults[key] = fault; faultOrder.Add(key);
             }
             fault.Count++; fault.Pending++; if (fault.Count == 1) EmitFault(fault);
         }
         private void EmitFault(Fault f)
         {
-            if (f.Pending == 0) return;
+            if (f.Pending == 0) return;double minute=Math.Floor(o.WallNow()/60000);if(minute!=faultMinute){faultMinute=minute;minuteFaults=0;}if(minuteFaults>=3)return;
             if (faultEvents >= o.MaxFaults) { suppressed += f.Pending; f.Pending = 0; return; }
-            faultEvents++; Emit("_sdk_perf_fault", Map("fault_kind", "error", "fingerprint", f.Key, "error_name", f.Name, "error_message", f.Message, "error_stack", f.Stack, "count_delta", f.Pending)); f.Pending = 0;
+            faultEvents++;minuteFaults++; Emit("_sdk_perf_fault", Map("breadcrumbs",string.Join(" | ",breadcrumbs),"fault_kind", "error", "fingerprint", f.Key, "error_name", f.Name, "error_message", f.Message, "error_stack", f.Stack, "count_delta", f.Pending)); f.Pending = 0;
         }
         public void Flush() { CloseWindow("manual"); Transfer(); }
         public void Dispose() { if (disposed) return; CloseWindow("dispose"); disposed = true; pauses.Clear(); faults.Clear(); faultOrder.Clear(); loadings.Clear(); Transfer(); }
@@ -134,18 +141,20 @@ namespace GamePropel
         {
             if (!IsActive) return;
             foreach (var key in faultOrder) EmitFault(faults[key]);
+            if(!IsMeasuring)return;
+            if(reason!="interval"&&!o.EmitPartialWindows){if(reason!="manual")previous=double.NaN;return;}
             if (count > 0 || errors > 0 || suppressed > 0) {
                 windows++; exhausted = windows >= o.MaxWindows;
                 var p = Map("window_seq", windows, "observed_ms", totalMs, "interval_count", count, "interval_sum_ms", totalMs, "interval_max_ms", maxMs,
-                    "fps_mean", totalMs > 0 ? (object)(1000 * count / totalMs) : null, "over_50ms_count", over50, "over_100ms_count", over100, "over_250ms_count", over250,
+                    "fps_mean", totalMs > 0 && Finite(1000*count/totalMs) ? (object)(1000 * count / totalMs) : null, "over_50ms_count", over50, "over_100ms_count", over100, "over_250ms_count", over250,
                     "unclassified_large_gap_count", gaps, "invalid_interval_count", invalid, "histogram_version", 1, "close_reason", exhausted ? "budget_exhausted" : reason,
-                    "partial", reason != "interval", "runtime_error_count", errors, "suppressed_fault_count", suppressed, "runtime_errors_available", runtimeErrorsAvailable,
+                    "partial", reason != "interval","mixed_scenes",mixedScenes, "runtime_error_count", errors, "suppressed_fault_count", suppressed, "runtime_errors_available", runtimeErrorsAvailable,
                     "long_tasks_available", false, "long_task_count", 0, "long_task_sum_ms", 0, "long_task_max_ms", 0, "unattributed_long_task_count", 0);
                 for (int i = 0; i < bins.Length; i++) p["hist_" + i.ToString("D2", CultureInfo.InvariantCulture)] = bins[i];
                 Emit("_sdk_perf_window", p);
             }
             if (exhausted || (reason != "interval" && reason != "manual")) previous = double.NaN;
-            Array.Clear(bins, 0, bins.Length); count = over50 = over100 = over250 = gaps = invalid = errors = suppressed = 0; totalMs = maxMs = 0;
+            mixedScenes=false; Array.Clear(bins, 0, bins.Length); count = over50 = over100 = over250 = gaps = invalid = errors = suppressed = 0; totalMs = maxMs = 0;
         }
         private void Transfer()
         {
@@ -157,16 +166,30 @@ namespace GamePropel
         private void Emit(string type, Dictionary<string, object> fields)
         {
             int seq = ++sequence;
+            var extra=new Dictionary<string,object>();AddContext(extra,o.Snapshot,"");AddContext(extra,o.Context,"ctx_");foreach(var pair in fields)extra[pair.Key]=pair.Value;fields=extra;
             foreach (var pair in Map("schema_version", 1, "policy_version", o.PolicyVersion, "monitoring_id", o.MonitoringId, "sequence", seq, "build_id", o.BuildId,
-                "sample_rate", o.SampleRate, "frame_source", o.FrameSource, "scene", scene, "target_fps", o.TargetFps > 0 ? (object)o.TargetFps : null)) fields[pair.Key] = pair.Value;
+                "sample_rate",type=="_sdk_perf_fault"?o.FaultSampleRate:o.SampleRate,"fault_sample_rate",o.FaultSampleRate,"uptime_seconds",Math.Max(0,Math.Floor((o.Now()-startedAt)/1000)), "frame_source", o.FrameSource, "scene", scene, "target_fps", o.TargetFps > 0 ? (object)o.TargetFps : null)) fields[pair.Key] = pair.Value;
             var e = new Event(o.MonitoringId + ":" + seq, type, o.SessionId, fields);
-            foreach (string key in new[] { "error_stack", "error_message" }) {
+            foreach (string key in new List<string>(fields.Keys)) {
                 while (Encoding.UTF8.GetByteCount(e.ToJson()) > 4096 && fields.TryGetValue(key, out var value) && value is string s && s.Length > 0) {
                     fields[key] = Text(s, s.Length / 2); e = new Event(e.Id, type, o.SessionId, fields);
                 }
             }
             if (Encoding.UTF8.GetByteCount(e.ToJson()) > 4096) return;
             if (queue.Count == 32) queue.RemoveAt(0); queue.Add(e);
+        }
+        public void Breadcrumb(string label){if(!IsActive)return;breadcrumbs.Add(Scrub(label,64));if(breadcrumbs.Count>8)breadcrumbs.RemoveAt(0);}
+        public void ReportRenderFault(string kind,double elapsedMs=double.NaN){
+            if(!FaultsActive||Array.IndexOf(new[]{"webgl_context_lost","webgl_context_restored","renderer_ready","restore_timeout","restore_failed"},kind)<0)return;
+            if(kind=="webgl_context_lost")losses++;if(kind=="webgl_context_restored")restores++;if(renderFaults>=4){suppressed++;return;}renderFaults++;
+            Emit("_sdk_perf_fault",Map("fault_kind",kind,"duration_ms",Finite(elapsedMs)&&elapsedMs>=0?(object)elapsedMs:null,"count_delta",1,"context_loss_count",losses,"context_restore_count",restores));Transfer();
+        }
+        private static void AddContext(Dictionary<string,object> output,Func<IDictionary<string,object>> provider,string prefix){
+            if(provider==null)return;try{int n=0;foreach(var e in provider()){
+                if(n++>=16)break;if(!Regex.IsMatch(e.Key,"^[a-z][a-z0-9_]{0,39}$"))continue;object v=e.Value;
+                if(v is string)v=Scrub((string)v,160);else if(!(v==null||v is bool||v is int||v is long||v is double&&Finite((double)v)||v is float&&Finite((float)v)))continue;
+                output[prefix+e.Key]=v;
+            }}catch{}
         }
         public static uint Hash(string value) { uint h = 2166136261; foreach (char c in value) h = unchecked((h ^ c) * 16777619); return h; }
         private static bool Finite(double n) => !double.IsNaN(n) && !double.IsInfinity(n);

@@ -20,6 +20,7 @@ import java.util.concurrent.TimeUnit;
 
 public final class GameAlgoEventTracker implements AutoCloseable {
     private static final Set<String> STANDARD_EVENT_TYPES = new HashSet<>(Arrays.asList(
+            "_sdk_perf_environment", "_sdk_perf_window", "_sdk_perf_loading", "_sdk_perf_fault",
             "session_end", "level_start", "level_end", "ad_view", "purchase", "milestone"));
 
     private static final class CustomCountBucket {
@@ -456,6 +457,12 @@ public final class GameAlgoEventTracker implements AutoCloseable {
 
     public boolean track(String eventType, Map<String, Object> payload) {
         return trackInternal(eventType, payload);
+    }
+
+    /** Admit only while the collector still owns the current SDK identity. */
+    public synchronized boolean trackForIdentity(String expectedUserId, String expectedSessionId, String eventType, Map<String,Object> payload) {
+        if (!java.util.Objects.equals(userId,expectedUserId) || !java.util.Objects.equals(sessionId,expectedSessionId)) return false;
+        return trackInternal(eventType,payload);
     }
 
     private boolean trackInternal(String eventType, Map<String, Object> payload) {

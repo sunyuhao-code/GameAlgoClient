@@ -13,13 +13,17 @@ public final class NativeHarness {
             Map<String,Object> item=(Map<String,Object>)raw, input=(Map<String,Object>)item.get("options");
             final double[] now={0}; GameAlgoPerformance.Options o=new GameAlgoPerformance.Options();
             o.enabled=!Boolean.FALSE.equals(input.get("enabled"));o.sampleRate=num(input,"sampleRate",1);o.sessionId="session";o.monitoringId=(String)item.get("name");o.buildId="fixture";o.now=()->now[0];
-            o.firstWindowMs=num(input,"firstWindowMs",30000);o.windowMs=num(input,"windowMs",60000);o.maxWindows=(int)num(input,"maxWindows",20);o.maxFaults=(int)num(input,"maxFaults",4);o.sampleKey=(String)input.get("sampleKey");
+            o.wallNow=()->(long)now[0];o.faultSampleRate=num(input,"faultSampleRate",1);o.emitPartialWindows=Boolean.TRUE.equals(input.get("emitPartialWindows"));
+            o.firstWindowMs=num(input,"firstWindowMs",300000);o.windowMs=num(input,"windowMs",300000);o.maxWindows=(int)num(input,"maxWindows",1);o.maxFaults=(int)num(input,"maxFaults",20);o.sampleKey=(String)input.get("sampleKey");
+            o.context=()->(Map<String,Object>)item.get("context");o.snapshot=()->(Map<String,Object>)item.get("snapshot");
             GameAlgoPerformance p=new GameAlgoPerformance(o);
             for(Object operation:(List<Object>)item.get("ops")) {
                 List<Object> op=(List<Object>)operation;String kind=(String)op.get(0);
                 switch(kind) {
                     case "frame":now[0]=((Number)op.get(1)).doubleValue();p.frame(now[0]);break;
                     case "frames":for(int i=0;i<=((Number)op.get(1)).intValue();i++){now[0]=i*((Number)op.get(2)).doubleValue();p.frame(now[0]);}break;
+                    case "breadcrumb":p.breadcrumb((String)op.get(1));break;
+                    case "render":p.reportRenderFault((String)op.get(1),((Number)op.get(2)).doubleValue());break;
                     case "invalid":p.frame(Double.NaN);break;
                     case "clock":now[0]=((Number)op.get(1)).doubleValue();break;
                     case "scene":p.setScene((String)op.get(1));break;

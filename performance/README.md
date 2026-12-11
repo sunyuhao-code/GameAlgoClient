@@ -21,43 +21,38 @@ state, quotas, queues and transport are unchanged. No monitor starts automatical
 | iOS | `GameAlgoPerformance`; optional `GameAlgoPerformanceDisplayLink` | Swift contracts, existing SDK tests, UIKit branch compile against iOS SDK |
 | REST/headless | `rest-api/src/performance.ts`; `createManualPerformanceMonitor`, `frameSource: "none"` | No-frame and stalled-sink tests, ES2022-only types |
 
-See [integration examples](INTEGRATION.md), [optional HTTP delivery](DELIVERY.md),
+See [integration examples](INTEGRATION.md), [budgeted tracker bridge](DELIVERY.md),
 [H5 semantics](../taptap-h5/PERFORMANCE.md) and [validation evidence](VALIDATION.md).
 Native/Godot mobile collector lifecycle has been checked in simulators; real-device
 overhead remains unverified. Native collectors are separate implementations, not TS runtimes.
 
 ## Resource and delivery boundaries
 
-- Default disabled; when explicitly enabled the default session sample rate is 10%.
-- 32 frame histogram buckets; 30-second first window, then 60 seconds of observed
-  frame intervals; at most 20 windows, 4 fault records and 4 loading records.
-- At most 32 in-memory events, 4096 UTF-8 bytes each including the envelope;
-  8 error fingerprints, 4 active loading spans and 16 distinct pause reasons.
-- Pause reasons are idempotent. If more than 16 reasons overlap, collection stays
-  paused until a new monitor is created, with a pause-limit status flag. This
-  prevents an untracked pause from accidentally resuming collection.
-- Sink is optional. Omit it for local inspection. `accepted` transfers ownership
-  to the sink, `retry` retains the record/ID, `drop` removes it. No native collector
-  implements networking, persistence, retry timers or a cross-session delivery queue.
-  The separately imported [delivery module](DELIVERY.md) supplies an independent
-  64-event sender with HTTP batching/retry; ordinary SDK and collector imports
-  still do not include or start it.
-- Browser sinks are async and timeout-aware; a timed-out but unsettled call blocks
-  further sink calls. Manual TS sinks can be async, also only one at a time; manual
-  `flush`/`dispose` return synchronously. Both TS adapters discard records older
-  than 24 hours when transferring. Native sinks are synchronous **admission callbacks**:
-  only enqueue/copy into a bounded application-owned queue and return immediately.
-  Native collectors do not implement a TTL; delivery expiry belongs to that sink.
-- Native window serialization occurs at window closure, including a due frame.
-  Browser/manual TS window closure is deferred. Do not do HTTP or blocking disk I/O
-  inside any sink or call the collector from multiple threads.
-- Every collector belongs to one session and identity. Recreate it on session/user
-  changes; monitoring IDs must be unique per instance. Keep IDs ASCII for consistent
-  length limits across ports (Lua applies byte limits).
-- Capture capabilities differ. H5 can observe JS errors, Long Tasks and WebGL;
-  miniapps capture supported paired on/off error callbacks; Unity's optional component
-  subscribes to error/exception/assert logs. Other native ports expose explicit error
-  reporting only. Unsupported capture is marked unavailable, not a measured zero.
+- Disabled by default. Explicit enablement uses 10% measurement sampling and
+  independent 100% fault sampling. One complete 5-minute sample by default;
+  short sessions and lifecycle boundaries do not produce partial samples.
+- 32 histogram buckets, 32 records of at most 4096 UTF-8 bytes, 20 error
+  fingerprints, 8 breadcrumbs, 4 loading spans and 16 pause reasons.
+- Frame measurement stops after its window; fault observation continues until
+  disposal. Runtime details have a 20-record / 3-per-minute local cap; render
+  faults have a separate four-record cap. Context/snapshots run on emission.
+- The optional [tracker bridge](DELIVERY.md) enforces a persistent game/user/day
+  budget across sessions: environment 4, window 1, loading 4, render 4,
+  errors 20 (3/minute), total at most 33 admissions/day. Failed persistence
+  rejects admission; there is no implicit process-only fallback.
+- The existing SDK queue owns `/v1/events/batch`, retries and ACK handling.
+  No new request or ACK format. Collector and bridge import no legacy client;
+  public callbacks connect them. Admission does not prove server storage.
+- Ordinary SDK/server quotas and registration still apply. Server standard-event
+  classification is pending. This implementation changes no server production files.
+- Keep collectors on one thread. Native bridges use bounded memory admission
+  buffers; Java/Swift defer disk I/O to workers/tasks. The existing tracker owns
+  delivery after admission. Native pending buffers can be lost on process death.
+- Recreate collector/bridge on identity changes. Keep the budget scope stable
+  across sessions/builds and capture the original identity in the tracker callback.
+- H5 observes browser errors, Long Tasks, GPU/optional heap and WebGL recovery
+  stages. Other engines inject snapshots/context and recovery hooks. SDKs do not
+  rebuild engine resources or show recovery UI. Unsupported metrics are unavailable.
 
 ## V1 contract
 
@@ -88,21 +83,18 @@ Global quantiles require merging histogram counts using the same histogram versi
 report the containing bucket/range, not false precision. The overflow bucket has
 no finite upper bound. Do not average per-window FPS or per-window/daily percentiles.
 
-Error detail counts are deltas; repeating fingerprints do not lose occurrence
-counts. Fault details have a separate cap from window error counters. Error fields
+Local error detail counts are deltas; daily bridge dedup suppresses later deltas
+for the same fingerprint. Fault details are not an exact daily occurrence counter. Fault details have a separate cap from window error counters. Error fields
 are scrubbed/truncated and each serialized event stays within 4096 bytes. An
 unsupported observer is missing data rather than a measured zero. Performance
 records do not establish crash-free sessions or detect process termination/OOM.
 
 ## Production rollout gates
 
-The optional sender and corresponding server module now implement isolated
-delivery, validated schemas, committed idempotent receipts, separate daily budgets,
-7-day storage and weighted histogram-aware query APIs. They are not deployed or
-enabled by this change. Complete server provisioning, game integration and request
-domain configuration before rollout. Dynamic remote sampling/kill-switch wiring,
-dashboard presentation, device networking/overhead checks and 1%/5%/10% rollout
-remain deployment work. See [delivery semantics and limits](DELIVERY.md).
+Server standard-event registration/classification and dashboard queries are
+separate work. This change does not enable collection or upload automatically.
+Dynamic policy wiring, mobile networking/overhead and staged rollout remain
+integration work. See [delivery semantics and limits](DELIVERY.md).
 
 Adapters use the same fixtures before cross-platform comparison is enabled.
 Keep startup scopes and target frame rates separate, and
@@ -114,6 +106,8 @@ state when the window budget only covers the beginning of a session.
 npm run check:core                  # existing JS/REST suites, types, all installed packages, adapter tests
 npm run check:performance:e2e       # local browser behavior
 npm run check:performance:stress    # local 120-second soak plus synthetic load/lifecycle/failure scenarios
+npm run check:performance:budget:browser # shared IDB budgets, reload, error storm
+npm run check:performance:delivery:native # native persistent admission budgets
 npm run check:performance:native    # Java, Swift, C#, Lua, Godot shared scenarios
 npm run check:performance:native -- java swift  # select available toolchains, never silently skip
 ```

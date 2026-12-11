@@ -50,7 +50,7 @@ export class FrameAccumulator {
       interval_count: this.count,
       interval_sum_ms: this.totalMs,
       interval_max_ms: this.maxMs,
-      fps_mean: this.totalMs > 0 ? 1000 * this.count / this.totalMs : null,
+      fps_mean: this.totalMs > 0 && Number.isFinite(1000 * this.count / this.totalMs) ? 1000 * this.count / this.totalMs : null,
       over_50ms_count: this.over50,
       over_100ms_count: this.over100,
       over_250ms_count: this.over250,

@@ -1,16 +1,26 @@
 extends SceneTree
 const Delivery = preload("res://addons/gamealgo/gamealgo_performance_delivery.gd")
-const Collector = preload("res://addons/gamealgo/gamealgo_performance.gd")
-func _initialize() -> void: call_deferred("run")
-func run() -> void:
-	var q := Delivery.new(); root.add_child(q)
-	if not q.configure({"baseUrl":OS.get_cmdline_user_args()[0],"gameKey":"ga_live_performance_e2e","userId":"user","contextId":"context","sessionId":"godot","platform":"android","allowLocalHttp":true}):
-		quit(1);return
-	var p := Collector.new({"enabled":true,"sampleRate":1,"sessionId":"godot","monitoringId":"godot","buildId":"perf-e2e-godot","sink":q.accept})
-	p.mark_ready();p.frame(0);p.frame(16);p.flush()
-	for i in 150:
-		if q.pending_count() == 0: break
-		await create_timer(.1).timeout
-	if q.pending_count() != 0 or q.delivered != 3 or q.dropped != 0:
-		push_error("Godot delivery failed: %d / %d / %d" % [q.pending_count(),q.delivered,q.dropped]);quit(1);return
-	q.dispose();q.free();print("GODOT_DELIVERY_PASS");quit()
+var now := 1800000000000.0
+var seen := 0
+var seq := 0
+func event(type: String, session: String, build: String, kind := "") -> Dictionary:
+ seq += 1
+ return {"id":"e:%d"%seq,"type":type,"sessionId":session,"occurredAt":"2026-12-11T00:00:00Z","payload":{"build_id":build,"loading_name":build,"fault_kind":kind,"fingerprint":build}}
+func _initialize() -> void:
+ var directory := OS.get_cache_dir().path_join("perf-admission-%d"%Time.get_ticks_usec())
+ for i in 40:
+  now = 1800000000000.0+floori(i/3.0)*60000
+  var session := "s%d"%i;var build := "b%d"%i
+  var q := Delivery.new()
+  assert(q.configure({"directory":directory,"scope":"g/u","sessionId":session,"now":func():return now,"isCurrentIdentity":func():return true,"track":func(_t,_p):seen+=1;return true}))
+  for e in [event("_sdk_perf_environment",session,build),event("_sdk_perf_window",session,build),event("_sdk_perf_loading",session,build),event("_sdk_perf_fault",session,build,"webgl_context_lost"),event("_sdk_perf_fault",session,build,"error")]:q.accept(e)
+  q.flush();assert(q.pending_count()==0);q.free()
+ assert(seen==33,"daily cap %d"%seen)
+ now += 86400000
+ var q := Delivery.new()
+ assert(q.configure({"directory":directory,"scope":"g/u","sessionId":"new","now":func():return now,"isCurrentIdentity":func():return true,"track":func(_t,_p):seen+=1;return true}))
+ q.accept(event("_sdk_perf_window","new","b"));q.flush();assert(seen==34);q.free()
+ for name in DirAccess.get_files_at(directory):DirAccess.remove_absolute(directory.path_join(name))
+ DirAccess.remove_absolute(directory)
+ print("GODOT_ADMISSION_PASS: 33/day across 40 sessions, persistence, next day")
+ quit()

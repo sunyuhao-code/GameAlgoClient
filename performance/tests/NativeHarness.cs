@@ -12,12 +12,15 @@ internal static class NativeHarness
         foreach(JsonObject item in (JsonArray)fixture["cases"]){
             var input=(JsonObject)item["options"];double now=0;
             var o=new GamePropelPerformance.Options {Enabled=input["enabled"]==null || input["enabled"].Value<bool>(),SampleRate=Number(input,"sampleRate",1),SessionId="session",MonitoringId=item.Value<string>("name"),BuildId="fixture",Now=()=>now,
-                FirstWindowMs=Number(input,"firstWindowMs",30000),WindowMs=Number(input,"windowMs",60000),MaxWindows=(int)Number(input,"maxWindows",20),MaxFaults=(int)Number(input,"maxFaults",4),SampleKey=input["sampleKey"]?.Value<string>()};
-            var p=new GamePropelPerformance(o);
+                WallNow=()=>now,FaultSampleRate=Number(input,"faultSampleRate",1),EmitPartialWindows=input["emitPartialWindows"]!=null && input["emitPartialWindows"].Value<bool>(),FirstWindowMs=Number(input,"firstWindowMs",300000),WindowMs=Number(input,"windowMs",300000),MaxWindows=(int)Number(input,"maxWindows",1),MaxFaults=(int)Number(input,"maxFaults",20),SampleKey=input["sampleKey"]?.Value<string>()};
+            Func<string,System.Collections.Generic.IDictionary<string,object>> fields = key => {var d=new System.Collections.Generic.Dictionary<string,object>();if(item[key] is JsonObject obj)foreach(var entry in obj)d[entry.Key]=entry.Value.Type==JsonType.String?(object)entry.Value.Value<string>():entry.Value.Type==JsonType.Boolean?(object)entry.Value.Value<bool>():entry.Value.Type==JsonType.Number?(object)entry.Value.Value<double>():null;return d;};
+            o.Context=()=>fields("context");o.Snapshot=()=>fields("snapshot");var p=new GamePropelPerformance(o);
             foreach(JsonArray op in (JsonArray)item["ops"]){
                 switch(op[0].Value<string>()){
                     case "frame":now=op[1].Value<double>();p.Frame(now);break;
                     case "frames":for(int i=0;i<=op[1].Value<int>();i++){now=i*op[2].Value<double>();p.Frame(now);}break;
+                    case "breadcrumb":p.Breadcrumb(op[1].Value<string>());break;
+                    case "render":p.ReportRenderFault(op[1].Value<string>(),op[2].Value<double>());break;
                     case "invalid":p.Frame(double.NaN);break;
                     case "clock":now=op[1].Value<double>();break;
                     case "scene":p.SetScene(op[1].Value<string>());break;

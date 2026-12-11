@@ -13,12 +13,17 @@ func _initialize() -> void:
 		var options: Dictionary = case.options.duplicate()
 		options.enabled = options.get("enabled", true); options.sampleRate = options.get("sampleRate", 1)
 		options.sessionId = "session"; options.monitoringId = case.name; options.buildId = "fixture"; options.now = func(): return now
+		options.wallNow = func(): return now
+		options.context = func(): return case.get("context",{})
+		options.snapshot = func(): return case.get("snapshot",{})
 		var p = module.new(options)
 		for op in case.ops:
 			match op[0]:
 				"frame": now = op[1]; p.frame(now)
 				"frames":
 					for i in int(op[1]) + 1: now = i * float(op[2]); p.frame(now)
+				"breadcrumb": p.breadcrumb(op[1])
+				"render": p.report_render_fault(op[1],op[2])
 				"invalid": p.frame(NAN)
 				"clock": now = op[1]
 				"scene": p.set_scene(op[1])

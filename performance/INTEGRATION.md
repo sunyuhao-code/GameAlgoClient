@@ -4,7 +4,7 @@ All examples explicitly enable local measurement and use a 100% sample for testi
 Omit `enabled` to keep it off. Supply the current session ID and build ID; create a
 new monitor on session/identity changes. A monitor owns its own memory and never
 reads the legacy SDK's private state. No sink means no upload.
-For the separate bounded HTTPS sender, use [DELIVERY.md](DELIVERY.md); attach its
+For the optional budgeted bridge to the existing public SDK tracker, use [DELIVERY.md](DELIVERY.md); attach its
 admission callback as the sink when constructing the collector.
 
 Use stable, non-sensitive scene/loading/pause names. Keep the monitor on one
@@ -221,10 +221,14 @@ inspection and disposal. Native ports expose explicit error reporting. Native
 sink callbacks must only admit to an application-owned bounded queue; they run
 synchronously and must not block. Keep any asynchronous HTTP completion separate
 from the collector thread. The collector's `accepted` means queue ownership,
-not delivery to a server. Do not route into legacy tracker APIs if independent
-delivery quotas/queues are required.
+not delivery to a server. Use the persistent admission budget in DELIVERY.md;
+the existing tracker remains the sole HTTP sender.
 
-Sampling is stable per session; observed frames stop after the window budget.
+Measurement sampling is stable per session; errors have independent sampling.
+Defaults collect one full 5-minute sample without partial windows. Calling flush
+transfers records but does not create a short sample. Fault observation continues
+after the frame budget. The bridge deduplicates across sessions and enforces the
+33/day maximum described in DELIVERY.md.
 Use unique per-instance monitoring IDs for retry identity, and retain each event's
 original session ID. Dispose on teardown and recreate on new sessions. Background,
 scene and overlapping pauses reset frame continuity. Do not label an unsupported

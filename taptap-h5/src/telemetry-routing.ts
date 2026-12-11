@@ -4,7 +4,8 @@ import { sha256HexSync } from "../../rest-api/src/sha256.ts";
 export type TapDbProperties = Record<string, string | boolean>;
 const REPORT_PATHS = new Set(["/v1/events/batch", "/v1/attribution", "/v1/context-identifiers", "/v1/diagnostics/sdk", "/v1/diagnostics/init"]);
 // Custom TrackEvent names have an underscore prefix; unknown raw Track names are custom too.
-const STANDARD_EVENTS = new Set(["session_end", "level_start", "level_end", "ad_view", "purchase", "milestone", "experiment_exposure", "experiment_execution"]);
+const STANDARD_EVENTS = new Set([
+    "_sdk_perf_environment", "_sdk_perf_window", "_sdk_perf_loading", "_sdk_perf_fault", "session_end", "level_start", "level_end", "ad_view", "purchase", "milestone", "experiment_exposure", "experiment_execution"]);
 const eventKey = (event: Partial<GameEvent>): string => `${event.isDebug === true}:${event.eventId}`;
 
 /** Only telemetry is routed. Config, files, scripts and multiplayer remain direct. */

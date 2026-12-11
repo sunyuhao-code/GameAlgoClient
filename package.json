@@ -41,7 +41,8 @@
     "check:performance:stress": "npm run build:taptap-h5 && node taptap-h5/e2e/run-performance-stress.mjs",
     "check:performance:adapters": "node --test performance/*.test.ts",
     "check:performance:native": "node scripts/check-performance-native.mjs",
-    "check:performance:pack": "node scripts/check-performance-adapter-packages.mjs"
+    "check:performance:pack": "node scripts/check-performance-adapter-packages.mjs",
+    "check:performance:budget:browser": "node scripts/check-performance-browser-budget.mjs"
   },
   "dependencies": {
     "yaml": "^2.8.1"

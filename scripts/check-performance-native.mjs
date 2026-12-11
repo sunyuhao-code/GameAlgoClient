@@ -37,11 +37,13 @@ const expected = { hashes: Object.fromEntries(fixture.hashKeys.map(key => [key, 
 for (const item of fixture.cases) {
   let now = 0;
   const p = new PerformanceCollector({ enabled: true, sampleRate: 1, sessionId: "session", monitoringId: item.name, buildId: "fixture", frameSource: "engine",
-    now: () => now, wallNow: () => now, ...item.options });
+    now: () => now, wallNow: () => now, context: () => item.context, snapshot: () => item.snapshot, ...item.options });
   const frame = time => { now = time; if (p.frame(time)) p.closeWindow("interval"); };
   for (const op of item.ops) {
     switch (op[0]) {
       case "frame": frame(op[1]); break;
+      case "breadcrumb": p.breadcrumb(op[1]); break;
+      case "render": p.renderFault(op[1],op[2]); break;
       case "frames": for (let i = 0; i <= op[1]; i++) frame(i * op[2]); break;
       case "invalid": p.frame(NaN); break;
       case "clock": now = op[1]; break;

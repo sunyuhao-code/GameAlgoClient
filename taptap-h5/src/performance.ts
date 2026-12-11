@@ -25,6 +25,7 @@ export interface H5PerformanceRuntime {
   clearTimeout(handle: unknown): void;
   observeLongTasks?: (callback: (startMs: number, durationMs: number) => void) => () => void;
   environment?: PerformancePayload;
+  memory?: () => PerformancePayload;
 }
 
 export interface H5PerformanceOptions extends Omit<PerformanceCollectorOptions, "now" | "wallNow" | "monitoringId" | "frameSource"> {
@@ -36,7 +37,11 @@ export interface H5PerformanceOptions extends Omit<PerformanceCollectorOptions, 
   flushIntervalMs?: number;
   captureErrors?: boolean;
   captureLongTasks?: boolean;
-  canvas?: EventTarget;
+  canvas?: EventTarget & { width?: number; height?: number };
+  /** Pass an existing context; monitoring never creates a graphics context. */
+  gl?: WebGLRenderingContext | WebGL2RenderingContext;
+  rendererInfo?: () => PerformancePayload;
+  rendererRecoveryTimeoutMs?: number;
   runtime?: H5PerformanceRuntime;
 }
 
@@ -50,7 +55,10 @@ export interface H5PerformanceMonitor {
   endLoading(name: string): void;
   /** Called by the engine after resources have been rebuilt and rendering succeeds. */
   markRendererReady(): void;
-  /** Seal the current window and transfer queued events to the configured sink. */
+  markRendererFailed(error?: unknown): void;
+  reportError(error: unknown, context?: PerformancePayload): void;
+  breadcrumb(label: string): void;
+  /** Transfer queued events; partial windows are sealed only with emitPartialWindows. */
   flush(): Promise<void>;
   /** Stops observers synchronously, then attempts a final bounded sink transfer. */
   dispose(): Promise<void>;
@@ -66,9 +74,16 @@ export interface H5PerformanceMonitor {
 export function createPerformanceMonitor(options: H5PerformanceOptions): H5PerformanceMonitor {
   const runtime = options.runtime ?? browserRuntime();
   const frameSource = options.frameSource ?? "raf";
+  let gpu: PerformancePayload | undefined;
+  const snapshot = (): PerformancePayload => ({
+    ...(gpu ??= graphicsEnvironment(options.gl)),
+    ...runtime.memory?.(),
+    canvas_width: options.canvas?.width ?? null, canvas_height: options.canvas?.height ?? null,
+    ...options.rendererInfo?.(), ...options.snapshot?.(),
+  });
   const collector = new PerformanceCollector({
     ...options,
-    frameSource,
+    frameSource, snapshot,
     monitoringId: options.monitoringId ?? newMonitoringId(),
     now: () => runtime.now(),
     wallNow: () => runtime.wallNow(),
@@ -92,6 +107,8 @@ export function createPerformanceMonitor(options: H5PerformanceOptions): H5Perfo
   let sinkTimedOut = false;
   let sinkFailures = 0;
   let contextLostAt: number | undefined;
+  let recoveryTimer: unknown;
+  let lastFaultFlush = runtime.now();
   let rendererRecoveryStartedAt: number | undefined;
   const flushInterval = boundedDelay(options.flushIntervalMs, 5000);
   const sinkTimeout = boundedDelay(options.sinkTimeoutMs, 5000);
@@ -131,7 +148,8 @@ export function createPerformanceMonitor(options: H5PerformanceOptions): H5Perfo
     if (!collector.active) stopCapture();
     else if (!collector.collecting) stopFrame();
     else requestFrame();
-    if (!collector.collecting && timer !== undefined) {
+    if (!collector.measurementActive) { disconnectLongTasks?.(); disconnectLongTasks = undefined; }
+    if (!collector.active && timer !== undefined) {
       runtime.clearTimeout(timer);
       timer = undefined;
     }
@@ -163,9 +181,10 @@ export function createPerformanceMonitor(options: H5PerformanceOptions): H5Perfo
   }
 
   function scheduleTransfer(): void {
-    if (timer !== undefined || disposed || !collector.collecting || !options.sink) return;
+    if (timer !== undefined || disposed || !collector.active || !options.sink) return;
     timer = runtime.setTimeout(() => {
       timer = undefined;
+      if (runtime.now()-lastFaultFlush >= 60000) { collector.flushFaults(); lastFaultFlush=runtime.now(); }
       void transfer();
       scheduleTransfer();
     }, flushInterval);
@@ -236,22 +255,41 @@ export function createPerformanceMonitor(options: H5PerformanceOptions): H5Perfo
     if (options.captureErrors !== false) {
       listen(runtime.window, "error", event => {
         const error = event as ErrorEvent;
-        collector.error("error", error.error ?? error.message);
+        collector.error("error", error.error ?? error.message, {
+          phase: "window.error", source: error.filename ?? "", line: error.lineno ?? 0, column: error.colno ?? 0,
+          opaque: !error.error && error.message === "Script error.",
+        });
+        void transfer();
       });
-      listen(runtime.window, "unhandledrejection", event => collector.error("unhandledrejection", (event as PromiseRejectionEvent).reason));
+      listen(runtime.window, "unhandledrejection", event => {
+        collector.error("unhandledrejection", (event as PromiseRejectionEvent).reason, { phase: "unhandledrejection" });
+        void transfer();
+      });
     }
     listen(options.canvas, "webglcontextlost", () => {
       if (contextLostAt !== undefined) return;
       contextLostAt = runtime.now();
       rendererRecoveryStartedAt = contextLostAt;
       collector.renderFault("webgl_context_lost");
+      collector.breadcrumb("renderer:lost");
+      if (recoveryTimer !== undefined) runtime.clearTimeout(recoveryTimer);
+      recoveryTimer = runtime.setTimeout(() => {
+        recoveryTimer = undefined;
+        if (rendererRecoveryStartedAt !== undefined && !disposed) {
+          collector.renderFault("restore_timeout", runtime.now()-rendererRecoveryStartedAt);
+          void transfer();
+        }
+      }, boundedDelay(options.rendererRecoveryTimeoutMs, 15000));
+      void transfer();
     });
     listen(options.canvas, "webglcontextrestored", () => {
       if (contextLostAt === undefined) return;
       collector.renderFault("webgl_context_restored", runtime.now() - contextLostAt);
       contextLostAt = undefined;
+      collector.breadcrumb("renderer:context_restored");
+      void transfer();
     });
-    if (options.captureLongTasks !== false && runtime.observeLongTasks) {
+    if (collector.measurementActive && options.captureLongTasks !== false && runtime.observeLongTasks) {
       try {
         disconnectLongTasks = runtime.observeLongTasks((start, duration) => collector.longTask(start, duration));
         longTasksAvailable = true;
@@ -275,7 +313,21 @@ export function createPerformanceMonitor(options: H5PerformanceOptions): H5Perfo
       if (rendererRecoveryStartedAt === undefined || contextLostAt !== undefined) return;
       collector.renderFault("renderer_ready", runtime.now() - rendererRecoveryStartedAt);
       rendererRecoveryStartedAt = undefined;
+      if (recoveryTimer !== undefined) runtime.clearTimeout(recoveryTimer);
+      recoveryTimer = undefined;
+      void transfer();
     },
+    markRendererFailed(error?: unknown) {
+      if (rendererRecoveryStartedAt === undefined) return;
+      collector.renderFault("restore_failed", runtime.now()-rendererRecoveryStartedAt);
+      if (error !== undefined) collector.error("error", error, { phase: "renderer.restore" });
+      rendererRecoveryStartedAt = undefined;
+      if (recoveryTimer !== undefined) runtime.clearTimeout(recoveryTimer);
+      recoveryTimer = undefined;
+      void transfer();
+    },
+    reportError(error, context = {}) { collector.error("error", error, context); void transfer(); },
+    breadcrumb(label) { collector.breadcrumb(label); },
     async flush() {
       collector.closeWindow("manual");
       afterChange();
@@ -288,6 +340,8 @@ export function createPerformanceMonitor(options: H5PerformanceOptions): H5Perfo
         stopCapture();
         if (timer !== undefined) runtime.clearTimeout(timer);
         timer = undefined;
+        if (recoveryTimer !== undefined) runtime.clearTimeout(recoveryTimer);
+        recoveryTimer = undefined;
         collector.dispose();
       }
       // An earlier transfer's snapshot may not contain the final window.
@@ -329,10 +383,30 @@ function browserRuntime(): H5PerformanceRuntime {
       observer.observe({ type: "longtask" });
       return () => observer.disconnect();
     } : undefined,
+    memory: () => {
+      const memory = (perf as Performance & { memory?: { usedJSHeapSize?: number; totalJSHeapSize?: number; jsHeapSizeLimit?: number } })?.memory;
+      const mib = (n: unknown) => typeof n === "number" && Number.isFinite(n) && n > 0 ? n/1048576 : null;
+      return { js_heap_available: mib(memory?.usedJSHeapSize) !== null,
+        js_heap_used_mib: mib(memory?.usedJSHeapSize), js_heap_total_mib: mib(memory?.totalJSHeapSize), js_heap_limit_mib: mib(memory?.jsHeapSizeLimit) };
+    },
     environment: {
       viewport_width: win?.innerWidth ?? null,
       viewport_height: win?.innerHeight ?? null,
       device_pixel_ratio: win?.devicePixelRatio ?? null,
+      user_agent: globalThis.navigator?.userAgent?.slice(0, 160) ?? "",
+      hardware_concurrency: globalThis.navigator?.hardwareConcurrency ?? null,
+      device_memory_gb: (globalThis.navigator as Navigator & { deviceMemory?: number })?.deviceMemory ?? null,
     },
   };
+}
+
+function graphicsEnvironment(gl: H5PerformanceOptions["gl"]): PerformancePayload {
+  if (!gl) return { gpu_info_available: false };
+  try {
+    const debug = gl.getExtension("WEBGL_debug_renderer_info");
+    return { gpu_info_available: true, gl_version: String(gl.getParameter(gl.VERSION)).slice(0,160),
+      gpu_vendor: String(gl.getParameter(debug?.UNMASKED_VENDOR_WEBGL ?? gl.VENDOR)).slice(0,160),
+      gpu_renderer: String(gl.getParameter(debug?.UNMASKED_RENDERER_WEBGL ?? gl.RENDERER)).slice(0,160),
+      antialias: gl.getContextAttributes()?.antialias ?? null };
+  } catch { return { gpu_info_available: false }; }
 }

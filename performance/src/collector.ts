@@ -11,6 +11,12 @@ export interface PerformanceCollectorOptions {
   buildId: string;
   frameSource: FrameSource;
   sampleRate?: number;
+  /** Errors are sampled independently from frame measurements. */
+  faultSampleRate?: number;
+  /** Opt in to partial windows for development; production accumulates active time. */
+  emitPartialWindows?: boolean;
+  context?: () => PerformancePayload;
+  snapshot?: () => PerformancePayload;
   sampleKey?: string;
   policyVersion?: string;
   targetFps?: number;
@@ -32,6 +38,7 @@ type Loading = { start: number; pauseEpoch: number };
 export class PerformanceCollector {
   readonly sampled: boolean;
   readonly enabled: boolean;
+  readonly faultsSampled: boolean;
   private readonly options: PerformanceCollectorOptions;
   private readonly frames = new FrameAccumulator();
   private readonly pauses = new Set<string>();
@@ -45,6 +52,14 @@ export class PerformanceCollector {
   private readonly maxLoadings: number;
   private readonly sampleRate: number;
   private scene: string;
+  private mixedScenes = false;
+  private readonly faultSampleRate: number;
+  private readonly breadcrumbs: Array<{ label: string; at: number }> = [];
+  private faultMinute = -1;
+  private faultMinuteCount = 0;
+  private renderFaultEvents = 0;
+  private contextLosses = 0;
+  private contextRestores = 0;
   private readonly startedAt: number;
   private windowStart: number;
   private sequence = 0;
@@ -78,10 +93,13 @@ export class PerformanceCollector {
     this.sampleRate = options.sampleRate === undefined ? 0.1
       : Number.isFinite(options.sampleRate) ? Math.max(0, Math.min(1, options.sampleRate)) : 0;
     this.sampled = this.enabled && isSessionSampled(options.sampleKey ?? options.sessionId, this.sampleRate);
-    this.firstWindowMs = boundedNumber(options.firstWindowMs, 30_000, 1, 300_000);
-    this.windowMs = boundedNumber(options.windowMs, 60_000, 1, 300_000);
-    this.maxWindows = boundedNumber(options.maxWindows, 20, 1, 20);
-    this.maxFaults = boundedNumber(options.maxFaults, 4, 0, 4);
+    this.faultSampleRate = options.faultSampleRate === undefined ? 1
+      : Number.isFinite(options.faultSampleRate) ? Math.max(0, Math.min(1, options.faultSampleRate)) : 0;
+    this.faultsSampled = this.enabled && isSessionSampled(options.sampleKey ?? options.sessionId, this.faultSampleRate);
+    this.firstWindowMs = boundedNumber(options.firstWindowMs, 300_000, 1, 300_000);
+    this.windowMs = boundedNumber(options.windowMs, 300_000, 1, 300_000);
+    this.maxWindows = boundedNumber(options.maxWindows, 1, 1, 20);
+    this.maxFaults = boundedNumber(options.maxFaults, 20, 0, 20);
     this.maxLoadings = boundedNumber(options.maxLoadings, 4, 0, 4);
     this.scene = boundedText(options.scene, 64) || "unknown";
     this.startedAt = this.windowStart = options.now();
@@ -90,8 +108,10 @@ export class PerformanceCollector {
     }
   }
 
-  get active(): boolean { return this.sampled && !this.stopped && !this.disposed; }
-  get collecting(): boolean { return this.active && this.pauses.size === 0 && !this.pauseLimitReached; }
+  get active(): boolean { return !this.disposed && (this.measurementActive || this.faultsActive); }
+  get measurementActive(): boolean { return this.sampled && !this.stopped && !this.disposed; }
+  get faultsActive(): boolean { return this.faultsSampled && !this.disposed; }
+  get collecting(): boolean { return this.measurementActive && this.pauses.size === 0 && !this.pauseLimitReached; }
   get windowDue(): boolean { return this.collecting && this.frames.totalMs >= (this.windows === 0 ? this.firstWindowMs : this.windowMs); }
 
   /** Set by a host adapter after successfully installing its optional observers. */
@@ -111,7 +131,10 @@ export class PerformanceCollector {
     const next = boundedText(scene, 64) || "unknown";
     if (next === this.scene || !this.active) return;
     this.closeWindow("scene");
+    if (this.frames.count) this.mixedScenes = true;
+    this.frames.breakSequence();
     this.scene = next;
+    this.breadcrumb(`scene:${next}`);
   }
 
   /** Idempotent per reason; resume only removes that reason. */
@@ -141,35 +164,49 @@ export class PerformanceCollector {
     this.longTaskMaxMs = Math.max(this.longTaskMaxMs, durationMs);
   }
 
-  error(kind: "error" | "unhandledrejection", error: unknown): void {
-    if (!this.collecting) return;
-    this.errorCount++;
+  breadcrumb(label: string): void {
+    if (!this.active || typeof label !== "string") return;
+    this.breadcrumbs.push({ label: scrub(label, 64), at: this.options.now() });
+    if (this.breadcrumbs.length > 8) this.breadcrumbs.shift();
+  }
+
+  error(kind: "error" | "unhandledrejection", error: unknown, context: PerformancePayload = {}): void {
+    if (!this.faultsActive) return;
+    if (this.collecting) this.errorCount++;
     const fields = sanitizeError(error);
     const fingerprint = hash32(`${kind}|${fields.name}|${fields.message}|${fields.stack}`).toString(16);
     let entry = this.faults.get(fingerprint);
     if (!entry) {
-      if (this.faults.size >= 8) { this.suppressedFaults++; return; }
+      if (this.faults.size >= 20) { this.suppressedFaults++; return; }
       entry = { fingerprint, kind, ...fields, count: 0, pending: 0 };
       this.faults.set(fingerprint, entry);
     }
     entry.count++;
     entry.pending++;
-    if (entry.count === 1) this.emitFault(entry);
+    if (entry.count === 1) this.emitFault(entry, context);
   }
 
-  renderFault(kind: "webgl_context_lost" | "webgl_context_restored" | "renderer_ready", elapsedMs?: number): void {
-    if (!this.active) return;
-    if (this.faultEvents >= this.maxFaults) { this.suppressedFaults++; return; }
-    this.faultEvents++;
+  renderFault(kind: "webgl_context_lost" | "webgl_context_restored" | "renderer_ready" | "restore_timeout" | "restore_failed", elapsedMs?: number): void {
+    if (!this.faultsActive) return;
+    if (kind === "webgl_context_lost") this.contextLosses++;
+    if (kind === "webgl_context_restored") this.contextRestores++;
+    if (this.renderFaultEvents >= 4) { this.suppressedFaults++; return; }
+    this.renderFaultEvents++;
     this.enqueue("_sdk_perf_fault", {
       fault_kind: kind,
       duration_ms: Number.isFinite(elapsedMs) && elapsedMs! >= 0 ? elapsedMs! : null,
       count_delta: 1,
+      context_loss_count: this.contextLosses, context_restore_count: this.contextRestores,
     });
   }
 
+  flushFaults(): void {
+    if (!this.faultsActive) return;
+    for (const entry of this.faults.values()) if (entry.pending) this.emitFault(entry);
+  }
+
   markReady(): void {
-    if (!this.active || this.readyMarked) return;
+    if (!this.sampled || this.disposed || this.readyMarked) return;
     this.readyMarked = true;
     const start = this.options.bootStartMs;
     const validBootStart = Number.isFinite(start) && start! >= 0 && start! <= this.startedAt;
@@ -180,7 +217,7 @@ export class PerformanceCollector {
   }
 
   startLoading(name: string): void {
-    if (!this.active || this.loadingEvents >= this.maxLoadings || this.loadings.size >= 4) return;
+    if (!this.sampled || this.disposed || this.loadingEvents >= this.maxLoadings || this.loadings.size >= 4) return;
     const key = boundedText(name, 64);
     if (key && !this.loadings.has(key)) this.loadings.set(key, { start: this.options.now(), pauseEpoch: this.pauseEpoch });
   }
@@ -190,12 +227,17 @@ export class PerformanceCollector {
     const loading = this.loadings.get(key);
     if (!loading) return;
     this.loadings.delete(key);
-    if (this.active) this.emitLoading(key, loading, "explicit_span");
+    if (this.sampled && !this.disposed) this.emitLoading(key, loading, "explicit_span");
   }
 
   closeWindow(reason: WindowCloseReason = "manual"): void {
     if (!this.active) return;
-    for (const entry of this.faults.values()) if (entry.pending) this.emitFault(entry);
+    this.flushFaults();
+    if (!this.measurementActive) return;
+    if (reason !== "interval" && !this.options.emitPartialWindows) {
+      if (reason === "scene" || reason === "pause" || reason === "dispose") this.frames.breakSequence();
+      return;
+    }
     if (this.frames.count || this.errorCount || this.longTaskCount || this.unattributedLongTasks || this.suppressedFaults) {
       this.windows++;
       const budgetExhausted = this.windows >= this.maxWindows;
@@ -205,6 +247,7 @@ export class PerformanceCollector {
         observed_ms: this.frames.totalMs,
         close_reason: budgetExhausted ? "budget_exhausted" : reason,
         partial: reason !== "interval",
+        mixed_scenes: this.mixedScenes,
         runtime_error_count: this.errorCount,
         runtime_errors_available: this.runtimeErrorsAvailable,
         suppressed_fault_count: this.suppressedFaults,
@@ -219,6 +262,7 @@ export class PerformanceCollector {
     const preserveSequence = this.collecting && (reason === "interval" || reason === "manual");
     const boundary = preserveSequence ? this.frames.previousTimestamp : undefined;
     this.frames.reset(preserveSequence);
+    this.mixedScenes = false;
     this.errorCount = this.suppressedFaults = this.longTaskCount = this.longTaskMs = this.longTaskMaxMs = this.unattributedLongTasks = 0;
     this.windowStart = boundary ?? this.options.now();
   }
@@ -244,10 +288,10 @@ export class PerformanceCollector {
 
   status() {
     return {
-      enabled: this.enabled, sampled: this.sampled, active: this.active, collecting: this.collecting,
+      enabled: this.enabled, sampled: this.sampled, faultsSampled: this.faultsSampled, faultsActive: this.faultsActive, active: this.active, collecting: this.collecting,
       disposed: this.disposed, budgetExhausted: this.stopped,
       pauseLimitReached: this.pauseLimitReached,
-      windows: this.windows, faultEvents: this.faultEvents, loadingEvents: this.loadingEvents,
+      windows: this.windows, faultEvents: this.faultEvents, renderFaultEvents: this.renderFaultEvents, loadingEvents: this.loadingEvents,
       pendingEvents: this.queue.length, acceptedBySink: this.acceptedEvents, droppedEvents: this.droppedEvents,
     };
   }
@@ -262,14 +306,20 @@ export class PerformanceCollector {
     });
   }
 
-  private emitFault(entry: FaultEntry): void {
+  private emitFault(entry: FaultEntry, context: PerformancePayload = {}): void {
+    const minute = Math.floor(this.options.wallNow() / 60000);
+    if (minute !== this.faultMinute) { this.faultMinute = minute; this.faultMinuteCount = 0; }
+    if (this.faultMinuteCount >= 3) return;
     if (this.faultEvents >= this.maxFaults) {
       this.suppressedFaults += entry.pending;
       entry.pending = 0;
       return;
     }
     this.faultEvents++;
+    this.faultMinuteCount++;
     this.enqueue("_sdk_perf_fault", {
+      ...safeFields(context, 12, 160),
+      breadcrumbs: this.breadcrumbs.map(b => b.label).join(" | "),
       fault_kind: entry.kind, fingerprint: entry.fingerprint, error_name: entry.name,
       error_message: entry.message, error_stack: entry.stack, count_delta: entry.pending,
     });
@@ -278,14 +328,21 @@ export class PerformanceCollector {
 
   private enqueue(type: PerformanceEventType, fields: PerformancePayload): void {
     const seq = ++this.sequence;
+    let context: PerformancePayload = {}, snapshot: PerformancePayload = {};
+    try { context = this.options.context?.() ?? {}; } catch { /* Host diagnostics are optional. */ }
+    try { snapshot = this.options.snapshot?.() ?? {}; } catch { /* Unavailable platform metrics. */ }
     const payload: Record<string, PerformanceValue> = {
+      ...Object.fromEntries(Object.entries(safeFields(context, 8, 80)).map(([key, value]) => [`ctx_${key}`, value])),
+      ...safeFields(snapshot, 24, 160),
       ...fields,
       schema_version: PERFORMANCE_SCHEMA_VERSION,
-      policy_version: boundedText(this.options.policyVersion, 64) || "local-v1",
+      policy_version: boundedText(this.options.policyVersion, 64) || "local-v2",
       monitoring_id: this.options.monitoringId,
       sequence: seq,
       build_id: this.options.buildId,
-      sample_rate: this.sampleRate,
+      sample_rate: type === "_sdk_perf_fault" ? this.faultSampleRate : this.sampleRate,
+      fault_sample_rate: this.faultSampleRate,
+      uptime_seconds: Math.max(0, Math.floor((this.options.now()-this.startedAt)/1000)),
       frame_source: this.options.frameSource,
       scene: this.scene,
       target_fps: Number.isFinite(this.options.targetFps) && this.options.targetFps! > 0 ? this.options.targetFps! : null,
@@ -298,8 +355,7 @@ export class PerformanceCollector {
       payload,
     };
     // Hard bounds include Unicode and envelope bytes, not just character count.
-    for (const key of type === "_sdk_perf_fault" ? ["error_stack", "error_message"]
-      : type === "_sdk_perf_environment" ? Object.keys(fields).filter(key => !COMMON_FIELDS.has(key)) : []) {
+    for (const key of ["error_stack", "breadcrumbs", "error_message", ...Object.keys(payload).filter(key => !COMMON_FIELDS.has(key))]) {
       while (utf8Bytes(JSON.stringify(event)) > 4096 && typeof payload[key] === "string" && payload[key].length > 0) {
         payload[key] = payload[key].slice(0, Math.floor(payload[key].length / 2));
       }
@@ -317,11 +373,14 @@ function boundedNumber(value: number | undefined, fallback: number, min: number,
   return Number.isFinite(value) ? Math.max(min, Math.min(max, Math.floor(value!))) : fallback;
 }
 
-function safeEnvironment(input: PerformancePayload | undefined): Record<string, PerformanceValue> {
+function safeEnvironment(input: PerformancePayload | undefined): Record<string, PerformanceValue> { return safeFields(input, 24, 160); }
+function safeFields(input: PerformancePayload | undefined, count: number, length: number): Record<string, PerformanceValue> {
   const result: Record<string, PerformanceValue> = {};
-  for (const [key, value] of Object.entries(input ?? {}).slice(0, 16)) {
+  let entries: Array<[string, unknown]>;
+  try { entries = Object.entries(input ?? {}).slice(0, count); } catch { return result; }
+  for (const [key, value] of entries) {
     if (!/^[a-z][a-z0-9_]{0,39}$/.test(key)) continue;
-    if (typeof value === "string") result[key] = boundedText(value, 80);
+    if (typeof value === "string") result[key] = scrub(value, length);
     else if (value === null || typeof value === "boolean" || typeof value === "number" && Number.isFinite(value)) result[key] = value;
   }
   return result;

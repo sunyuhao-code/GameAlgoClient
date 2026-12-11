@@ -14,7 +14,7 @@ public final class GameAlgoPerformanceFrameDriver implements Choreographer.Frame
     }
     public void resume() { if (closed) return; hostPaused = false; monitor.resume("host:activity"); post(); }
     public void pause() { hostPaused = true; monitor.pause("host:activity"); cancel(); }
-    private void post() { if (!closed && !hostPaused && !posted && monitor.isActive()) { posted = true; Choreographer.getInstance().postFrameCallback(this); } }
+    private void post() { if (!closed && !hostPaused && !posted && monitor.isMeasuring()) { posted = true; Choreographer.getInstance().postFrameCallback(this); } }
     private void cancel() { if (posted) Choreographer.getInstance().removeFrameCallback(this); posted = false; }
     @Override public void doFrame(long timestampNanos) { posted = false; monitor.frame(timestampNanos / 1000000.0); post(); }
     @Override public void close() { if (closed) return; closed = true; cancel(); monitor.close(); }

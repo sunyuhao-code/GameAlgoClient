@@ -31,6 +31,7 @@ struct GameAlgoEventGuardDiagnostic: Encodable, Sendable {
 
 public actor GameAlgoEventTracker {
     private static let standardEventTypes: Set<String> = [
+        "_sdk_perf_environment", "_sdk_perf_window", "_sdk_perf_loading", "_sdk_perf_fault",
         "session_end", "level_start", "level_end", "ad_view", "purchase", "milestone",
     ]
     private struct CustomCountBucket {

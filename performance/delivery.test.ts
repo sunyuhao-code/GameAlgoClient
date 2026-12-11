@@ -1,52 +1,74 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createPerformanceDelivery } from "./src/delivery.ts";
-import { createFetchPerformanceDelivery, createMiniappPerformanceDelivery, performanceEndpoint } from "./hosts/http-delivery.ts";
+import { createPerformanceDelivery, createMemoryPerformanceBudgetStore, reservePerformanceBudget } from "./src/delivery.ts";
+import { createMiniappPerformanceBudgetStore } from "./hosts/miniapp-budget.ts";
+import type { PerformanceEvent } from "./src/protocol.ts";
+const start = Date.parse("2026-12-11T10:00:00Z");
+let sequence = 0;
+const event = (type: PerformanceEvent["type"] = "_sdk_perf_environment", payload = {}, sessionId = "s", time = start): PerformanceEvent => ({id:`m:${++sequence}`, type, sessionId, occurredAt:new Date(time).toISOString(),payload:{build_id:"build",...payload}});
+const fault = (i:number,time=start) => event("_sdk_perf_fault",{fault_kind:"error",fingerprint:`fault-${i}`},"s",time);
 
-const now = Date.parse("2026-12-11T10:00:00Z");
-const event = (i=1) => ({ id:`m:${i}`,type:"_sdk_perf_environment" as const,sessionId:"s",occurredAt:new Date(now).toISOString(),payload:{sequence:i} });
-const ack = (batch: any) => ({status:200,body:{version:1,results:batch.events.map((e:any)=>({id:e.id,status:"stored"}))}});
-const identity = { userId:"u",contextId:"c",sessionId:"s",platform:"web",now:()=>now,random:()=>0.5 };
+test("shared persistent scope survives bridge/session recreation and deduplicates environments/windows", async()=>{
+ const values=new Map<string,unknown>(), host={getStorageSync:(k:string)=>values.get(k),setStorageSync:(k:string,v:unknown)=>{values.set(k,v);}};
+ const seen:unknown[]=[];
+ for(let i=0;i<1000;i++) {
+  const session=`s${i}`,q=createPerformanceDelivery({scope:"game/user",sessionId:session,budget:createMiniappPerformanceBudgetStore(host),isCurrentIdentity:()=>true,now:()=>start,track:(...args)=>{seen.push(args);return true;}});
+  await q.sink(event("_sdk_perf_environment",{},session));await q.sink(event("_sdk_perf_window",{},session));q.dispose();
+ }
+ assert.equal(seen.length,2);
+});
+test("daily maxima: 4 environments + 1 window + 4 loading + 4 render + 20 runtime errors",async()=>{
+ let time=start;const seen:PerformanceEvent[]=[];
+ const q=createPerformanceDelivery({scope:"game/user",sessionId:"s",budget:createMemoryPerformanceBudgetStore(),now:()=>time,isCurrentIdentity:()=>true,track:(type,payload)=>{seen.push({type,payload} as PerformanceEvent);return true;}});
+ for(let i=0;i<1000;i++) {
+  time=start+Math.floor(i/3)*60000;
+  for(const e of [event("_sdk_perf_environment",{build_id:`b${i}`},"s",time),event("_sdk_perf_window",{},"s",time),event("_sdk_perf_loading",{loading_name:`l${i}`},"s",time),event("_sdk_perf_fault",{fault_kind:"webgl_context_lost",build_id:`b${i}`},"s",time),fault(i,time)])await q.sink(e);
+ }
+ assert.equal(seen.length,33);
+ assert.equal(seen.filter(e=>e.payload.fault_kind==="error").length,20);
+ time=start+86400000;assert.equal(await q.sink(fault(0,time)),"accepted");
+ time=start;assert.equal(await q.sink(fault(9999,time)),"drop","clock rollback cannot refill budget");
+});
+test("runtime error minute cap and daily fingerprint dedup are shared",async()=>{
+ const budget=createMemoryPerformanceBudgetStore();let time=start;
+ const make=()=>createPerformanceDelivery({scope:"g/u",sessionId:"s",budget,now:()=>time,isCurrentIdentity:()=>true,track:()=>true});
+ assert.deepEqual(await Promise.all([0,1,2,3,4,5].map(i=>make().sink(fault(i)))),["accepted","accepted","accepted","drop","drop","drop"]);
+ time+=60000;assert.equal(await make().sink(fault(0,time)),"drop");assert.equal(await make().sink(fault(3,time)),"accepted");
+});
+test("failed storage, corrupt storage, refused tracker and changed identities fail closed",async()=>{
+ let calls=0;const base={scope:"g/u",sessionId:"s",now:()=>start,isCurrentIdentity:()=>true,track:()=>{calls++;return false;}};
+ const failed=createPerformanceDelivery({...base,budget:{transaction:async()=>{throw Error("disk full");}}});assert.equal(await failed.sink(event()),"drop");assert.equal(calls,0);
+ const corrupt=createMiniappPerformanceBudgetStore({getStorageSync:()=>({}),setStorageSync:()=>{throw Error("must not write");}});
+ assert.equal(await createPerformanceDelivery({...base,budget:corrupt}).sink(event()),"drop");
+ const q=createPerformanceDelivery({...base,budget:createMemoryPerformanceBudgetStore()});assert.equal(await q.sink(event()),"drop");assert.equal(await q.sink(event()),"drop");assert.equal(calls,1,"failed admission still spends budget to prevent amplification");
+ assert.equal(await q.sink(event("_sdk_perf_environment",{},"other")),"drop");q.dispose();assert.equal(await q.sink(event()),"drop");
+ const throws=createPerformanceDelivery({...base,budget:createMemoryPerformanceBudgetStore(),isCurrentIdentity:()=>{throw Error("destroyed");}});assert.equal(await throws.sink(event()),"drop");
+});
+test("one outstanding call, unchanged timestamp/session and identity recheck after durable reservation",async()=>{
+ let release:()=>void=()=>{},current=true,calls=0;
+ const budget=createMemoryPerformanceBudgetStore();
+ const q=createPerformanceDelivery({scope:"g/u",sessionId:"s",now:()=>start,budget:{async transaction(scope,update){await new Promise<void>(r=>release=r);return budget.transaction(scope,update);}},isCurrentIdentity:()=>current,track:()=>{calls++;return true;}});
+ const pending=q.sink(event());assert.equal(await q.sink(fault(1)),"retry");current=false;release();assert.equal(await pending,"drop");assert.equal(calls,0);
+ const e=event();const normal=createPerformanceDelivery({scope:"g/u2",sessionId:"s",now:()=>start,budget,isCurrentIdentity:()=>true,track:(type,payload,opts)=>{assert.equal(type,e.type);assert.equal(payload,e.payload);assert.deepEqual(opts,{sessionId:"s",timestamp:e.occurredAt});return true;}});
+ assert.equal(await normal.sink(e),"accepted");assert.equal(normal.status().accepted,1);
+});
+test("corrupt or exhausted budget does not grow",()=>{
+ let state;for(let i=0;i<10000;i++){const r=reservePerformanceBudget(state,fault(i),start+i*1000);state=r.state;}
+ assert.ok(state!.keys.length<=20);assert.ok(JSON.stringify(state).length<4096);
+ assert.throws(()=>reservePerformanceBudget({} as any,event(),start));
+});
 
-test("delivery owns immutable records, preserves IDs after lost ACK, and validates complete acknowledgements",async()=>{
-  let time=now,attempt=0;const bodies:any[]=[];
-  const q=createPerformanceDelivery({...identity,now:()=>time,send:async b=>{bodies.push(structuredClone(b));attempt++;if(attempt===1)throw Error("lost ACK");if(attempt===2)return {status:200,body:{version:1,results:[]}};return ack(b);}});
-  const e=event();assert.equal(q.sink(e),"accepted");e.payload.sequence=999;
-  await q.flush();assert.equal(q.status().pending,1);time+=1001;await q.flush();assert.equal(q.status().pending,1);time+=2001;await q.flush();
-  assert.equal(q.status().delivered,1);assert.deepEqual(bodies[0],bodies[2]);assert.equal(bodies[0].events[0].payload.sequence,1);
-});
-test("bounded admission, batching, one flight and session isolation",async()=>{
-  let release:any;const bodies:any[]=[];
-  const q=createPerformanceDelivery({...identity,send:b=>{bodies.push(b);return new Promise(r=>release=()=>r(ack(b)));}});
-  for(let i=1;i<=64;i++)assert.equal(q.sink(event(i)),"accepted");
-  assert.equal(q.sink(event(65)),"retry");assert.equal(q.sink({...event(66),sessionId:"other"}),"drop");
-  const first=q.flush(),second=q.flush();await Promise.resolve();assert.equal(bodies.length,1);assert.equal(bodies[0].events.length,16);release();await Promise.all([first,second]);assert.equal(q.status().pending,48);q.dispose();assert.equal(q.status().pending,0);
-});
-test("429 backoff, eight-attempt ceiling, TTL, permanent rejection and disposal",async()=>{
-  let time=now,calls=0;
-  const q=createPerformanceDelivery({...identity,now:()=>time,send:async()=>{calls++;return {status:429,body:null,retryAfterMs:30000};}});
-  q.sink(event());await q.flush();time+=1000;await q.flush();assert.equal(calls,1);
-  for(let i=0;i<8;i++){time+=300000;await q.flush();}assert.equal(calls,8);assert.equal(q.status().pending,0);assert.equal(q.status().dropped,1);
-  const expired=createPerformanceDelivery({...identity,now:()=>now+86400001,send:async b=>ack(b)});assert.equal(expired.sink(event()),"drop");
-  const terminal=createPerformanceDelivery({...identity,send:async()=>({status:403,body:null})});terminal.sink(event());await terminal.flush();assert.equal(terminal.status().dropped,1);
-});
-test("HTTP adapters send only the isolated endpoint and preserve auth/session",async()=>{
-  const options={...identity,baseUrl:"https://example.test/algo_sdk",gameKey:"test-key",autoStart:false};
-  const fetchQ=createFetchPerformanceDelivery({...options,fetch:async(url,init)=>{assert.equal(url,"https://example.test/algo_sdk/v1/performance/batch");assert.equal(init?.redirect,"error");assert.equal((init?.headers as any)["X-GameAlgo-Key"],"test-key");return Response.json(ack(JSON.parse(String(init?.body))).body);}});
-  fetchQ.sink(event());await fetchQ.flush();assert.equal(fetchQ.status().delivered,1);fetchQ.dispose();
-  const mini=createMiniappPerformanceDelivery({...options,host:{request(o){assert.equal(o.timeout,10000);o.success({statusCode:200,data:ack(JSON.parse(o.data)).body});return {};}}});mini.sink(event());await mini.flush();assert.equal(mini.status().delivered,1);mini.dispose();
-  assert.throws(()=>performanceEndpoint("https://user:pass@example.test"));assert.throws(()=>performanceEndpoint("http://example.test",true));assert.match(performanceEndpoint("http://127.0.0.1:1234",true),/performance\/batch$/);
-});
-test("miniapp delivery needs no URL, fetch, DOM, or AbortController globals",async()=>{
-  const saved={URL:globalThis.URL,fetch:globalThis.fetch,AbortController:globalThis.AbortController};
-  try {
-    Object.assign(globalThis,{URL:undefined,fetch:undefined,AbortController:undefined});
-    const q=createMiniappPerformanceDelivery({...identity,baseUrl:"https://example.test/algo_sdk/",gameKey:"key",autoStart:false,host:{request(o){o.success({statusCode:200,data:ack(JSON.parse(o.data)).body});}}});
-    q.sink(event());await q.flush();assert.equal(q.status().delivered,1);q.dispose();
-  } finally { Object.assign(globalThis,saved); }
-});
-test("oversized HTTP acknowledgements are cancelled and retained for retry",async()=>{
-  let cancelled=false;
-  const q=createFetchPerformanceDelivery({...identity,baseUrl:"https://example.test",gameKey:"key",autoStart:false,fetch:async()=>new Response(new ReadableStream({pull(c){c.enqueue(new Uint8Array(8192));},cancel(){cancelled=true;}}))});
-  q.sink(event());await q.flush();assert.equal(cancelled,true);assert.equal(q.status().pending,1);assert.equal(q.status().failures,1);q.dispose();
+test("existing SDK tracker owns the /v1/events/batch envelope, retries and ACK unchanged",async()=>{
+ const {GameAlgoRestClient}=await import("../rest-api/src/core-client.ts");
+ const requests:any[]=[];let offline=true;
+ const client=new GameAlgoRestClient({baseUrl:"https://example.test",gameKey:"test",experimentIntegrationVersion:1,platform:"web",sdkVersion:"test",logger:false,eventFlushIntervalMs:0,autoSessionHeartbeat:false,
+  fetchImpl:async(url,init)=>{assert.match(String(url),/\/v1\/events\/batch$/);requests.push(JSON.parse(String(init?.body)));if(offline)throw Error("lost ACK");return Response.json({ok:true,accepted:requests.at(-1).events.length,stored:0,filtered:[{code:"UNREGISTERED",count:1}]});}});
+ client.tracker.identify("u","s");client.tracker.setContextId("c");
+ const q=createPerformanceDelivery({scope:"g/u",sessionId:"s",budget:createMemoryPerformanceBudgetStore(),now:()=>start,isCurrentIdentity:()=>client.tracker.currentSessionId()==="s",track:(type,payload,options)=>client.tracker.track(type,payload,{...options,userId:"u",contextId:"c"})});
+ try {
+  assert.equal(await q.sink(event()),"accepted");
+  await assert.rejects(client.tracker.flush());offline=false;await client.tracker.flush();
+  assert.equal(requests.length,2);assert.deepEqual(requests[0],requests[1]);const e=requests[1].events[0];assert.equal(e.eventType,"_sdk_perf_environment");assert.equal(e.userId,"u");assert.equal(e.sessionId,"s");assert.equal(e.contextId,"c");assert.equal(e.timestamp,new Date(start).toISOString());
+  await client.tracker.flush();assert.equal(requests.length,2,"terminal filtered ACK is not retried");
+ } finally {q.dispose();client.tracker.close();}
 });

@@ -10,13 +10,17 @@ import Foundation
             var now = 0.0, o = GameAlgoPerformance.Options(sessionId: "session", buildId: "fixture")
             o.monitoringId = item["name"] as! String; o.enabled = input["enabled"] as? Bool ?? true
             o.sampleRate = input["sampleRate"] as? Double ?? 1; o.sampleKey = input["sampleKey"] as? String; o.now = { now }
-            o.firstWindowMs = input["firstWindowMs"] as? Double ?? 30000; o.windowMs = input["windowMs"] as? Double ?? 60000
-            o.maxWindows = input["maxWindows"] as? Int ?? 20; o.maxFaults = input["maxFaults"] as? Int ?? 4
+            o.wallNow = { now }; o.faultSampleRate = input["faultSampleRate"] as? Double ?? 1; o.emitPartialWindows = input["emitPartialWindows"] as? Bool ?? false
+            o.firstWindowMs = input["firstWindowMs"] as? Double ?? 300000; o.windowMs = input["windowMs"] as? Double ?? 300000
+            o.maxWindows = input["maxWindows"] as? Int ?? 1; o.maxFaults = input["maxFaults"] as? Int ?? 20
+            o.context = { item["context"] as? [String:Any] ?? [:] }; o.snapshot = { item["snapshot"] as? [String:Any] ?? [:] }
             let p = try GameAlgoPerformance(o)
             for op in item["ops"] as! [[Any]] {
                 switch op[0] as! String {
                 case "frame": now = op[1] as! Double; p.frame(now)
                 case "frames": for i in 0...(op[1] as! Int) { now = Double(i) * (op[2] as! Double); p.frame(now) }
+                case "breadcrumb": p.breadcrumb(op[1] as! String)
+                case "render": p.reportRenderFault(op[1] as! String, elapsedMs:op[2] as! Double)
                 case "invalid": p.frame(.nan)
                 case "clock": now = op[1] as! Double
                 case "scene": p.setScene(op[1] as! String)

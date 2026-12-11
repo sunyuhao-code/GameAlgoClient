@@ -29,7 +29,7 @@ try {
     const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
     const events = [];
     const monitor = createPerformanceMonitor({
-      enabled: true, sampleRate: 1, sessionId: "browser-session", buildId: "browser-test", monitoringId: "browser-monitor",
+      enabled: true, sampleRate: 1, maxWindows: 20, emitPartialWindows: true, sessionId: "browser-session", buildId: "browser-test", monitoringId: "browser-monitor",
       firstWindowMs: 80, windowMs: 80, sink: event => { events.push(event); return "accepted"; },
     });
     await sleep(180);
@@ -44,7 +44,7 @@ try {
 
     const manualEvents = [];
     const canvas = document.querySelector("canvas");
-    const manual = createPerformanceMonitor({ enabled: true, sampleRate: 1,
+    const manual = createPerformanceMonitor({ enabled: true, sampleRate: 1, maxWindows: 20, emitPartialWindows: true,
       sessionId: "manual-session", monitoringId: "manual-monitor", buildId: "browser-test", frameSource: "engine", canvas,
       sink: event => { manualEvents.push(event); return "accepted"; },
     });

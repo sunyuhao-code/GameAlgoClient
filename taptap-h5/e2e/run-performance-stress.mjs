@@ -38,7 +38,7 @@ try {
       batchUs.sort((a, b) => a - b);
       const snapshot = frames.snapshot();
       const storm = unique => {
-        const c = new PerformanceCollector({ enabled: true, sampleRate: 1, sessionId: "storm", monitoringId: unique ? "unique" : "repeat",
+        const c = new PerformanceCollector({ enabled: true, sampleRate: 1, sessionId: "storm", monitoringId: unique ? "unique" : "repeat", emitPartialWindows: true,
           buildId: "stress", frameSource: "engine", now: () => performance.now(), wallNow: () => Date.now() });
         const error = { name: "Error", message: "same error", stack: "at https://game.invalid/main.js?secret=omit:1" };
         const start = performance.now();
@@ -140,7 +140,9 @@ try {
     return { ...window.__soakStats(), status: window.__soakMonitor.status() };
   });
   report.soak.elapsedMs = Date.now() - started;
-  assert.ok(report.soak.frameIntervals > 0 && report.soak.status.pendingEvents === 0);
+  assert.ok(report.soak.callbackMs > 0 && report.soak.status.pendingEvents === 0);
+  assert.ok(report.soak.windows <= 1);
+  if (soakMs < 300000) assert.equal(report.soak.windows, 0, "short sessions must not emit partial samples");
   await mkdir(directory, { recursive: true });
   await writeFile(resolve(directory, "stress-result.json"), JSON.stringify(report, null, 2) + "\n");
   assert.deepEqual(report.failures, []);

@@ -23,11 +23,12 @@ The host defaults to `tt`; `host` can be injected. Supply a verified monotonic
 millisecond engine clock and unique ASCII monitoring ID. Matching on/off lifecycle
 and error callbacks are used when available; unsupported hooks require explicit
 pause/resume calls. Set `captureErrors: false` to disable automatic error capture.
-All hooks detach on disposal or window-budget exhaustion.
+Fault hooks remain after frame-budget exhaustion; all hooks detach on disposal.
 
-Default disabled; default enabled sample rate is 10%. There are 32 histogram
-buckets, at most 20 windows (first 30 seconds, then 60 observed seconds), 4 fault
-and 4 loading records, 8 fingerprint entries, 4 active spans and 16 pause reasons.
+Default disabled; measurement sampling defaults to 10%, independent errors to 100%.
+One full 5-minute window is collected by default, with no partial windows on flush,
+scene or pause. Limits: 20 error details (3/minute), 4 render faults, 4 loading
+records, 20 fingerprints, 8 breadcrumbs, 4 active spans and 16 pause reasons.
 Pause-reason overflow stays paused and sets `status().pauseLimitReached` until a
 new monitor is created. The memory queue holds at most 32 records of 4 KiB each.
 
@@ -41,3 +42,6 @@ remote policy or independent server quotas. Recreate it on session/identity chan
 Engine cadence is not GPU time. Explicit `startLoading`/`endLoading` measure spans;
 `reportError` records caught errors. Unsupported metrics are marked unavailable.
 Mobile host performance needs device validation before production rollout.
+
+Use the optional `performance-delivery` bridge for durable daily admission limits
+and the existing SDK tracker for HTTP. See [delivery](../performance/DELIVERY.md).
