@@ -4,13 +4,15 @@ import { resolve } from "node:path";
 import { build } from "vite";
 
 const root = resolve(import.meta.dirname, "..");
-await build({
+// Build independent entries separately: miniapp hosts also load index.js as a
+// standalone script without require(), so shared helper chunks are not allowed.
+for (const entry of ["index", "performance"]) await build({
   configFile: false,
   publicDir: false,
   logLevel: "warn",
   build: {
-    outDir: resolve(root, "crazygames/dist"), emptyOutDir: true, target: "es2019", sourcemap: true,
-    lib: { entry: resolve(root, "crazygames/src/index.ts"), formats: ["es", "cjs"], fileName: format => format === "cjs" ? "commonjs/index.js" : "index.js" },
+    outDir: resolve(root, "crazygames/dist"), emptyOutDir: entry === "index", target: "es2019", sourcemap: true,
+    lib: { entry: resolve(root, `crazygames/src/${entry}.ts`), formats: ["es", "cjs"], fileName: (format) => format === "cjs" ? `commonjs/${entry}.js` : `${entry}.js` },
     rollupOptions: { output: { exports: "named" } },
   },
 });

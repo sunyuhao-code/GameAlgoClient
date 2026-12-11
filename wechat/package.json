@@ -20,12 +20,18 @@
       "types": "./dist/types/wechat/src/index.d.ts",
       "import": "./dist/index.js",
       "require": "./dist/commonjs/index.js"
+    },
+    "./performance": {
+      "types": "./dist/types/wechat/src/performance.d.ts",
+      "import": "./dist/performance.js",
+      "require": "./dist/commonjs/performance.js"
     }
   },
   "files": [
     "dist/",
     "README.md",
-    "SERVER_HANDOFF.md"
+    "SERVER_HANDOFF.md",
+    "PERFORMANCE.md"
   ],
   "scripts": {
     "build": "node ../scripts/build-wechat.mjs",

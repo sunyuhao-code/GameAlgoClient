@@ -351,3 +351,8 @@ npm run check:godot:ios   # Xcode iPhone 模拟器：广告前台、退后台和
 ```
 
 跨实现的漂移守卫在 Node 侧，`npm run check` 就会跑（`rest-api/src/godot-sdk-drift.test.ts`），不需要装 Godot：它直接读 GDScript 源码，校验 `ALLOWED_PLATFORMS` 没有超出 `protocol/openapi.yaml` 的 platform enum。
+
+## Optional performance monitoring
+
+The independent performance module is disabled by default and starts only when
+explicitly created. See [integration and lifecycle instructions](../performance/INTEGRATION.md).

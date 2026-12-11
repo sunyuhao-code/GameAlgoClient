@@ -423,3 +423,8 @@ local client = httpManager:Create()
 ```
 
 官方 `HttpTransport.lua` 已包含这一兼容处理。接入游戏时应整体使用官方文件，不要额外添加基于 `rawget(_G, "http")` 的本地兜底补丁。
+
+## Optional performance monitoring
+
+The independent performance module is disabled by default and starts only when
+explicitly created. See [integration and lifecycle instructions](../performance/INTEGRATION.md).

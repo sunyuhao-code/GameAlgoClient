@@ -135,3 +135,8 @@ Official references: [initialization](https://docs.crazygames.com/sdk/intro/),
 [video ads](https://docs.crazygames.com/sdk/video-ads/),
 [device info](https://docs.crazygames.com/sdk/user/#system-info),
 [data](https://docs.crazygames.com/sdk/data/).
+
+## Optional performance monitoring
+
+The independent performance module is disabled by default and starts only when
+explicitly created. See [integration and lifecycle instructions](PERFORMANCE.md).

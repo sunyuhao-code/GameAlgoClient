@@ -13,8 +13,8 @@
     "check:web:multiplayer": "npm run build:web && node taptap-h5/e2e/run-multiplayer-demo-test.mjs",
     "check:web:webview": "npm run build:web && node taptap-h5/e2e/run-ios-webview-test.mjs",
     "check:web": "npm run check:taptap-h5",
-    "check:core": "npm run build:runtime && npm run check:web && node --test rest-api/src/*.test.ts && npm run check:web:pack && npm run check:wechat && npm run check:wechat:pack && npm run check:crazygames && npm run check:crazygames:pack && npm run check:douyin && npm run check:douyin:pack",
-    "check": "npm run build:runtime && npm run check:web && node --test rest-api/src/*.test.ts && npm run check:web:e2e && npm run check:web:webview && npm run check:web:pack && npm run check:wechat && npm run check:wechat:pack && npm run check:crazygames && npm run check:crazygames:pack && npm run check:douyin && npm run check:douyin:pack",
+    "check:core": "npm run build:runtime && npm run check:web && node --test rest-api/src/*.test.ts && npm run check:web:pack && npm run check:wechat && npm run check:wechat:pack && npm run check:crazygames && npm run check:crazygames:pack && npm run check:douyin && npm run check:douyin:pack && npm run check:performance:adapters && npm run check:performance:pack",
+    "check": "npm run build:runtime && npm run check:web && node --test rest-api/src/*.test.ts && npm run check:web:e2e && npm run check:web:webview && npm run check:web:pack && npm run check:wechat && npm run check:wechat:pack && npm run check:crazygames && npm run check:crazygames:pack && npm run check:douyin && npm run check:douyin:pack && npm run check:performance:adapters && npm run check:performance:pack",
     "check:godot": "node scripts/run-godot-tests.mjs",
     "check:godot:core": "node scripts/run-godot-tests.mjs --core",
     "check:godot:http": "python3 scripts/test-godot-http-timeout.py",
@@ -34,8 +34,12 @@
     "build:douyin": "node scripts/build-douyin.mjs",
     "check:douyin": "npm run build:douyin && node --test douyin/src/*.test.ts",
     "check:douyin:pack": "node scripts/check-douyin-package.mjs",
-    "check:performance": "node node_modules/typescript/bin/tsc -p performance/tsconfig.json && npm run build:taptap-h5 && node --test taptap-h5/src/performance*.test.ts && node --import ./scripts/use-built-h5.mjs --test taptap-h5/src/performance*.test.ts && node scripts/check-performance-package.mjs",
-    "check:performance:e2e": "npm run build:taptap-h5 && node taptap-h5/e2e/run-performance-test.mjs"
+    "check:performance": "node node_modules/typescript/bin/tsc -p performance/tsconfig.json && npm run build:taptap-h5 && node --test taptap-h5/src/performance*.test.ts && node --import ./scripts/use-built-h5.mjs --test taptap-h5/src/performance*.test.ts && node scripts/check-performance-package.mjs && npm run check:performance:adapters",
+    "check:performance:e2e": "npm run build:taptap-h5 && node taptap-h5/e2e/run-performance-test.mjs",
+    "check:performance:stress": "npm run build:taptap-h5 && node taptap-h5/e2e/run-performance-stress.mjs",
+    "check:performance:adapters": "node --test performance/*.test.ts",
+    "check:performance:native": "node scripts/check-performance-native.mjs",
+    "check:performance:pack": "node scripts/check-performance-adapter-packages.mjs"
   },
   "dependencies": {
     "yaml": "^2.8.1"

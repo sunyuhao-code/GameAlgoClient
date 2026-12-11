@@ -20,13 +20,19 @@
       "types": "./dist/types/douyin/src/index.d.ts",
       "import": "./dist/index.js",
       "require": "./dist/commonjs/index.js"
+    },
+    "./performance": {
+      "types": "./dist/types/douyin/src/performance.d.ts",
+      "import": "./dist/performance.js",
+      "require": "./dist/commonjs/performance.js"
     }
   },
   "files": [
     "dist/",
     "README.md",
     "SERVER_HANDOFF.md",
-    "VALIDATION.md"
+    "VALIDATION.md",
+    "PERFORMANCE.md"
   ],
   "scripts": {
     "build": "node ../scripts/build-douyin.mjs",

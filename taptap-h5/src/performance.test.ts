@@ -224,6 +224,29 @@ test("expired records are dropped before sink transfer", async () => {
   await monitor.dispose();
 });
 
+test("ignored cancellation never overlaps sink calls, and late acknowledgement is honored", async () => {
+  const h = host();
+  let calls = 0;
+  let finish: ((value: PerformanceSinkResult) => void) | undefined;
+  const monitor = h.create({ sinkTimeoutMs: 10, sink: () => {
+    calls++;
+    return new Promise<PerformanceSinkResult>(resolve => { finish = resolve; });
+  } });
+  const first = monitor.flush();
+  await Promise.resolve();
+  h.fireTimeout(10);
+  await first;
+  for (let i = 0; i < 20; i++) await monitor.flush();
+  assert.equal(calls, 1);
+  assert.equal(monitor.status().sinkUnresponsive, true);
+  finish!("accepted");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(monitor.status().sinkUnresponsive, false);
+  assert.equal(monitor.status().acceptedBySink, 1);
+  assert.equal(monitor.pendingEvents().length, 0);
+  await monitor.dispose();
+});
+
 test("optional public-API sink works with the existing client without patching its methods", async () => {
   const batches: Array<{ events: Array<{ eventType: string; payload: Record<string, unknown>; sessionId: string }> }> = [];
   const client = new GameAlgoWebClient({

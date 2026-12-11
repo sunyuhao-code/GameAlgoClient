@@ -13,6 +13,7 @@ internal static class ManagedTests
     public static void Main()
     {
         JsonTests.Run();
+        PerformanceTests.Run();
         var context = new UnityContext();
         SynchronizationContext.SetSynchronizationContext(context);
         var bridge = new BridgeDispatcher();

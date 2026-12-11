@@ -201,3 +201,8 @@ SDK 会在每个请求里发送 `X-GameAlgo-Key`，按 `ttlSeconds` 缓存 `/v1/
 ```bash
 swift test
 ```
+
+## Optional performance monitoring
+
+The independent performance module is disabled by default and starts only when
+explicitly created. See [integration and lifecycle instructions](../performance/INTEGRATION.md).

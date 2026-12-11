@@ -59,6 +59,7 @@ export interface H5PerformanceMonitor {
     longTasksAvailable: boolean;
     sinkFailures: number;
     sinkPending: boolean;
+    sinkUnresponsive: boolean;
   };
 }
 
@@ -87,6 +88,8 @@ export function createPerformanceMonitor(options: H5PerformanceOptions): H5Perfo
   let disposed = false;
   let captureStopped = false;
   let activeFlush: Promise<void> | undefined;
+  let sinkAttempt: Promise<PerformanceSinkResult> | undefined;
+  let sinkTimedOut = false;
   let sinkFailures = 0;
   let contextLostAt: number | undefined;
   let rendererRecoveryStartedAt: number | undefined;
@@ -169,13 +172,26 @@ export function createPerformanceMonitor(options: H5PerformanceOptions): H5Perfo
   }
 
   async function transferEvent(event: PerformanceEvent): Promise<PerformanceSinkResult> {
+    // AbortSignal is cooperative. A timeout must not start more calls while the
+    // previous sink is still running, even if that sink ignores cancellation.
+    if (sinkAttempt) return "retry";
     const controller = new AbortController();
     let deadline: unknown;
+    const attempt = Promise.resolve().then(() => options.sink!(event, controller.signal)).catch(() => "retry" as const);
+    sinkAttempt = attempt;
+    sinkTimedOut = false;
+    const completion = attempt.then(result => {
+      if (sinkAttempt === attempt) { sinkAttempt = undefined; sinkTimedOut = false; }
+      // A late acknowledgement still transfers ownership of this same record.
+      if (result === "accepted" || result === "drop") collector.settle(event.id, result === "accepted");
+      return result;
+    });
     try {
       return await Promise.race([
-        Promise.resolve().then(() => options.sink!(event, controller.signal)),
+        completion,
         new Promise<PerformanceSinkResult>(resolve => {
           deadline = runtime.setTimeout(() => {
+            sinkTimedOut = true;
             controller.abort();
             resolve("retry");
           }, sinkTimeout);
@@ -279,7 +295,7 @@ export function createPerformanceMonitor(options: H5PerformanceOptions): H5Perfo
       await transfer();
     },
     pendingEvents() { return collector.pending(); },
-    status() { return { ...collector.status(), longTasksAvailable, sinkFailures, sinkPending: !!activeFlush }; },
+    status() { return { ...collector.status(), longTasksAvailable, sinkFailures, sinkPending: !!activeFlush || !!sinkAttempt, sinkUnresponsive: sinkTimedOut }; },
   };
 }
 

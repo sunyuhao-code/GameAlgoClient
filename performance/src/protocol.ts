@@ -11,7 +11,7 @@ export type PerformanceValue = string | number | boolean | null;
 export type PerformancePayload = Readonly<Record<string, PerformanceValue>>;
 export type PerformanceEventType =
   | "_sdk_perf_environment" | "_sdk_perf_window" | "_sdk_perf_loading" | "_sdk_perf_fault";
-export type FrameSource = "engine" | "raf";
+export type FrameSource = "engine" | "raf" | "display" | "none";
 export type WindowCloseReason = "interval" | "manual" | "scene" | "pause" | "dispose" | "budget_exhausted";
 
 export interface PerformanceEvent {

@@ -16,6 +16,10 @@
     ".": {
       "types": "./index.d.ts",
       "import": "./index.js"
+    },
+    "./performance": {
+      "types": "./performance.d.ts",
+      "import": "./performance.js"
     }
   },
   "types": "./index.d.ts",
@@ -23,7 +27,10 @@
   "files": [
     "index.js",
     "index.d.ts",
-    "README.md"
+    "README.md",
+    "performance.js",
+    "performance.d.ts",
+    "PERFORMANCE.md"
   ],
   "dependencies": {
     "@gamepropel/sdk-taptap-h5": "2.5.2"

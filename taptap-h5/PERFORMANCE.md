@@ -7,8 +7,9 @@ storage, network transport or third-party dependency. It never patches SDK metho
 The monitor is **disabled by default**. This first delivery provides portable
 aggregation, the H5 host adapter, bounded local records and a sink interface.
 Server-managed performance budgets, event registration, dashboards, durable
-delivery and other SDK adapters are separate work; this package does not enable
-them or silently exempt events from existing quotas.
+delivery are separate work; this package does not enable
+them or silently exempt events from existing quotas. Other SDKs have optional
+adapters described in `performance/README.md` in the source repository.
 
 ## Local validation without uploading
 
@@ -54,6 +55,9 @@ The sink receives immutable records and an `AbortSignal`. It returns:
 
 Throws, invalid return values and timeouts behave as `retry`. Sink calls are
 serialized. Default timeout and foreground transfer interval are both 5 seconds.
+If a sink ignores cancellation, further calls wait until that original call
+settles. `sinkUnresponsive` exposes this condition; late admission still settles
+the original record. Disposal does not wait forever for a non-cooperative sink.
 Automatic transfer runs while collection is active; after budget exhaustion or
 disposal, use an explicit `flush()` to retry any retained records.
 Respect the abort signal, make retries idempotent using `event.id`, and do not
@@ -93,6 +97,8 @@ Call `setScene`, `pause` and `resume` alongside those application actions.
 
 - Page visibility, pagehide/pageshow and freeze/resume are handled automatically.
   Pauses are idempotent per reason; overlapping causes must each be resumed.
+  At most 16 distinct reasons are retained. Overflow sets `pauseLimitReached` and
+  leaves collection paused until the monitor is recreated.
 - The first frame after a scene/pause boundary establishes the timestamp. Background time and
   intervals spanning scene changes are excluded. Foreground long gaps are retained.
   Ordinary window boundaries preserve the previous frame timestamp, including a
@@ -137,10 +143,11 @@ npm run check:performance       # portable types, source/dist tests, import isol
 npm run check:taptap-h5         # existing H5 suite plus performance tests, source and minified dist
 npm run check:web:pack          # actual tarball, legacy compatibility and exported types
 npm run check:performance:e2e   # local headless Chrome: actual rAF, stall, observers and lifecycle
+npm run check:performance:stress # 10M intervals, 400k errors, 5000 lifecycles, sink failure, 120s soak
 ```
 
 The browser command requires Chrome/Chromium (or `GAMEALGO_CHROME_PATH`) and fails
 if unavailable. It uses an in-memory page and synthetic local sinks, with no live
 credentials or server writes. Browser results and bundle checks go under
 `.build/performance/`. Mobile TapTap hosts, real iOS/Android devices, sustained
-overhead measurements and production ingestion are not covered by desktop tests.
+mobile overhead and production ingestion are not covered by desktop tests.

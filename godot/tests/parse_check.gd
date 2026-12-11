@@ -3,6 +3,8 @@ extends SceneTree
 ## Fails closed if any SDK script does not compile or its dependencies do not resolve.
 
 const SCRIPTS := [
+	"res://addons/gamealgo/gamealgo_performance.gd",
+	"res://addons/gamealgo/gamealgo_performance_node.gd",
 	"res://addons/gamealgo/gamealgo_client.gd",
 	"res://addons/gamealgo/gamealgo_tracker.gd",
 	"res://addons/gamealgo/gamealgo_util.gd",

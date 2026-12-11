@@ -65,6 +65,7 @@ export class PerformanceCollector {
   private acceptedEvents = 0;
   private longTasksAvailable = false;
   private runtimeErrorsAvailable = false;
+  private pauseLimitReached = false;
 
   constructor(options: PerformanceCollectorOptions) {
     this.options = { ...options };
@@ -90,7 +91,7 @@ export class PerformanceCollector {
   }
 
   get active(): boolean { return this.sampled && !this.stopped && !this.disposed; }
-  get collecting(): boolean { return this.active && this.pauses.size === 0; }
+  get collecting(): boolean { return this.active && this.pauses.size === 0 && !this.pauseLimitReached; }
   get windowDue(): boolean { return this.collecting && this.frames.totalMs >= (this.windows === 0 ? this.firstWindowMs : this.windowMs); }
 
   /** Set by a host adapter after successfully installing its optional observers. */
@@ -101,7 +102,7 @@ export class PerformanceCollector {
 
   /** Returns whether a window is due. The adapter closes it outside the frame callback. */
   frame(timestampMs: number): boolean {
-    if (!this.collecting) return false;
+    if (!this.collecting || this.options.frameSource === "none") return false;
     this.frames.record(timestampMs);
     return this.windowDue;
   }
@@ -115,7 +116,9 @@ export class PerformanceCollector {
 
   /** Idempotent per reason; resume only removes that reason. */
   pause(reason: string): void {
-    if (!this.active || this.pauses.has(reason) || this.pauses.size >= 16) return;
+    reason = boundedText(reason, 64);
+    if (!this.active || this.pauses.has(reason)) return;
+    if (this.pauses.size >= 16) { this.pauseLimitReached = true; return; }
     if (this.pauses.size === 0) this.closeWindow("pause");
     this.pauses.add(reason);
     this.pauseEpoch++;
@@ -123,6 +126,7 @@ export class PerformanceCollector {
   }
 
   resume(reason: string): void {
+    reason = boundedText(reason, 64);
     if (!this.pauses.delete(reason) || this.pauses.size > 0) return;
     this.frames.breakSequence();
     this.windowStart = this.options.now();
@@ -242,6 +246,7 @@ export class PerformanceCollector {
     return {
       enabled: this.enabled, sampled: this.sampled, active: this.active, collecting: this.collecting,
       disposed: this.disposed, budgetExhausted: this.stopped,
+      pauseLimitReached: this.pauseLimitReached,
       windows: this.windows, faultEvents: this.faultEvents, loadingEvents: this.loadingEvents,
       pendingEvents: this.queue.length, acceptedBySink: this.acceptedEvents, droppedEvents: this.droppedEvents,
     };
