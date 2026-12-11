@@ -71,10 +71,16 @@ soak did not. Evidence: `.build/performance/stress-result.json`.
 
 ## Remaining integration boundaries
 
-- New tracker delivery has **not** been rerun end-to-end on Android/iOS/Godot mobile
-  simulators. Earlier collector-only simulator evidence does not cover this change.
-- Server standard-event registration/classification and actual ingestion are pending
-  by request. `acceptedByTracker` is not a stored-event count.
+- The existing-tracker route has now been exercised on Android/iOS and Godot on
+  both mobile simulators, real Chrome, JS host adapters and Lua. The SDK-owned
+  fixture uses the unchanged server ingestion/direct-writer implementations and
+  a durable MySQL observation sink. See [full run report](full/README.md).
+- One existing Android identity/persistence failure remains: initializing without
+  a user, then fetching for an explicit user, can strand the previous storage
+  namespace's pending events after restart. Fixed-user initialization passed.
+- Production standard-event registration/classification remains pending. Only the
+  disposable local test game's catalog was configured. Production Kafka/warehouse
+  ingestion was not tested. `acceptedByTracker` is not a stored-event count.
 - File/host persistence coordination limits are documented in DELIVERY.md. Data
   clearing and separate devices/profiles can split local budgets; server quota
   enforcement remains necessary. No production or hours-long stability claim.

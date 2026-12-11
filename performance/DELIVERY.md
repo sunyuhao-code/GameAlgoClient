@@ -55,6 +55,11 @@ but `stored: 0` can mean filtering, not successful storage.
 - Freeze the intended user/session/context in the tracker callback. Check current
   identity before and after reservation; dispose/recreate on identity changes.
   Async callbacks must use captured identity, never look up a different user later.
+- Android integration validation found an existing SDK persistence boundary when
+  anonymous initialization is followed by an explicit-user fetch: after restart,
+  pending records can remain in the original namespace. Initialize with the known
+  user in `GameAlgoFetchConfigRequest initialRequest`; do not treat the perf
+  bridge as a migration mechanism for old SDK queues. See `full/README.md`.
 - Collectors stay on the engine thread. Java/Swift bridges run admission in a
   worker/task; their identity callbacks must be thread-safe. Unity/Lua/Godot use
   their owning update loop. Native persistence failures drop diagnostic records.

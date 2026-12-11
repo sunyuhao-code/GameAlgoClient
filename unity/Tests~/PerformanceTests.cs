@@ -17,6 +17,8 @@ internal static class PerformanceTests
         driver.Configure(options);
         Check(!driver.Monitor.IsActive && Application.LogListenerCount == 0, "default-off driver has no hooks");
         options.Enabled = true; driver.Configure(options);
+        // Inspect short lifecycle windows explicitly; production defaults omit them.
+        options.EmitPartialWindows = true; options.MaxWindows = 8; driver.Configure(options);
         Check(driver.enabled && Application.LogListenerCount == 1, "explicit configuration attaches one hook");
         Invoke(driver, "Update"); now = 16; Invoke(driver, "Update");
         Application.EmitLog("ignored", LogType.Log);
@@ -37,9 +39,11 @@ internal static class PerformanceTests
         Check(windows.All(e => (bool)e.Payload["runtime_errors_available"]), "observer capability is recorded");
         Check(windows.Sum(e => Convert.ToDouble(e.Payload["interval_sum_ms"])) == 32, "background gap is excluded");
 
-        options.MaxWindows = 1; options.FirstWindowMs = 1; driver.Configure(options);
+        options.EmitPartialWindows = false; options.MaxWindows = 1; options.FirstWindowMs = 1; driver.Configure(options);
         now = 2000; Invoke(driver, "Update"); now = 2016; Invoke(driver, "Update");
-        Check(!driver.enabled && Application.LogListenerCount == 0, "budget exhaustion stops callbacks");
+        Check(driver.enabled && Application.LogListenerCount == 1 && !driver.Monitor.IsCollecting, "window exhaustion retains fault observation");
+        Application.EmitLog("post-window failure", LogType.Error);
+        Check(driver.Monitor.PendingEvents().Any(e => e.Type == "_sdk_perf_fault"), "post-window errors remain observable");
         driver.Configure(options);
         Check(driver.enabled && Application.LogListenerCount == 1, "new session can restart an exhausted driver");
         Invoke(driver, "OnDestroy");
