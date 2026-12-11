@@ -1,5 +1,6 @@
+import assert from "node:assert/strict";
 import { readdir, readFile } from "node:fs/promises";
-import { resolve } from "node:path";
+import { dirname, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const root = resolve(import.meta.dirname, "..");
@@ -35,11 +36,19 @@ if (sdk.GAMEALGO_WEB_SDK_VERSION !== packageJson.version) {
 }
 
 const builtJsFiles = await collectFiles(resolve(root, "taptap-h5/dist"), (name) => name.endsWith(".js"));
+let checkedExports = 0;
 for (const file of builtJsFiles) {
   const source = await readFile(file, "utf8");
   if (/quickjs-emscripten|new Worker\(|script-worker|rust-script-runtime|node:child_process/.test(source)) {
     throw new Error(`TapTap H5 package must not include QuickJS/WASM/Worker/Node runtime code: ${file}`);
   }
+  const sourcePath = resolve(root, relative(resolve(root, "taptap-h5/dist"), file).replace(/\.js$/, ".ts"));
+  const [original, published] = await Promise.all([
+    import(pathToFileURL(sourcePath)),
+    import(pathToFileURL(file)),
+  ]);
+  assert.deepEqual(moduleApi(published), moduleApi(original), `Minification changed the API of ${relative(root, file)}`);
+  checkedExports += Object.keys(original).length;
 }
 const wasmFiles = await collectFiles(resolve(root, "taptap-h5/dist"), (name) => name.endsWith(".wasm"));
 if (wasmFiles.length > 0) {
@@ -55,9 +64,47 @@ for (const file of sourceMaps) {
     || sourceMap.sourcesContent.some((source) => typeof source !== "string" || source.length === 0)) {
     throw new Error(`Source map does not embed its TypeScript source: ${file}`);
   }
+  for (const [index, source] of sourceMap.sources.entries()) {
+    assert.ok(source.endsWith(".ts"), `Source map must point to TypeScript, not intermediate JavaScript: ${file}`);
+    const original = await readFile(resolve(dirname(file), source), "utf8");
+    assert.equal(sourceMap.sourcesContent[index], original, `Source map embeds stale TypeScript: ${file}`);
+  }
 }
 
-console.log(`Web package contract passed: version=${packageJson.version}, sourceMaps=${sourceMaps.length}`);
+console.log(`Web package contract passed: version=${packageJson.version}, sourceMaps=${sourceMaps.length}, unchangedExports=${checkedExports}`);
+
+function moduleApi(module) {
+  return Object.fromEntries(Object.keys(module).sort().map((name) => [name, describeValue(module[name])]));
+}
+
+function describeValue(value, includeMembers = true) {
+  if (typeof value !== "function") return value;
+  return {
+    name: value.name,
+    length: value.length,
+    ...(includeMembers ? {
+      static: describeProperties(value, ["name", "length", "prototype", "caller", "arguments"]),
+      prototype: value.prototype ? describeProperties(value.prototype, ["constructor"]) : undefined,
+    } : {}),
+  };
+}
+
+function describeProperties(value, omitted) {
+  return Object.fromEntries(Object.getOwnPropertyNames(value).filter((name) => !omitted.includes(name)).sort().map((name) => {
+    const descriptor = Object.getOwnPropertyDescriptor(value, name);
+    return [name, {
+      enumerable: descriptor.enumerable,
+      configurable: descriptor.configurable,
+      ...("value" in descriptor ? {
+        writable: descriptor.writable,
+        value: describeValue(descriptor.value, false),
+      } : {
+        get: describeValue(descriptor.get, false),
+        set: describeValue(descriptor.set, false),
+      }),
+    }];
+  }));
+}
 
 async function collectFiles(directory, select) {
   const result = [];

@@ -678,6 +678,18 @@ Run `npm run check:web:multiplayer` for a real two-page Chrome E2E, or see
 
 ## Compatibility checks
 
+`npm run build:taptap-h5` type-checks the source and generates declarations with
+TypeScript, then minifies each emitted JavaScript module with esbuild. The npm
+package retains its ESM module paths, exports, public methods and property names,
+and function/class `name` values. Declarations remain unchanged, and JavaScript
+source maps are regenerated back to the original embedded TypeScript source.
+The same build runs automatically during `npm pack` / `npm publish`.
+
+`npm run check:taptap-h5` runs the H5 tests against both source and minified
+JavaScript. After a build, `npm run check:taptap-h5:dist` checks export names,
+callable names/arity, prototype/static members and source maps, then runs the
+existing H5 tests against the publishable JavaScript modules.
+
 `npm run check:web:e2e` runs the packaged SDK in Chrome. On macOS with Xcode
 installed, `npm run check:web:webview` builds a minimal native iOS app and runs
 the same fixture twice inside a real iPhone Simulator `WKWebView`. The WebView

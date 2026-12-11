@@ -1,6 +1,6 @@
 {
   "name": "@gamealgo/web",
-  "version": "2.5.1",
+  "version": "2.5.2",
   "description": "Compatibility entry for the GameGrowth TapTap H5 SDK; new integrations use @gamepropel/sdk-taptap-h5",
   "repository": {
     "type": "git",
@@ -26,7 +26,7 @@
     "README.md"
   ],
   "dependencies": {
-    "@gamepropel/sdk-taptap-h5": "2.5.1"
+    "@gamepropel/sdk-taptap-h5": "2.5.2"
   },
   "publishConfig": {
     "access": "public"

@@ -21,7 +21,8 @@
     "check:godot:ios": "node scripts/test-godot-ios-session.mjs",
     "build:godot-runtime": "node scripts/build-godot-runtime.mjs",
     "build:taptap-h5": "node scripts/build-taptap-h5.mjs",
-    "check:taptap-h5": "npm run build:taptap-h5 && node --test taptap-h5/src/*.test.ts",
+    "check:taptap-h5": "npm run build:taptap-h5 && node --test taptap-h5/src/*.test.ts && npm run check:taptap-h5:dist",
+    "check:taptap-h5:dist": "node scripts/check-web-package.mjs && node --import ./scripts/use-built-h5.mjs --test taptap-h5/src/*.test.ts",
     "build:wechat": "node scripts/build-wechat.mjs",
     "check:wechat": "npm run build:wechat && node --test wechat/src/*.test.ts",
     "check:wechat:pack": "node scripts/check-wechat-package.mjs",
@@ -39,6 +40,7 @@
   },
   "devDependencies": {
     "@types/node": "^24.3.0",
+    "esbuild": "0.27.3",
     "playwright-core": "^1.63.0",
     "typescript": "^5.9.3",
     "vite": "^8.3.0"
