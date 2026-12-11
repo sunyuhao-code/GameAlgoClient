@@ -22,7 +22,7 @@
     "build:godot-runtime": "node scripts/build-godot-runtime.mjs",
     "build:taptap-h5": "node scripts/build-taptap-h5.mjs",
     "check:taptap-h5": "npm run build:taptap-h5 && node --test taptap-h5/src/*.test.ts && npm run check:taptap-h5:dist",
-    "check:taptap-h5:dist": "node scripts/check-web-package.mjs && node --import ./scripts/use-built-h5.mjs --test taptap-h5/src/*.test.ts",
+    "check:taptap-h5:dist": "node scripts/check-web-package.mjs && node --import ./scripts/use-built-h5.mjs --test taptap-h5/src/*.test.ts && node node_modules/typescript/bin/tsc -p performance/tsconfig.json && node scripts/check-performance-package.mjs",
     "build:wechat": "node scripts/build-wechat.mjs",
     "check:wechat": "npm run build:wechat && node --test wechat/src/*.test.ts",
     "check:wechat:pack": "node scripts/check-wechat-package.mjs",
@@ -33,7 +33,9 @@
     "check:crazygames:probe": "node crazygames/probe/serve.mjs",
     "build:douyin": "node scripts/build-douyin.mjs",
     "check:douyin": "npm run build:douyin && node --test douyin/src/*.test.ts",
-    "check:douyin:pack": "node scripts/check-douyin-package.mjs"
+    "check:douyin:pack": "node scripts/check-douyin-package.mjs",
+    "check:performance": "node node_modules/typescript/bin/tsc -p performance/tsconfig.json && npm run build:taptap-h5 && node --test taptap-h5/src/performance*.test.ts && node --import ./scripts/use-built-h5.mjs --test taptap-h5/src/performance*.test.ts && node scripts/check-performance-package.mjs",
+    "check:performance:e2e": "npm run build:taptap-h5 && node taptap-h5/e2e/run-performance-test.mjs"
   },
   "dependencies": {
     "yaml": "^2.8.1"

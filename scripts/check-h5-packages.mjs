@@ -35,6 +35,11 @@ try {
 import assert from "node:assert/strict";
 import * as current from "@gamepropel/sdk-taptap-h5";
 import * as legacy from "@gamealgo/web";
+import { createPerformanceMonitor } from "@gamepropel/sdk-taptap-h5/performance";
+const optional = createPerformanceMonitor({ sessionId: "package-test", buildId: "package-test" });
+assert.equal(optional.status().enabled, false);
+assert.equal(optional.pendingEvents().length, 0);
+await optional.dispose();
 assert.deepEqual(Object.keys(current), Object.keys(legacy));
 for (const key of Object.keys(current)) assert.equal(current[key], legacy[key], key);
 assert.equal(current.GameAlgoTapTapH5Client, legacy.GameAlgoWebClient);
@@ -90,6 +95,9 @@ try {
   await writeFile(join(directory, "types.mts"), `
 import { GamePropelTapTapH5Client, type GamePropelTapTapH5ClientOptions } from "@gamepropel/sdk-taptap-h5";
 import { GameAlgoWebClient, type GameAlgoWebClientOptions } from "@gamealgo/web";
+import { createPerformanceMonitor, type PerformanceSink } from "@gamepropel/sdk-taptap-h5/performance";
+const sink: PerformanceSink = event => event.type === "_sdk_perf_window" ? "accepted" : "drop";
+createPerformanceMonitor({ sessionId: "types", buildId: "types", sink }).dispose();
 declare const options: GamePropelTapTapH5ClientOptions;
 const oldOptions: GameAlgoWebClientOptions = options;
 const current: GamePropelTapTapH5Client = GameAlgoWebClient.init(oldOptions);

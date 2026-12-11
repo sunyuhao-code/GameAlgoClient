@@ -695,3 +695,10 @@ installed, `npm run check:web:webview` builds a minimal native iOS app and runs
 the same fixture twice inside a real iPhone Simulator `WKWebView`. The WebView
 check covers parameter experiments, DDA, IndexedDB identity persistence, session
 lifecycle, event upload, and allow-listed URL attribution.
+
+## Optional performance monitoring
+
+Performance monitoring is available through the explicit
+`@gamepropel/sdk-taptap-h5/performance` subpath and is disabled by default.
+See [PERFORMANCE.md](./PERFORMANCE.md) for local validation, game-loop integration,
+sink semantics and the current experimental scope.
