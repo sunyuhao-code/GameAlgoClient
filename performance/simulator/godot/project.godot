@@ -1,0 +1,20 @@
+config_version=5
+[application]
+config/name="Godot Performance"
+config/icon="res://icon.svg"
+run/main_scene="res://main.tscn"
+[display]
+window/size/viewport_width=720
+window/size/viewport_height=1280
+window/stretch/mode="canvas_items"
+window/handheld/orientation=1
+[rendering]
+renderer/rendering_method="mobile"
+renderer/rendering_method.mobile="mobile"
+renderer/rendering_method.android="gl_compatibility"
+rendering_device/driver.ios="metal"
+rendering_device/driver.android="vulkan"
+rendering_device/fallback_to_opengl3=true
+environment/defaults/default_clear_color=Color(0.06,0.08,0.13,1)
+
+textures/vram_compression/import_etc2_astc=true
