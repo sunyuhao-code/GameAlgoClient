@@ -45,8 +45,9 @@ public actor GameAlgoEventTracker {
     private let now: @Sendable () -> Date
     private let logger: GameAlgoLogHandler?
     private let storage: (any GameAlgoCacheStorage)?
-    private let persistenceKey: String?
-    private let milestonePersistenceKey: String?
+    private let persistenceKeyPrefix: String?
+    private var persistenceKey: String?
+    private var milestonePersistenceKey: String?
 
     private var userId: String?
     private var sessionId = UUID().uuidString
@@ -105,6 +106,7 @@ public actor GameAlgoEventTracker {
         initialAppVersion: String? = nil,
         storage: (any GameAlgoCacheStorage)? = nil,
         persistenceKey: String? = nil,
+        persistenceKeyPrefix: String? = nil,
         sessionSeqAllocator: (@Sendable (String) -> Int)? = nil,
         logger: GameAlgoLogHandler? = nil,
         now: @escaping @Sendable () -> Date = { Date() }
@@ -118,6 +120,7 @@ public actor GameAlgoEventTracker {
         self.sessionStartDate = now()
         self.logger = logger
         self.storage = storage
+        self.persistenceKeyPrefix = persistenceKeyPrefix
         self.persistenceKey = persistenceKey
         self.milestonePersistenceKey = persistenceKey.map { "\($0):milestones" }
         self.sessionSeqAllocator = sessionSeqAllocator
@@ -211,6 +214,9 @@ public actor GameAlgoEventTracker {
         }
         if let isDebug {
             self.isDebug = isDebug
+        }
+        if let cleanedUserId = clean(self.userId) {
+            rebindPersistenceScope(to: cleanedUserId)
         }
         syncLifecycleSession()
     }
@@ -498,7 +504,8 @@ public actor GameAlgoEventTracker {
         payload: JSONValue = .object([:]),
         userId: String? = nil,
         sessionId: String? = nil,
-        contextId: String? = nil
+        contextId: String? = nil,
+        timestamp: String? = nil
     ) -> Bool {
         guard let resolvedUserId = clean(userId ?? self.userId) else {
             return false
@@ -506,7 +513,10 @@ public actor GameAlgoEventTracker {
         let resolvedSessionId = clean(sessionId) ?? self.sessionId
         let resolvedContextId = clean(contextId ?? (resolvedSessionId == self.sessionId ? self.contextId : nil)) ?? ""
 
-        let eventDate = now()
+        let cleanedTimestamp = clean(timestamp)
+        let parsedTimestamp = cleanedTimestamp.flatMap(Self.isoDate)
+        let eventDate = parsedTimestamp ?? now()
+        let eventTimestamp = parsedTimestamp != nil ? cleanedTimestamp! : GameAlgoEventBatchUploader.isoTimestamp(eventDate)
         var normalizedPayload = normalizePayload(payload, eventType: eventType)
         let milestone = eventType == "milestone"
             ? prepareMilestone(
@@ -530,7 +540,7 @@ public actor GameAlgoEventTracker {
             sessionId: resolvedSessionId,
             eventType: eventType,
             isDebug: isDebug,
-            timestamp: GameAlgoEventBatchUploader.isoTimestamp(eventDate),
+            timestamp: eventTimestamp,
             createdLocalAt: GameAlgoEventBatchUploader.localTimestamp(eventDate),
             accountUserId: accountUserId,
             payload: normalizedPayload
@@ -985,23 +995,84 @@ public actor GameAlgoEventTracker {
         return min(60.0, pow(2.0, Double(exponent)))
     }
 
-    private func persistPendingQueue() {
+    private func rebindPersistenceScope(to nextUserId: String) {
+        guard let storage, let persistenceKeyPrefix, !persistenceKeyPrefix.isEmpty else { return }
+        let nextKey = persistenceKeyPrefix + nextUserId
+        guard nextKey != persistenceKey else { return }
+        let previousKey = persistenceKey
+        if lifecycleEnabled {
+            importLifecycleEvents()
+        }
+        persistenceKey = nextKey
+        milestonePersistenceKey = "\(nextKey):milestones"
+
+        reachedMilestoneKeys.removeAll()
+        pendingMilestoneKeys.removeAll()
+        if let milestonePersistenceKey,
+           let raw = try? storage.loadValue(cacheKey: milestonePersistenceKey),
+           let data = raw.data(using: .utf8),
+           let restored = try? JSONDecoder().decode([String].self, from: data) {
+            reachedMilestoneKeys.formUnion(restored)
+        }
+
+        if let raw = try? storage.loadValue(cacheKey: nextKey), !raw.isEmpty {
+            let decoder = JSONDecoder()
+            var known = Set((retryBatch + inflightBatch + queue).compactMap(\.eventId))
+            let restored = raw.split(separator: "\n").compactMap { line in
+                try? decoder.decode(GameAlgoEvent.self, from: Data(line.utf8))
+            }
+            for event in restored {
+                let id = event.eventId ?? ""
+                if id.isEmpty || known.insert(id).inserted {
+                    retryBatch.append(event)
+                }
+            }
+            if !retryBatch.isEmpty { hasPersistedQueue = true }
+        }
+
+        let migrated: Bool
         if lifecycleEnabled {
             lifecycleJournal.mergePending(retryBatch + inflightBatch + queue)
-            return
+            migrated = lifecycleJournal.rebindKey("\(nextKey):lifecycle")
+            importLifecycleEvents()
+        } else if hasPersistedQueue || !retryBatch.isEmpty || !inflightBatch.isEmpty || !queue.isEmpty {
+            hasPersistedQueue = true
+            migrated = persistPendingQueueInternal()
+        } else {
+            migrated = true
         }
-        guard let storage, let persistenceKey else { return }
+
+        if migrated, let previousKey, !previousKey.isEmpty {
+            try? storage.removeValue(cacheKey: previousKey)
+        }
+    }
+
+    private func persistPendingQueue() {
+        _ = persistPendingQueueInternal()
+    }
+
+    private func persistPendingQueueInternal() -> Bool {
+        if lifecycleEnabled {
+            lifecycleJournal.mergePending(retryBatch + inflightBatch + queue)
+            return lifecycleJournal.isDurable()
+        }
+        guard let storage, let persistenceKey else { return false }
         let pending = retryBatch + inflightBatch + queue
         guard !pending.isEmpty else {
             clearPersistedQueue()
-            return
+            return true
         }
         let encoder = JSONEncoder()
         let lines = pending.compactMap { event -> String? in
             guard let data = try? encoder.encode(event) else { return nil }
             return String(data: data, encoding: .utf8)
         }
-        try? storage.saveValue(lines.joined(separator: "\n"), cacheKey: persistenceKey)
+        do {
+            try storage.saveValue(lines.joined(separator: "\n"), cacheKey: persistenceKey)
+            return true
+        } catch {
+            return false
+        }
     }
 
     private func clearPersistedQueue() {

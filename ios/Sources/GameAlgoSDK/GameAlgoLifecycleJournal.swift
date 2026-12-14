@@ -62,7 +62,7 @@ final class GameAlgoLifecycleJournal: @unchecked Sendable {
     private var formattedAt: Date?
     private let lock = NSLock()
     private let storage: (any GameAlgoCacheStorage)?
-    private let key: String?
+    private var key: String?
     private let queueLimit: Int
     private var state = State()
     private var active = false
@@ -109,6 +109,86 @@ final class GameAlgoLifecycleJournal: @unchecked Sendable {
         }
         sequence = state.journalSequence ?? 0
         dirtyEvents.removeAll(); removedEvents.removeAll()
+    }
+
+    @discardableResult
+    func rebindKey(_ nextKey: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard let storage, !nextKey.isEmpty else { return durable || key == nil }
+        if nextKey == key { return durable }
+        let previousKey = key
+        let currentEvents = state.events
+        let currentConfigs = state.configRequests
+        let currentSession = state.session
+        let previousSequence = sequence
+
+        var loadedState = State()
+        var loadedTarget = true
+        do {
+            if let raw = try storage.loadValue(cacheKey: nextKey) {
+                loadedState = try JSONDecoder().decode(State.self, from: Data(raw.utf8))
+            }
+        } catch {
+            loadedTarget = false
+        }
+        state = loadedState
+        rebuildIndex()
+        var loadedOps = 0
+        if loadedTarget, let journal = storage as? any GameAlgoJournalStorage {
+            do {
+                for raw in try journal.loadJournalRecords(cacheKey: nextKey) {
+                    let operation = try JSONDecoder().decode(Operation.self, from: Data(raw.utf8))
+                    guard operation.journalSequence > (state.journalSequence ?? 0) else { continue }
+                    for event in operation.put { merge(event) }
+                    let removed = Set(operation.remove)
+                    state.events.removeAll { removed.contains($0.eventId ?? "") }
+                    rebuildIndex()
+                    if let session = operation.session { state.session = session }
+                    if let configs = operation.configRequests { state.configRequests = configs }
+                    state.journalSequence = operation.journalSequence
+                    loadedOps += 1
+                }
+            } catch {
+                loadedTarget = false
+            }
+        }
+        if !active, let previous = state.session, previous.open {
+            merge(end(previous, reason: "process_restart", at: previous.lastSeen, recovered: true))
+        }
+        for event in currentEvents { merge(event) }
+        for (sessionId, body) in currentConfigs { state.configRequests[sessionId] = body }
+        if let currentSession { state.session = currentSession }
+        sequence = max(state.journalSequence ?? 0, previousSequence) + 1
+        state.journalSequence = sequence
+        key = nextKey
+        journalReady = loadedTarget
+        operations = loadedOps
+        dirtyEvents = Set(state.events.compactMap(\.eventId))
+        removedEvents.removeAll()
+        configsDirty = true
+
+        durable = false
+        if journalReady {
+            do {
+                let encoded = String(decoding: try JSONEncoder().encode(state), as: UTF8.self)
+                if let journal = storage as? any GameAlgoJournalStorage {
+                    try journal.compactJournal(encoded, cacheKey: nextKey)
+                } else {
+                    try storage.saveValue(encoded, cacheKey: nextKey)
+                }
+                operations = 0
+                dirtyEvents.removeAll()
+                removedEvents.removeAll()
+                configsDirty = false
+                durable = true
+            } catch {
+                // Keep previousKey intact until nextKey commits durably.
+            }
+        }
+        if durable, let previousKey, !previousKey.isEmpty {
+            try? storage.removeValue(cacheKey: previousKey)
+        }
+        return durable
     }
 
     func setIdleTimeoutMs(_ timeoutMs: Double) {

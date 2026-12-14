@@ -47,6 +47,31 @@ internal static class PerformanceTests
         driver.Configure(options);
         Check(driver.enabled && Application.LogListenerCount == 1, "new session can restart an exhausted driver");
         Invoke(driver, "OnDestroy");
+
+        double fixedWallMs = 1765000000123.0;
+        var truncOptions = new GamePropelPerformance.Options
+        {
+            Enabled = true,
+            SampleRate = 1,
+            SessionId = "trunc-session",
+            BuildId = "build-core-preserved",
+            MonitoringId = "trunc-mon",
+            WallNow = () => fixedWallMs,
+            Snapshot = () => Enumerable.Range(0, 16).ToDictionary(i => "snap_" + i, _ => (object)new string('x', 150)),
+            Context = () => Enumerable.Range(0, 16).ToDictionary(i => "ctx_" + i, _ => (object)new string('y', 150)),
+        };
+        using (var perf = new GamePropelPerformance(truncOptions))
+        {
+            for (int i = 0; i < 8; i++) perf.Breadcrumb(new string('b', 60));
+            perf.ReportError("HugeError", new string('m', 280), new string('s', 1100));
+            var fault = perf.PendingEvents().FirstOrDefault(e => e.Type == "_sdk_perf_fault");
+            Check(fault != null, "oversized fault truncates rather than dropping");
+            Check(Equals(fault.Payload["build_id"], "build-core-preserved"), "build_id survives truncation");
+            Check(Equals(fault.Payload["fault_kind"], "error"), "fault_kind survives truncation");
+            Check(!string.IsNullOrEmpty(Convert.ToString(fault.Payload["fingerprint"])), "fingerprint survives truncation");
+            Check(fault.OccurredAt == "2025-12-06T05:46:40.123Z", "occurredAt honors WallNow, got " + fault.OccurredAt);
+            Check(System.Text.Encoding.UTF8.GetByteCount(fault.ToJson()) <= 4096, "truncated event fits in 4096 UTF-8 bytes");
+        }
         Console.WriteLine("Performance component lifecycle checks passed");
     }
 }

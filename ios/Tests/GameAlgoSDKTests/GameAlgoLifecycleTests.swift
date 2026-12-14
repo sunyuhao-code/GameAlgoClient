@@ -269,6 +269,163 @@ final class GameAlgoLifecycleTests: XCTestCase {
         let session = await tracker.currentSessionId()
         XCTAssertEqual(session, "new")
     }
+
+    func testAnonymousToExplicitUserOfflineRecoveryAcrossRestart() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("gamealgo-anon-switch-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let suiteName = "gamealgo.test.anon.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        final class SwitchTransport: GameAlgoHTTPClient, @unchecked Sendable {
+            private let lock = NSLock()
+            var offline = false
+            var uploadedEvents: [[String: Any]] = []
+            func send(_ request: GameAlgoHTTPRequest) async throws -> GameAlgoHTTPResponse {
+                if request.url.path.hasSuffix("/v1/config") {
+                    let body = Data("{\"contextId\":\"ctx-ios-explicit-1\",\"gameId\":\"g1\",\"environment\":\"test\",\"configVersion\":\"v1\",\"ttlSeconds\":60,\"serverTime\":\"2026-12-14T00:00:00.000Z\",\"experiments\":[],\"configFiles\":[]}".utf8)
+                    return GameAlgoHTTPResponse(statusCode: 200, headers: [:], body: body)
+                }
+                if request.url.path.hasSuffix("/v1/events/batch") {
+                    let isOffline = lock.withLock { offline }
+                    if isOffline {
+                        throw URLError(.notConnectedToInternet)
+                    }
+                    let json = try JSONSerialization.jsonObject(with: request.body ?? Data()) as? [String: Any]
+                    let events = json?["events"] as? [[String: Any]] ?? []
+                    lock.withLock { uploadedEvents.append(contentsOf: events) }
+                    let body = Data("{\"ok\":true,\"accepted\":\(events.count)}".utf8)
+                    return GameAlgoHTTPResponse(statusCode: 200, headers: [:], body: body)
+                }
+                throw URLError(.badURL)
+            }
+        }
+
+        let transport = SwitchTransport()
+        let storage1 = GameAlgoFileCacheStorage(directory: dir, fallback: nil)
+        let identityStore1 = GameAlgoUserIdentityStore(userDefaults: defaults)
+        let first = GameAlgoSDK(
+            gameKey: "ga_live_ios_anon_switch",
+            baseURL: URL(string: "https://local.test")!,
+            experimentIntegrationVersion: 1,
+            httpClient: transport,
+            cacheStorage: storage1,
+            userIdentityStore: identityStore1,
+            userId: nil,
+            eventFlushInterval: 0,
+            logger: nil
+        )
+        _ = try await first.fetchConfig(userId: "ios-explicit-1", sessionId: "session-1", isDebug: true, forceRefresh: true)
+        transport.offline = true
+        for i in 0..<3 {
+            let tracked = await first.tracker.track(
+                "_sdk_perf_fault",
+                payload: .object(["fault_kind": .string("error"), "error_message": .string("offline-\(i)")]),
+                userId: "ios-explicit-1",
+                sessionId: "session-1",
+                contextId: "ctx-ios-explicit-1"
+            )
+            XCTAssertTrue(tracked)
+        }
+        for _ in 0..<3 {
+            await first.tracker.flush()
+        }
+
+        transport.offline = false
+        let storage2 = GameAlgoFileCacheStorage(directory: dir, fallback: nil)
+        let identityStore2 = GameAlgoUserIdentityStore(userDefaults: defaults)
+        let second = GameAlgoSDK(
+            gameKey: "ga_live_ios_anon_switch",
+            baseURL: URL(string: "https://local.test")!,
+            experimentIntegrationVersion: 1,
+            httpClient: transport,
+            cacheStorage: storage2,
+            userIdentityStore: identityStore2,
+            userId: nil,
+            eventFlushInterval: 0,
+            logger: nil
+        )
+        _ = try await second.fetchConfig(userId: "ios-explicit-1", sessionId: "session-2", isDebug: true, forceRefresh: true)
+        await second.tracker.flush()
+
+        let recovered = transport.uploadedEvents.filter { ($0["eventType"] as? String) == "_sdk_perf_fault" }
+        XCTAssertEqual(recovered.count, 3)
+        for event in recovered {
+            XCTAssertEqual(event["userId"] as? String, "ios-explicit-1")
+            XCTAssertEqual(event["sessionId"] as? String, "session-1")
+            XCTAssertEqual(event["contextId"] as? String, "ctx-ios-explicit-1")
+        }
+    }
+
+    func testPerformanceTruncationPreservesCoreFieldsAndForwardsOccurredAt() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("gamealgo-perf-trunc-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let fixedWallMs: Double = 1_765_000_000_123
+        var options = GameAlgoPerformance.Options(sessionId: "perf-ios-1", buildId: "build-core-preserved")
+        options.enabled = true
+        options.sampleRate = 1
+        options.wallNow = { fixedWallMs }
+        options.snapshot = {
+            var dict: [String: Any] = [:]
+            for i in 0..<16 { dict["snap_\(i)"] = String(repeating: "x", count: 150) }
+            return dict
+        }
+        options.context = {
+            var dict: [String: Any] = [:]
+            for i in 0..<16 { dict["ctx_\(i)"] = String(repeating: "y", count: 150) }
+            return dict
+        }
+
+        let monitor = try GameAlgoPerformance(options)
+        for _ in 0..<8 { monitor.breadcrumb(String(repeating: "b", count: 60)) }
+        monitor.reportError(name: "HugeError", message: String(repeating: "m", count: 280), stack: String(repeating: "s", count: 1100))
+
+        let fault = try XCTUnwrap(monitor.pendingEvents().first(where: { $0.type == "_sdk_perf_fault" }))
+        XCTAssertEqual(fault.payload["build_id"] as? String, "build-core-preserved")
+        XCTAssertEqual(fault.payload["fault_kind"] as? String, "error")
+        XCTAssertFalse((fault.payload["fingerprint"] as? String ?? "").isEmpty)
+        XCTAssertEqual(fault.occurredAt, "2025-12-06T05:46:40.123Z")
+        XCTAssertLessThanOrEqual(fault.jsonData()?.count ?? Int.max, 4096)
+
+        let uploader = LifecycleUploader()
+        let tracker = GameAlgoEventTracker(uploader: uploader, flushInterval: 0, now: { Date(timeIntervalSince1970: 9999) })
+        await tracker.identify(userId: "u1", sessionId: "perf-ios-1")
+        await tracker.setContextId("ctx-ios-ts")
+
+        let delivery = try GameAlgoPerformanceDelivery(
+            directory: dir,
+            scope: "g1/u1",
+            sessionId: "perf-ios-1",
+            isCurrentIdentity: { true },
+            now: { fixedWallMs },
+            trackEvent: { event in
+                let data = try JSONSerialization.data(withJSONObject: event.payload)
+                let json = try JSONDecoder().decode(JSONValue.self, from: data)
+                return await tracker.track(
+                    event.type,
+                    payload: json,
+                    userId: "u1",
+                    sessionId: "perf-ios-1",
+                    contextId: "ctx-ios-ts",
+                    timestamp: event.occurredAt
+                )
+            }
+        )
+        XCTAssertEqual(delivery.accept(fault), .accepted)
+        for _ in 0..<500 {
+            if delivery.pendingCount == 0 { break }
+            try await Task.sleep(nanoseconds: 2_000_000)
+        }
+        XCTAssertEqual(delivery.acceptedByTrackerCount, 1)
+        await tracker.flush()
+        let uploaded = await uploader.events
+        XCTAssertEqual(uploaded.count, 1)
+        XCTAssertEqual(uploaded[0].timestamp, "2025-12-06T05:46:40.123Z")
+    }
 }
 
 private actor LifecycleUploader: GameAlgoEventBatchUploading {

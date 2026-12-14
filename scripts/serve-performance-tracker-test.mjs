@@ -45,9 +45,10 @@ const gameId=`perf-tracker-${runId}`;await admin(`/admin/v1/games/${gameId}`,{di
 const key=await admin(`/admin/v1/games/${gameId}/keys`,{name:'Local SDK validation',environment:'test',region:'cn',platform:'all'});
 const sdk=async(path,body)=>{const r=await fetch(baseUrl+path,{method:'POST',headers:{'X-GameAlgo-Key':key.rawKey,'Content-Type':'application/json'},body:JSON.stringify(body)});return {status:r.status,body:await r.json()};};
 const cfg=await sdk('/v1/config',{userId:'unregistered-probe',sessionId:'s',platform:'web',sdkVersion:'test',experimentIntegrationVersion:1});
-const negative=await sdk('/v1/events/batch',{events:[{eventId:'unregistered',userId:'unregistered-probe',sessionId:'s',contextId:cfg.body.contextId,eventType:'_sdk_perf_environment',timestamp:new Date().toISOString(),isDebug:true,payload:{}}]});
-if(negative.body.stored!==0)throw Error('Expected unregistered perf event to be filtered');
-await admin(`/admin/v1/games/${gameId}/events/catalog`,{events:Object.fromEntries(['_sdk_perf_environment','_sdk_perf_window','_sdk_perf_loading','_sdk_perf_fault'].map(type=>[type,{desc:'Temporary integration test registration',fields:{}}]))},'PUT');
+const negative=await sdk('/v1/events/batch',{events:[{eventId:'unregistered',userId:'unregistered-probe',sessionId:'s',contextId:cfg.body.contextId,eventType:'_sdk_perf_unknown',timestamp:new Date().toISOString(),isDebug:true,payload:{}}]});
+if(negative.body.stored!==0)throw Error('Expected unregistered custom event to be filtered');
+const standardProbe=await sdk('/v1/events/batch',{events:[{eventId:'standard-perf-probe',userId:'unregistered-probe',sessionId:'s',contextId:cfg.body.contextId,eventType:'_sdk_perf_environment',timestamp:new Date().toISOString(),isDebug:true,payload:{schema_version:1}}]});
+if(standardProbe.body.stored!==1)throw Error(`Expected standard _sdk_perf_environment to store without catalog registration: ${JSON.stringify(standardProbe.body)}`);
 await writeFile(join(directory,'connection.json'),JSON.stringify({runId,baseUrl,gameId,gameKey:key.rawKey,adminToken:token,database,dbPort:old.dbPort}),{mode:0o600});
 await writeFile(join(directory,'unregistered-result.json'),JSON.stringify(negative,null,2));
 console.log(JSON.stringify({ready:true,baseUrl,gameId,database,connectionFile:join(directory,'connection.json'),negativeAck:negative.body}));

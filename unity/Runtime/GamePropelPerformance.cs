@@ -29,12 +29,27 @@ namespace GamePropel
             public readonly string Id, Type, SessionId, OccurredAt;
             public readonly IReadOnlyDictionary<string, object> Payload;
             internal Event(string id, string type, string session, Dictionary<string, object> payload)
+                : this(id, type, session, payload, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
             {
-                Id = id; Type = type; SessionId = session; OccurredAt = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture);
+            }
+            internal Event(string id, string type, string session, Dictionary<string, object> payload, double wallTimeMs)
+            {
+                Id = id;
+                Type = type;
+                SessionId = session;
+                OccurredAt = DateTimeOffset.FromUnixTimeMilliseconds((long)wallTimeMs).UtcDateTime
+                    .ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture);
                 Payload = new ReadOnlyDictionary<string, object>(new Dictionary<string, object>(payload));
             }
             public string ToJson() => Json(Map("id", Id, "type", Type, "sessionId", SessionId, "occurredAt", OccurredAt, "payload", Payload));
         }
+        private static readonly HashSet<string> ProtectedFields = new HashSet<string>
+        {
+            "schema_version", "policy_version", "monitoring_id", "sequence", "build_id",
+            "sample_rate", "fault_sample_rate", "uptime_seconds", "frame_source", "scene",
+            "target_fps", "fault_kind", "fingerprint", "loading_name", "measurement_scope",
+            "close_reason", "platform"
+        };
         private static readonly double[] Bounds = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,25,34,50,75,100,150,250,500,1000,2000,5000,double.PositiveInfinity};
         private readonly Options o;
         private readonly bool sampled, faultsSampled;
@@ -169,10 +184,22 @@ namespace GamePropel
             var extra=new Dictionary<string,object>();AddContext(extra,o.Snapshot,"");AddContext(extra,o.Context,"ctx_");foreach(var pair in fields)extra[pair.Key]=pair.Value;fields=extra;
             foreach (var pair in Map("schema_version", 1, "policy_version", o.PolicyVersion, "monitoring_id", o.MonitoringId, "sequence", seq, "build_id", o.BuildId,
                 "sample_rate",type=="_sdk_perf_fault"?o.FaultSampleRate:o.SampleRate,"fault_sample_rate",o.FaultSampleRate,"uptime_seconds",Math.Max(0,Math.Floor((o.Now()-startedAt)/1000)), "frame_source", o.FrameSource, "scene", scene, "target_fps", o.TargetFps > 0 ? (object)o.TargetFps : null)) fields[pair.Key] = pair.Value;
-            var e = new Event(o.MonitoringId + ":" + seq, type, o.SessionId, fields);
-            foreach (string key in new List<string>(fields.Keys)) {
-                while (Encoding.UTF8.GetByteCount(e.ToJson()) > 4096 && fields.TryGetValue(key, out var value) && value is string s && s.Length > 0) {
-                    fields[key] = Text(s, s.Length / 2); e = new Event(e.Id, type, o.SessionId, fields);
+            double wallTimeMs = o.WallNow();
+            var e = new Event(o.MonitoringId + ":" + seq, type, o.SessionId, fields, wallTimeMs);
+            var truncatableKeys = new List<string> { "error_stack", "breadcrumbs", "error_message" };
+            foreach (string key in fields.Keys)
+            {
+                if (!ProtectedFields.Contains(key) && !truncatableKeys.Contains(key))
+                {
+                    truncatableKeys.Add(key);
+                }
+            }
+            foreach (string key in truncatableKeys)
+            {
+                while (Encoding.UTF8.GetByteCount(e.ToJson()) > 4096 && fields.TryGetValue(key, out var value) && value is string s && s.Length > 0)
+                {
+                    fields[key] = Text(s, s.Length / 2);
+                    e = new Event(e.Id, type, o.SessionId, fields, wallTimeMs);
                 }
             }
             if (Encoding.UTF8.GetByteCount(e.ToJson()) > 4096) return;

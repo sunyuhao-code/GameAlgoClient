@@ -235,8 +235,23 @@ func _emit(kind: String, p: Dictionary) -> void:
 	extra.merge(p,true); p = extra
 	p.merge({"schema_version":1, "policy_version":str(_o.get("policyVersion", "local-v2")).left(64), "monitoring_id":_o.monitoringId, "sequence":_sequence,
 		"build_id":_o.buildId, "sample_rate":_o.faultSampleRate if kind == "_sdk_perf_fault" else _o.sampleRate,"fault_sample_rate":_o.faultSampleRate,"uptime_seconds":maxf(0,floor((_now()-_started_at)/1000)), "frame_source":"engine", "scene":_scene, "target_fps":_o.targetFps if _o.targetFps > 0 else null}, true)
-	var event := {"id":_o.monitoringId + ":" + str(_sequence), "type":kind, "sessionId":_o.sessionId, "occurredAt":Time.get_datetime_string_from_system(true, false) + "Z", "payload":p}
+	var wall_clock: Variant = _o.get("wallNow")
+	var wall_ms := float(wall_clock.call()) if wall_clock is Callable else Time.get_unix_time_from_system() * 1000.0
+	var whole_sec := int(floor(wall_ms / 1000.0))
+	var millis := int(floor(wall_ms - float(whole_sec) * 1000.0))
+	var occurred_at := "%s.%03dZ" % [Time.get_datetime_string_from_unix_time(whole_sec, false), clampi(millis, 0, 999)]
+	var event := {"id": _o.monitoringId + ":" + str(_sequence), "type": kind, "sessionId": _o.sessionId, "occurredAt": occurred_at, "payload": p}
+	var protected := [
+		"schema_version", "policy_version", "monitoring_id", "sequence", "build_id",
+		"sample_rate", "fault_sample_rate", "uptime_seconds", "frame_source", "scene",
+		"target_fps", "fault_kind", "fingerprint", "loading_name", "measurement_scope",
+		"close_reason", "platform",
+	]
+	var truncatable: Array[String] = ["error_stack", "breadcrumbs", "error_message"]
 	for key in p.keys():
+		if not (key in protected) and not (key in truncatable):
+			truncatable.append(str(key))
+	for key in truncatable:
 		while JSON.stringify(event).to_utf8_buffer().size() > 4096 and p.get(key) is String and not String(p[key]).is_empty():
 			p[key] = String(p[key]).left(String(p[key]).length() >> 1)
 	if JSON.stringify(event).to_utf8_buffer().size() > 4096: return

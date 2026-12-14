@@ -367,7 +367,25 @@ export class PerformanceCollector {
   }
 }
 
-const COMMON_FIELDS = new Set(["schema_version", "policy_version", "monitoring_id", "sequence", "build_id", "sample_rate", "frame_source", "scene", "target_fps"]);
+const COMMON_FIELDS = new Set([
+  "schema_version",
+  "policy_version",
+  "monitoring_id",
+  "sequence",
+  "build_id",
+  "sample_rate",
+  "fault_sample_rate",
+  "uptime_seconds",
+  "frame_source",
+  "scene",
+  "target_fps",
+  "fault_kind",
+  "fingerprint",
+  "loading_name",
+  "measurement_scope",
+  "close_reason",
+  "platform",
+]);
 
 function boundedNumber(value: number | undefined, fallback: number, min: number, max: number): number {
   return Number.isFinite(value) ? Math.max(min, Math.min(max, Math.floor(value!))) : fallback;

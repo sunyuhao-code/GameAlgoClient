@@ -151,10 +151,23 @@ public final class GameAlgoPerformance {
             "build_id": options.buildId, "sample_rate": type == "_sdk_perf_fault" ? options.faultSampleRate : options.sampleRate, "fault_sample_rate":options.faultSampleRate,"uptime_seconds":max(0,floor((options.now()-startedAt)/1000)), "frame_source": options.frameSource, "scene": scene, "target_fps": options.targetFps > 0 ? options.targetFps : NSNull()]
         p.merge(common) { _, latest in latest }
         let format = ISO8601DateFormatter(); format.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let date = format.string(from: Date()), id = "\(options.monitoringId):\(sequence)"
+        let wallDate = Date(timeIntervalSince1970: options.wallNow() / 1000.0)
+        let date = format.string(from: wallDate), id = "\(options.monitoringId):\(sequence)"
         func record() -> Event { Event(id: id, type: type, sessionId: options.sessionId, occurredAt: date, payload: p) }
-        for key in Array(p.keys).sorted() {
-            while (record().jsonData()?.count ?? Int.max) > 4096, let value = p[key] as? String, !value.isEmpty { p[key] = Self.text(value, value.count / 2) }
+        let protectedKeys: Set<String> = [
+            "schema_version", "policy_version", "monitoring_id", "sequence", "build_id",
+            "sample_rate", "fault_sample_rate", "uptime_seconds", "frame_source", "scene",
+            "target_fps", "fault_kind", "fingerprint", "loading_name", "measurement_scope",
+            "close_reason", "platform",
+        ]
+        var truncatableKeys = ["error_stack", "breadcrumbs", "error_message"]
+        for key in Array(p.keys).sorted() where !protectedKeys.contains(key) && !truncatableKeys.contains(key) {
+            truncatableKeys.append(key)
+        }
+        for key in truncatableKeys {
+            while (record().jsonData()?.count ?? Int.max) > 4096, let value = p[key] as? String, !value.isEmpty {
+                p[key] = Self.text(value, value.count / 2)
+            }
         }
         let event = record()
         guard let bytes = event.jsonData(), bytes.count <= 4096 else { return }

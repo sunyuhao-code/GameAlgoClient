@@ -26,9 +26,15 @@ public final class GameAlgoPerformance implements AutoCloseable {
         public final String id, type, sessionId, occurredAt;
         public final Map<String, Object> payload;
         Event(String id, String type, String sessionId, Map<String, Object> payload) {
-            this.id = id; this.type = type; this.sessionId = sessionId;
+            this(id, type, sessionId, payload, System.currentTimeMillis());
+        }
+        Event(String id, String type, String sessionId, Map<String, Object> payload, long wallTimeMs) {
+            this.id = id;
+            this.type = type;
+            this.sessionId = sessionId;
             SimpleDateFormat format = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.ROOT);
-            format.setTimeZone(TimeZone.getTimeZone("UTC")); occurredAt = format.format(new Date());
+            format.setTimeZone(TimeZone.getTimeZone("UTC"));
+            occurredAt = format.format(new Date(wallTimeMs));
             this.payload = Collections.unmodifiableMap(new LinkedHashMap<>(payload));
         }
         public String toJson() {
@@ -36,6 +42,11 @@ public final class GameAlgoPerformance implements AutoCloseable {
             return json(value);
         }
     }
+    private static final Set<String> PROTECTED_FIELDS = new HashSet<>(Arrays.asList(
+            "schema_version", "policy_version", "monitoring_id", "sequence", "build_id",
+            "sample_rate", "fault_sample_rate", "uptime_seconds", "frame_source", "scene",
+            "target_fps", "fault_kind", "fingerprint", "loading_name", "measurement_scope",
+            "close_reason", "platform"));
     private static final double[] BOUNDS = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,25,34,50,75,100,150,250,500,1000,2000,5000,Double.POSITIVE_INFINITY};
     private final String sessionId, monitoringId, buildId, frameSource, policyVersion;
     private final double sampleRate, targetFps, firstWindowMs, windowMs, startedAt;
@@ -171,10 +182,20 @@ public final class GameAlgoPerformance implements AutoCloseable {
         addContext(extra,snapshot,"");addContext(extra,context,"ctx_");extra.putAll(fields);fields=extra;
         fields.putAll(map("schema_version", 1, "policy_version", policyVersion, "monitoring_id", monitoringId, "sequence", seq,
             "build_id", buildId, "sample_rate", "_sdk_perf_fault".equals(type)?faultSampleRate:sampleRate, "fault_sample_rate",faultSampleRate,"uptime_seconds",Math.max(0,Math.floor((now.getAsDouble()-startedAt)/1000)), "frame_source", frameSource, "scene", scene, "target_fps", targetFps > 0 ? targetFps : null));
-        Event event = new Event(monitoringId + ":" + seq, type, sessionId, fields);
-        for (String key : new ArrayList<>(fields.keySet())) {
-            while (event.toJson().getBytes(StandardCharsets.UTF_8).length > 4096 && fields.get(key) instanceof String && !((String)fields.get(key)).isEmpty()) {
-                fields.put(key, text((String)fields.get(key), ((String)fields.get(key)).length() / 2)); event = new Event(event.id, type, sessionId, fields);
+        long wallTimeMs = wallNow.getAsLong();
+        Event event = new Event(monitoringId + ":" + seq, type, sessionId, fields, wallTimeMs);
+        List<String> truncatableKeys = new ArrayList<>(Arrays.asList("error_stack", "breadcrumbs", "error_message"));
+        for (String key : fields.keySet()) {
+            if (!PROTECTED_FIELDS.contains(key) && !truncatableKeys.contains(key)) {
+                truncatableKeys.add(key);
+            }
+        }
+        for (String key : truncatableKeys) {
+            while (event.toJson().getBytes(StandardCharsets.UTF_8).length > 4096
+                    && fields.get(key) instanceof String
+                    && !((String) fields.get(key)).isEmpty()) {
+                fields.put(key, text((String) fields.get(key), ((String) fields.get(key)).length() / 2));
+                event = new Event(event.id, type, sessionId, fields, wallTimeMs);
             }
         }
         if (event.toJson().getBytes(StandardCharsets.UTF_8).length > 4096) return;

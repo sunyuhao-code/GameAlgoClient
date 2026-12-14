@@ -36,9 +36,11 @@ error-occurrence counter**. Sampled window error counts cover only that window.
 These are client-side safeguards. Clearing app data, separate devices/browser
 profiles and unsupported concurrent storage contexts can reset/split the budget.
 They do not replace server user/day limits. Perf remains subject to ordinary SDK
-and server quotas; it is not quota-exempt. Server standard-event classification
-and registration are a separate, pending change. A terminal ACK with `accepted`
-but `stored: 0` can mean filtering, not successful storage.
+and server quotas; it is not quota-exempt. The four `_sdk_perf_*` types are
+classified as standard events on the server (no per-game manual catalog entry
+required, while explicit `blocked`/`deprecated` catalog overrides still apply).
+A terminal ACK with `accepted` but `stored: 0` can mean filtering, not successful
+storage.
 
 ## Ownership and persistence
 
@@ -55,11 +57,10 @@ but `stored: 0` can mean filtering, not successful storage.
 - Freeze the intended user/session/context in the tracker callback. Check current
   identity before and after reservation; dispose/recreate on identity changes.
   Async callbacks must use captured identity, never look up a different user later.
-- Android integration validation found an existing SDK persistence boundary when
-  anonymous initialization is followed by an explicit-user fetch: after restart,
-  pending records can remain in the original namespace. Initialize with the known
-  user in `GameAlgoFetchConfigRequest initialRequest`; do not treat the perf
-  bridge as a migration mechanism for old SDK queues. See `full/README.md`.
+- Android and iOS trackers rebind their persisted event queue and lifecycle
+  journal scope when `identify(...)` transitions from an anonymous initial user
+  to an explicit user, migrating pending offline events before deleting the
+  previous storage key. Still initialize with the known user when available.
 - Collectors stay on the engine thread. Java/Swift bridges run admission in a
   worker/task; their identity callbacks must be thread-safe. Unity/Lua/Godot use
   their owning update loop. Native persistence failures drop diagnostic records.
@@ -123,8 +124,8 @@ Multiple Lua states/processes require a host transaction implementation instead.
 
 | Platform | Construction / public tracker callback |
 | --- | --- |
-| Android | `new GameAlgoPerformanceDelivery(directory, scope, session, (type,payload) -> tracker.trackForIdentity(user, session, type, payload), isCurrentIdentity)`; use `delivery::accept` as sink |
-| iOS | `try GameAlgoPerformanceDelivery(directory: url, scope: scope, sessionId: session, isCurrentIdentity: current, track: { type,payload in ... })`; call the existing tracker actor with captured user/session/context; use `delivery.accept` as sink |
+| Android | `GameAlgoPerformanceDelivery.forEvents(directory, scope, session, event -> tracker.trackForIdentity(user, session, event.type, event.payload, event.occurredAt), isCurrentIdentity)` (or 2-arg `Tracker` constructor); use `delivery::accept` as sink |
+| iOS | `try GameAlgoPerformanceDelivery(directory: url, scope: scope, sessionId: session, isCurrentIdentity: current, trackEvent: { event in ... })` forwarding `timestamp: event.occurredAt` (or 2-arg `track:` init); use `delivery.accept` as sink |
 | Unity | `new GamePropelPerformanceDelivery(directory, scope, session, trackEventAsync, current)`; callback receives the full perf event; call `Tick()` on the owning thread, or use `GamePropelPerformanceTrackerDelivery` |
 | Godot | Configure `gamealgo_performance_delivery.gd` with `scope`, `sessionId`, `track` and `isCurrentIdentity` Callables; optional `directory` defaults to `user://gamepropel-perf-budget`; attach node, use `accept` as sink |
 

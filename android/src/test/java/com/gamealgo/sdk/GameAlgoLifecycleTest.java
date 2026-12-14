@@ -26,6 +26,8 @@ final class GameAlgoLifecycleTest {
         GameAlgoSessionStateTest.runAll();
         foregroundCheckpointEmitsPeriodicHeartbeatSnapshotsWithoutClosingSession();
         backgroundSkipsRedundantSyncWrite();
+        anonymousToExplicitUserOfflineRecoveryAcrossRestart();
+        performanceTruncationPreservesCoreFieldsAndOccurredAt();
     }
     private static void incrementalStorageKeepsOnlyChangedEventsAndRecoversCompaction() throws Exception {
         java.io.File directory = java.nio.file.Files.createTempDirectory("gamealgo-incremental-test").toFile();
@@ -367,6 +369,170 @@ final class GameAlgoLifecycleTest {
             check(writes[0] - beforeBackground == 1, "background transition performs one journal write, not two");
         } finally { tracker.close(); client.tracker().close(); }
     }
+
+    private static void anonymousToExplicitUserOfflineRecoveryAcrossRestart() throws Exception {
+        java.io.File directory = java.nio.file.Files.createTempDirectory("gamealgo-anon-switch-test").toFile();
+        try {
+            GameAlgoFileCacheStorage storage = new GameAlgoFileCacheStorage(directory);
+            final boolean[] offline = { false };
+            final List<Map<String, Object>> uploadedEvents = new CopyOnWriteArrayList<>();
+            GameAlgoHttpClient transport = req -> {
+                if (req.getUrl().getPath().endsWith("/v1/config")) {
+                    String body = "{\"contextId\":\"ctx-explicit-1\",\"gameId\":\"g1\",\"environment\":\"test\",\"configVersion\":\"v1\",\"ttlSeconds\":60,\"serverTime\":\"2026-12-14T00:00:00.000Z\",\"experiments\":[],\"configFiles\":[]}";
+                    return new GameAlgoHttpResponse(200, Collections.emptyMap(), body.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                }
+                if (req.getUrl().getPath().endsWith("/v1/events/batch")) {
+                    if (offline[0]) throw new IOException("simulated offline");
+                    try {
+                        Map<String, Object> parsed = GameAlgoJson.asObject(GameAlgoJson.parse(new String(req.getBody(), java.nio.charset.StandardCharsets.UTF_8)), "batch");
+                        List<Object> rows = GameAlgoJson.asArray(parsed.get("events"), "events");
+                        for (Object row : rows) {
+                            uploadedEvents.add(GameAlgoJson.asObject(row, "event"));
+                        }
+                        String body = "{\"ok\":true,\"accepted\":" + rows.size() + "}";
+                        return new GameAlgoHttpResponse(200, Collections.emptyMap(), body.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    } catch (GameAlgoException error) {
+                        throw new IOException(error.getMessage(), error);
+                    }
+                }
+                throw new IOException("unexpected url: " + req.getUrl());
+            };
+
+            GameAlgoClient first = new GameAlgoClient("ga_live_anon_switch", "https://local.test", "test", null, 1, "android",
+                    transport, (script, input) -> null, storage, null, null, false);
+            try {
+                first.fetchConfig(new GameAlgoFetchConfigRequest("explicit-user-1").sessionId("session-1").experimentIntegrationVersion(1));
+                offline[0] = true;
+                for (int i = 0; i < 3; i++) {
+                    Map<String, Object> payload = new LinkedHashMap<>();
+                    payload.put("fault_kind", "error");
+                    payload.put("error_message", "offline-" + i);
+                    check(first.tracker().trackForIdentity("explicit-user-1", "session-1", "_sdk_perf_fault", payload), "tracked offline event " + i);
+                }
+                for (int attempt = 0; attempt < 3; attempt++) {
+                    try { first.tracker().flush(); } catch (GameAlgoException ignored) { }
+                }
+            } finally {
+                first.tracker().close();
+            }
+
+            offline[0] = false;
+            GameAlgoClient second = new GameAlgoClient("ga_live_anon_switch", "https://local.test", "test", null, 1, "android",
+                    transport, (script, input) -> null, storage, null, null, false);
+            try {
+                second.fetchConfig(new GameAlgoFetchConfigRequest("explicit-user-1").sessionId("session-2").experimentIntegrationVersion(1));
+                second.tracker().flush();
+            } finally {
+                second.tracker().close();
+            }
+
+            List<String> recoveredMessages = new ArrayList<>();
+            for (Map<String, Object> event : uploadedEvents) {
+                if ("_sdk_perf_fault".equals(event.get("eventType"))) {
+                    check("explicit-user-1".equals(event.get("userId")), "preserved explicit userId across restart");
+                    check("session-1".equals(event.get("sessionId")), "preserved original sessionId across restart");
+                    check("ctx-explicit-1".equals(event.get("contextId")), "preserved original contextId across restart");
+                    Map<String, Object> payload = GameAlgoJson.asObject(event.get("payload"), "payload");
+                    recoveredMessages.add(String.valueOf(payload.get("error_message")));
+                }
+            }
+            check(recoveredMessages.size() == 3, "recovered all 3 offline events after anonymous-to-explicit user switch, got " + recoveredMessages.size());
+        } finally {
+            deleteTree(directory);
+        }
+    }
+
+    private static void performanceTruncationPreservesCoreFieldsAndOccurredAt() throws Exception {
+        java.io.File directory = java.nio.file.Files.createTempDirectory("gamealgo-perf-trunc-test").toFile();
+        try {
+            long fixedWallMs = 1_765_000_000_123L;
+            GameAlgoPerformance.Options options = new GameAlgoPerformance.Options();
+            options.enabled = true;
+            options.sampleRate = 1;
+            options.sessionId = "perf-session-1";
+            options.buildId = "build-core-preserved";
+            options.wallNow = () -> fixedWallMs;
+            options.snapshot = () -> {
+                Map<String, Object> m = new LinkedHashMap<>();
+                for (int i = 0; i < 16; i++) {
+                    m.put("snap_" + i, repeat("x", 150));
+                }
+                return m;
+            };
+            options.context = () -> {
+                Map<String, Object> m = new LinkedHashMap<>();
+                for (int i = 0; i < 16; i++) {
+                    m.put("ctx_" + i, repeat("y", 150));
+                }
+                return m;
+            };
+
+            GameAlgoPerformance perf = new GameAlgoPerformance(options);
+            for (int i = 0; i < 8; i++) perf.breadcrumb(repeat("b", 60));
+            perf.reportError("HugeError", repeat("m", 280), repeat("s", 1100));
+            GameAlgoPerformance.Event fault = null;
+            for (GameAlgoPerformance.Event event : perf.pendingEvents()) {
+                if ("_sdk_perf_fault".equals(event.type)) fault = event;
+            }
+            check(fault != null, "oversized fault event should truncate instead of dropping");
+            check("build-core-preserved".equals(fault.payload.get("build_id")), "build_id must survive truncation");
+            check("error".equals(fault.payload.get("fault_kind")), "fault_kind must survive truncation");
+            check(fault.payload.get("fingerprint") != null && !String.valueOf(fault.payload.get("fingerprint")).isEmpty(), "fingerprint must survive truncation");
+            check("2025-12-06T05:46:40.123Z".equals(fault.occurredAt), "occurredAt should honor wallNow, got " + fault.occurredAt);
+            check(fault.toJson().getBytes(java.nio.charset.StandardCharsets.UTF_8).length <= 4096, "event must fit within 4096 UTF-8 bytes");
+
+            final List<Map<String, Object>> uploaded = new CopyOnWriteArrayList<>();
+            GameAlgoHttpClient transport = req -> {
+                if (req.getUrl().getPath().endsWith("/v1/events/batch")) {
+                    try {
+                        Map<String, Object> parsed = GameAlgoJson.asObject(GameAlgoJson.parse(new String(req.getBody(), java.nio.charset.StandardCharsets.UTF_8)), "batch");
+                        for (Object row : GameAlgoJson.asArray(parsed.get("events"), "events")) {
+                            uploaded.add(GameAlgoJson.asObject(row, "event"));
+                        }
+                        return new GameAlgoHttpResponse(200, Collections.emptyMap(), "{\"ok\":true,\"accepted\":1}".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    } catch (GameAlgoException error) {
+                        throw new IOException(error.getMessage(), error);
+                    }
+                }
+                throw new IOException("unexpected url: " + req.getUrl());
+            };
+            GameAlgoClient client = new GameAlgoClient("ga_live_perf_ts", "https://local.test", "test", null, 1, "android",
+                    transport, (script, input) -> null, new Memory(), null, null, false);
+            client.tracker().identify("u1", "perf-session-1");
+            client.tracker().setContextId("ctx-ts");
+            try (GameAlgoPerformanceDelivery delivery = GameAlgoPerformanceDelivery.forEvents(
+                    directory,
+                    "g1/u1",
+                    "perf-session-1",
+                    event -> client.tracker().trackForIdentity("u1", "perf-session-1", event.type, event.payload, event.occurredAt),
+                    () -> true,
+                    () -> fixedWallMs)) {
+                delivery.accept(fault);
+                long deadline = System.nanoTime() + 5_000_000_000L;
+                while (delivery.pending() > 0 && System.nanoTime() < deadline) Thread.sleep(2);
+                check(delivery.acceptedByTracker() == 1, "forEvents bridge should admit fault");
+            }
+            client.tracker().flush();
+            client.tracker().close();
+            check(uploaded.size() == 1, "uploaded 1 perf fault event");
+            check(fault.occurredAt.equals(uploaded.get(0).get("timestamp")), "tracker should preserve occurredAt timestamp");
+        } finally {
+            deleteTree(directory);
+        }
+    }
+
+    private static String repeat(String value, int count) {
+        StringBuilder builder = new StringBuilder(value.length() * count);
+        for (int i = 0; i < count; i++) builder.append(value);
+        return builder.toString();
+    }
+
+    private static void deleteTree(java.io.File file) {
+        java.io.File[] children = file.listFiles();
+        if (children != null) for (java.io.File child : children) deleteTree(child);
+        file.delete();
+    }
+
     private static final class Memory implements GameAlgoCacheStorage {
         final Map<String, String> values = new ConcurrentHashMap<>();
         public String getItem(String key) { return values.get(key); }

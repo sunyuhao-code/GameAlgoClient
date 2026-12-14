@@ -191,10 +191,31 @@ function Monitor:_emit(kind,p)
     for k,v in pairs(p) do extra[k]=v end;p=extra
     p.schema_version=1; p.policy_version=text(self.o.policyVersion or "local-v2",64); p.monitoring_id=self.o.monitoringId; p.sequence=self.sequence
     p.build_id=self.o.buildId; p.sample_rate=kind=="_sdk_perf_fault" and self.o.faultSampleRate or self.o.sampleRate;p.fault_sample_rate=self.o.faultSampleRate;p.uptime_seconds=math.max(0,math.floor((self.o.now()-self.startedAt)/1000)); p.frame_source=self.frameSource; p.scene=self.scene; p.target_fps=self.o.targetFps > 0 and self.o.targetFps or json.null
-    local event={id=self.o.monitoringId..":"..self.sequence,type=kind,sessionId=self.o.sessionId,occurredAt=os.date("!%Y-%m-%dT%H:%M:%S.000Z"),payload=p}
-    local ok,encoded=pcall(json.encode,event)
+    local wallMs = self.o.wallNow and self.o.wallNow() or os.time() * 1000
+    local wholeSec = math.floor(wallMs / 1000)
+    local millis = math.floor(wallMs - wholeSec * 1000)
+    local occurredAt = os.date("!%Y-%m-%dT%H:%M:%S", wholeSec) .. string.format(".%03dZ", millis)
+    local event = { id = self.o.monitoringId .. ":" .. self.sequence, type = kind, sessionId = self.o.sessionId, occurredAt = occurredAt, payload = p }
+    local ok, encoded = pcall(json.encode, event)
+    local protected = {
+        schema_version = true, policy_version = true, monitoring_id = true, sequence = true, build_id = true,
+        sample_rate = true, fault_sample_rate = true, uptime_seconds = true, frame_source = true, scene = true,
+        target_fps = true, fault_kind = true, fingerprint = true, loading_name = true, measurement_scope = true,
+        close_reason = true, platform = true,
+    }
+    local truncatable = { "error_stack", "breadcrumbs", "error_message" }
+    local seen = { error_stack = true, breadcrumbs = true, error_message = true }
     for key in pairs(p) do
-        while ok and #encoded > 4096 and type(p[key]) == "string" and #p[key] > 0 do p[key]=text(p[key],math.floor(#p[key]/2)); ok,encoded=pcall(json.encode,event) end
+        if not protected[key] and not seen[key] then
+            truncatable[#truncatable + 1] = key
+            seen[key] = true
+        end
+    end
+    for _, key in ipairs(truncatable) do
+        while ok and #encoded > 4096 and type(p[key]) == "string" and #p[key] > 0 do
+            p[key] = text(p[key], math.floor(#p[key] / 2))
+            ok, encoded = pcall(json.encode, event)
+        end
     end
     if not ok or #encoded > 4096 then return end
     if #self.queue == 32 then table.remove(self.queue,1) end; self.queue[#self.queue+1]=event

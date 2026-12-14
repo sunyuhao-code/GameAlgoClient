@@ -45,8 +45,9 @@ public final class GameAlgoEventTracker implements AutoCloseable {
     private final int queueLimit;
     private final long flushIntervalMillis;
     private final GameAlgoCacheStorage storage;
-    private final String persistenceKey;
-    private final String milestonePersistenceKey;
+    private final String persistenceKeyPrefix;
+    private String persistenceKey;
+    private String milestonePersistenceKey;
 
     private String userId;
     private String sessionId = UUID.randomUUID().toString();
@@ -99,14 +100,30 @@ public final class GameAlgoEventTracker implements AutoCloseable {
             long flushIntervalMillis,
             GameAlgoCacheStorage storage,
             String persistenceKey) {
+        this(client, maxBatchSize, queueLimit, flushIntervalMillis, storage, null, persistenceKey);
+    }
+
+    GameAlgoEventTracker(
+            GameAlgoClient client,
+            int maxBatchSize,
+            int queueLimit,
+            long flushIntervalMillis,
+            GameAlgoCacheStorage storage,
+            String persistenceKeyPrefix,
+            String persistenceKeyOrScope) {
         this.client = client;
         this.sessionStartMillis = System.currentTimeMillis();
         this.maxBatchSize = Math.max(1, Math.min(maxBatchSize, 100));
         this.queueLimit = Math.max(queueLimit, this.maxBatchSize);
         this.flushIntervalMillis = flushIntervalMillis;
         this.storage = storage;
-        this.persistenceKey = persistenceKey;
-        this.milestonePersistenceKey = isBlank(persistenceKey) ? null : persistenceKey + ":milestones";
+        this.persistenceKeyPrefix = isBlank(persistenceKeyPrefix) ? null : persistenceKeyPrefix;
+        if (this.persistenceKeyPrefix != null) {
+            this.persistenceKey = isBlank(persistenceKeyOrScope) ? null : this.persistenceKeyPrefix + persistenceKeyOrScope.trim();
+        } else {
+            this.persistenceKey = persistenceKeyOrScope;
+        }
+        this.milestonePersistenceKey = isBlank(this.persistenceKey) ? null : this.persistenceKey + ":milestones";
         restorePersistedQueue();
         restorePersistedMilestones();
     }
@@ -118,6 +135,7 @@ public final class GameAlgoEventTracker implements AutoCloseable {
             if (userChanged || !sessionSeqAllocated) {
                 allocateNextSessionSeq();
             }
+            rebindPersistenceScope(this.userId);
         }
     }
 
@@ -153,6 +171,9 @@ public final class GameAlgoEventTracker implements AutoCloseable {
         }
         if (!isBlank(accountUserId)) {
             this.accountUserId = accountUserId;
+        }
+        if (!isBlank(this.userId)) {
+            rebindPersistenceScope(this.userId);
         }
         syncLifecycleSession();
     }
@@ -456,17 +477,40 @@ public final class GameAlgoEventTracker implements AutoCloseable {
     }
 
     public boolean track(String eventType, Map<String, Object> payload) {
-        return trackInternal(eventType, payload);
+        return trackInternal(eventType, payload, null);
     }
 
     /** Admit only while the collector still owns the current SDK identity. */
-    public synchronized boolean trackForIdentity(String expectedUserId, String expectedSessionId, String eventType, Map<String,Object> payload) {
-        if (!java.util.Objects.equals(userId,expectedUserId) || !java.util.Objects.equals(sessionId,expectedSessionId)) return false;
-        return trackInternal(eventType,payload);
+    public synchronized boolean trackForIdentity(
+            String expectedUserId,
+            String expectedSessionId,
+            String eventType,
+            Map<String, Object> payload) {
+        return trackForIdentity(expectedUserId, expectedSessionId, eventType, payload, null);
+    }
+
+    /** Admit only while the collector still owns the current SDK identity, preserving event timestamp when valid. */
+    public synchronized boolean trackForIdentity(
+            String expectedUserId,
+            String expectedSessionId,
+            String eventType,
+            Map<String, Object> payload,
+            String occurredAt) {
+        if (!java.util.Objects.equals(userId, expectedUserId)
+                || !java.util.Objects.equals(sessionId, expectedSessionId)) {
+            return false;
+        }
+        return trackInternal(eventType, payload, occurredAt);
     }
 
     private boolean trackInternal(String eventType, Map<String, Object> payload) {
-        Date eventDate = new Date();
+        return trackInternal(eventType, payload, null);
+    }
+
+    private boolean trackInternal(String eventType, Map<String, Object> payload, String occurredAt) {
+        Date parsedOccurredAt = isBlank(occurredAt) ? null : parseIsoTimestamp(occurredAt);
+        Date eventDate = parsedOccurredAt != null ? parsedOccurredAt : new Date();
+        String eventTimestamp = parsedOccurredAt != null ? occurredAt.trim() : GameAlgoClient.isoTimestamp(eventDate);
         Map<String, Object> normalizedPayload = normalizePayload(payload, eventType);
         String resolvedUserId;
         String resolvedSessionId;
@@ -509,7 +553,7 @@ public final class GameAlgoEventTracker implements AutoCloseable {
                 .eventId(UUID.randomUUID().toString())
                 .payload(normalizedPayload)
                 .isDebug(resolvedIsDebug)
-                .timestamp(GameAlgoClient.isoTimestamp(eventDate))
+                .timestamp(eventTimestamp)
                 .createdLocalAt(GameAlgoClient.localTimestamp(eventDate))
                 .accountUserId(resolvedAccountUserId);
         enqueue(event);
@@ -974,15 +1018,57 @@ public final class GameAlgoEventTracker implements AutoCloseable {
         }
     }
 
+    private void rebindPersistenceScope(String nextUserId) {
+        if (storage == null || isBlank(persistenceKeyPrefix) || isBlank(nextUserId)) return;
+        String nextKey = persistenceKeyPrefix + nextUserId.trim();
+        if (nextKey.equals(persistenceKey)) return;
+        String previousKey = persistenceKey;
+        if (lifecycleJournal != null) {
+            importLifecycleEvents();
+        }
+        persistenceKey = nextKey;
+        milestonePersistenceKey = nextKey + ":milestones";
+        reachedMilestoneKeys.clear();
+        pendingMilestoneKeys.clear();
+        restorePersistedMilestones();
+        restorePersistedQueue();
+
+        boolean migrated = true;
+        if (lifecycleJournal != null) {
+            List<GameAlgoEvent> pending = new ArrayList<>(retryBatch);
+            pending.addAll(inflightBatch);
+            pending.addAll(queue);
+            lifecycleJournal.mergePending(pending);
+            migrated = lifecycleJournal.rebindKey(persistenceKey + ":lifecycle");
+            importLifecycleEvents();
+        } else if (hasPersistedQueue || !retryBatch.isEmpty() || !inflightBatch.isEmpty() || !queue.isEmpty()) {
+            hasPersistedQueue = true;
+            migrated = persistPendingQueueInternal();
+        }
+        if (migrated && !isBlank(previousKey)) {
+            try {
+                storage.removeItem(previousKey);
+            } catch (GameAlgoException ignored) {
+                // Retrying legacy rows is idempotent.
+            }
+        }
+    }
+
     private void restorePersistedQueue() {
         if (storage == null || isBlank(persistenceKey)) return;
         try {
             String raw = storage.getItem(persistenceKey);
             if (isBlank(raw)) return;
+            Set<String> known = new HashSet<>();
+            for (GameAlgoEvent event : retryBatch) known.add(event.getEventId());
+            for (GameAlgoEvent event : inflightBatch) known.add(event.getEventId());
+            for (GameAlgoEvent event : queue) known.add(event.getEventId());
             for (String line : raw.split("\\r?\\n")) {
                 if (isBlank(line)) continue;
                 GameAlgoEvent event = GameAlgoEvent.fromJson(GameAlgoJson.asObject(GameAlgoJson.parse(line), "event"));
-                retryBatch.add(event);
+                if (known.add(event.getEventId())) {
+                    retryBatch.add(event);
+                }
             }
             hasPersistedQueue = !retryBatch.isEmpty();
         } catch (GameAlgoException ignored) {
@@ -1021,21 +1107,25 @@ public final class GameAlgoEventTracker implements AutoCloseable {
     }
 
     private synchronized void persistPendingQueue() {
+        persistPendingQueueInternal();
+    }
+
+    private synchronized boolean persistPendingQueueInternal() {
         if (lifecycleJournal != null) {
             List<GameAlgoEvent> pending = new ArrayList<>(retryBatch);
             pending.addAll(inflightBatch);
             pending.addAll(queue);
             lifecycleJournal.mergePending(pending);
-            return;
+            return lifecycleJournal.isDurable();
         }
-        if (storage == null || isBlank(persistenceKey)) return;
+        if (storage == null || isBlank(persistenceKey)) return false;
         List<GameAlgoEvent> pending = new ArrayList<>(retryBatch.size() + queue.size());
         pending.addAll(retryBatch);
         pending.addAll(inflightBatch);
         pending.addAll(queue);
         if (pending.isEmpty()) {
             clearPersistedQueue();
-            return;
+            return true;
         }
         List<String> lines = new ArrayList<>(pending.size());
         Date now = new Date();
@@ -1051,8 +1141,10 @@ public final class GameAlgoEventTracker implements AutoCloseable {
         }
         try {
             storage.setItem(persistenceKey, String.join("\n", lines));
+            return true;
         } catch (GameAlgoException ignored) {
             // Persistence is a fallback and must not replace the transport error.
+            return false;
         }
     }
 
