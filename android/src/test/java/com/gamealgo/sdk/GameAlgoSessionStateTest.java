@@ -77,7 +77,7 @@ final class GameAlgoSessionStateTest {
         GameAlgoClient client = new GameAlgoClient(
                 "ga_live_android_state_test",
                 "https://state.test",
-                "2.4.2",
+                GameAlgoClient.DEFAULT_SDK_VERSION,
                 "1.0.0",
                 "android",
                 http,

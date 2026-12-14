@@ -4,7 +4,31 @@ plugins {
 }
 
 group = "com.gamealgo"
-version = providers.gradleProperty("sdkVersion").getOrElse("0.0.0-dev")
+val requestedSdkVersion = providers.gradleProperty("sdkVersion").orNull?.trim()?.takeIf { it.isNotEmpty() }
+version = requestedSdkVersion ?: "0.0.0-dev"
+
+val defaultSdkVersionPattern = Regex("""public\s+static\s+final\s+String\s+DEFAULT_SDK_VERSION\s*=\s*"([^"]+)"\s*;""")
+
+val verifySdkVersion by tasks.registering {
+    group = "verification"
+    description = "Verifies GameAlgoClient.DEFAULT_SDK_VERSION matches -PsdkVersion when building a versioned release."
+    val clientSource = file("src/main/java/com/gamealgo/sdk/GameAlgoClient.java")
+    inputs.file(clientSource)
+    inputs.property("requestedSdkVersion", requestedSdkVersion ?: "")
+    doLast {
+        if (requestedSdkVersion == null) return@doLast
+        val source = clientSource.readText(Charsets.UTF_8)
+        val match = defaultSdkVersionPattern.find(source)
+            ?: throw GradleException("Could not find GameAlgoClient.DEFAULT_SDK_VERSION in ${clientSource.path}")
+        val actual = match.groupValues[1]
+        if (actual != requestedSdkVersion) {
+            throw GradleException(
+                "GameAlgoClient.DEFAULT_SDK_VERSION is \"$actual\" in ${clientSource.path}, " +
+                    "but -PsdkVersion is \"$requestedSdkVersion\". Update DEFAULT_SDK_VERSION before building this release."
+            )
+        }
+    }
+}
 
 android {
     namespace = "com.gamealgo.sdk"
@@ -36,6 +60,7 @@ val rustRuntimeRawOutput = layout.buildDirectory.dir("generated/rustRuntimeRaw")
 val rustRuntimeOutput = layout.buildDirectory.dir("generated/jniLibs")
 
 val buildRustRuntime by tasks.registering(Exec::class) {
+    dependsOn(verifySdkVersion)
     group = "build"
     description = "Builds the packaged Rust strategy runtime for supported Android ABIs."
     workingDir = file("../runtime/rust")
@@ -75,7 +100,7 @@ val sanitizeRustRuntime by tasks.registering(Exec::class) {
 }
 
 tasks.named("preBuild").configure {
-    dependsOn(sanitizeRustRuntime)
+    dependsOn(verifySdkVersion, sanitizeRustRuntime)
 }
 
 tasks.withType<JavaCompile>().configureEach {

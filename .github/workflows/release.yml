@@ -21,6 +21,8 @@ jobs:
     outputs:
       value: ${{ steps.resolve.outputs.value }}
     steps:
+      - uses: actions/checkout@v5
+
       - name: Resolve release version
         id: resolve
         shell: bash
@@ -30,6 +32,7 @@ jobs:
             echo "Unsupported release tag: $GITHUB_REF_NAME" >&2
             exit 1
           fi
+          node scripts/check-release-version.mjs "$version"
           echo "value=$version" >> "$GITHUB_OUTPUT"
 
   android:
@@ -95,6 +98,7 @@ jobs:
             echo "Desktop-only JavaxScriptGameAlgoRuntime must not be packaged in the AAR" >&2
             exit 1
           fi
+          android/verify-aar-version.sh "release/$asset" "${{ needs.version.outputs.value }}"
           (cd release && sha256sum "$asset" > "$asset.sha256")
 
       - uses: actions/upload-artifact@v4

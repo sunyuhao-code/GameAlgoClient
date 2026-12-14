@@ -4,7 +4,10 @@ set -euo pipefail
 root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$root_dir"
 
-./gradlew --no-daemon :assembleRelease
+sdk_version="$(sed -nE 's/.*public static final String DEFAULT_SDK_VERSION = "([^"]+)";.*/\1/p' "$root_dir/src/main/java/com/gamealgo/sdk/GameAlgoClient.java" | head -n 1)"
+test -n "$sdk_version"
+
+./gradlew --no-daemon :assembleRelease "-PsdkVersion=$sdk_version"
 
 aar="$root_dir/build/outputs/aar/gamealgo-android-release.aar"
 test -s "$aar"
@@ -19,6 +22,7 @@ if jar tf "$classes_jar" | grep -q 'JavaxScriptGameAlgoRuntime'; then
     exit 1
 fi
 
+"$root_dir/verify-aar-version.sh" "$aar" "$sdk_version"
 "$root_dir/verify-native-runtime.sh" "$aar"
 
 ./gradlew --no-daemon \

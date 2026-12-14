@@ -4,6 +4,7 @@ import argparse
 import os
 from pathlib import Path
 import plistlib
+import re
 import shutil
 import subprocess
 
@@ -18,11 +19,19 @@ def run(command, cwd=REPO):
     subprocess.run([str(x) for x in command], cwd=cwd, env=env, check=True)
 
 
+def android_sdk_version():
+    source = (REPO / "android/src/main/java/com/gamealgo/sdk/GameAlgoClient.java").read_text(encoding="utf-8")
+    match = re.search(r'public\s+static\s+final\s+String\s+DEFAULT_SDK_VERSION\s*=\s*"([^"]+)"\s*;', source)
+    if not match:
+        raise RuntimeError("Could not find GameAlgoClient.DEFAULT_SDK_VERSION")
+    return match.group(1)
+
+
 def android():
     output = PACKAGE / "Runtime/Plugins/Android"
     output.mkdir(parents=True, exist_ok=True)
     run([REPO / "android/gradlew", "--init-script", PACKAGE / "Tools~/native-build.init.gradle",
-         "-Dgamepropel.unity.buildRoot=" + str(BUILD), "-PsdkVersion=2.4.2", ":assembleRelease", "--console=plain"], REPO / "android")
+         "-Dgamepropel.unity.buildRoot=" + str(BUILD), "-PsdkVersion=" + android_sdk_version(), ":assembleRelease", "--console=plain"], REPO / "android")
     native = BUILD / "android/outputs/aar/gamealgo-android-release.aar"
     if not native.exists():
         raise RuntimeError("Native Android AAR was not produced")
