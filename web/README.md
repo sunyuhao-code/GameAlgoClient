@@ -23,3 +23,8 @@ The wire value `platform=web` continues to mean **TapTap H5**, including histori
 data. The device operating system is reported separately in `device.os`.
 See the [TapTap H5 SDK documentation](https://github.com/sunyuhao-code/GameAlgoClient/tree/main/taptap-h5)
 for the full API, host requirements and integration instructions.
+
+## Optional performance monitoring
+
+The independent performance module is disabled by default and starts only when
+explicitly created. See [integration and lifecycle instructions](PERFORMANCE.md).

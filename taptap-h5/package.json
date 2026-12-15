@@ -16,12 +16,21 @@
     ".": {
       "types": "./dist/taptap-h5/src/index.d.ts",
       "import": "./dist/taptap-h5/src/index.js"
+    },
+    "./performance": {
+      "types": "./dist/taptap-h5/src/performance.d.ts",
+      "import": "./dist/taptap-h5/src/performance.js"
+    },
+    "./performance-delivery": {
+      "types": "./dist/taptap-h5/src/performance-delivery.d.ts",
+      "import": "./dist/taptap-h5/src/performance-delivery.js"
     }
   },
   "types": "./dist/taptap-h5/src/index.d.ts",
   "files": [
     "dist/",
-    "README.md"
+    "README.md",
+    "PERFORMANCE.md"
   ],
   "publishConfig": {
     "access": "public"

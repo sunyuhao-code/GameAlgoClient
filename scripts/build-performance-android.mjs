@@ -1,0 +1,22 @@
+// Build only: no emulator control, legacy SDK transport or Rust runtime required.
+import { execFileSync } from "node:child_process";
+import { mkdirSync, writeFileSync, existsSync, readdirSync } from "node:fs";
+import { resolve, join } from "node:path";
+import { homedir } from "node:os";
+const root=resolve(import.meta.dirname,"..");
+const output=resolve(root,".build/performance/simulator/android");
+const sdk=process.env.ANDROID_HOME ?? join(homedir(),"Library/Android/sdk");
+const java=process.env.PERFORMANCE_JDK ?? "/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home";
+const build=join(sdk,"build-tools/35.0.0"), jar=join(sdk,"platforms/android-35/android.jar");
+const run=(tool,args)=>execFileSync(tool,args,{cwd:root,stdio:"inherit",env:{...process.env,JAVA_HOME:java}});
+mkdirSync(join(output,"classes"),{recursive:true});mkdirSync(join(output,"dex"),{recursive:true});
+const manifest=join(output,"AndroidManifest.xml"),apk=join(output,"performance.apk"),key=join(output,"debug.keystore");
+writeFileSync(manifest,`<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.gamepropel.performance.nativeprobe" android:versionCode="1" android:versionName="1.0"><uses-sdk android:minSdkVersion="24" android:targetSdkVersion="35"/><application android:label="Native Performance" android:debuggable="true" android:theme="@android:style/Theme.Material.Light.NoActionBar"><activity android:name=".MainActivity" android:exported="true"><intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter></activity></application></manifest>`);
+run(join(java,"bin/javac"),["-source","8","-target","8","-Xlint:-options","-cp",jar,"-d",join(output,"classes"),"android/src/main/java/com/gamealgo/sdk/GameAlgoPerformance.java","android/src/android/java/com/gamealgo/sdk/GameAlgoPerformanceFrameDriver.java","performance/simulator/android/MainActivity.java"]);
+const files=[];function walk(dir){for(const f of readdirSync(dir,{withFileTypes:true})){const p=join(dir,f.name);if(f.isDirectory())walk(p);else if(p.endsWith(".class"))files.push(p);}}walk(join(output,"classes"));
+run(join(build,"d8"),["--lib",jar,"--min-api","24","--output",join(output,"dex"),...files]);
+run(join(build,"aapt2"),["link","--manifest",manifest,"-I",jar,"-o",apk]);
+run("zip",["-j",apk,join(output,"dex/classes.dex")]);
+if(!existsSync(key))run(join(java,"bin/keytool"),["-genkeypair","-keystore",key,"-storepass","android","-keypass","android","-alias","androiddebugkey","-dname","CN=Local Performance Probe","-keyalg","RSA","-validity","365"]);
+run(join(build,"apksigner"),["sign","--ks",key,"--ks-key-alias","androiddebugkey","--ks-pass","pass:android",apk]);
+console.log(apk);

@@ -2,10 +2,10 @@ name: Unity bindings
 "on":
   workflow_dispatch:
   pull_request:
-    paths: ["unity/**", "ios/Sources/**", "android/src/**", "runtime/rust/**", ".github/workflows/unity.yml"]
+    paths: ["unity/**", "performance/**", "protocol/fixtures/performance-*.json", "scripts/check-performance-native.mjs", "ios/Sources/**", "android/src/**", "runtime/rust/**", ".github/workflows/unity.yml"]
   push:
     branches: ["main"]
-    paths: ["unity/**", "ios/Sources/**", "android/src/**", "runtime/rust/**", ".github/workflows/unity.yml"]
+    paths: ["unity/**", "performance/**", "protocol/fixtures/performance-*.json", "scripts/check-performance-native.mjs", "ios/Sources/**", "android/src/**", "runtime/rust/**", ".github/workflows/unity.yml"]
 permissions:
   contents: read
 jobs:
@@ -23,6 +23,13 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: "8.0.x"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Performance contracts (C#)
+        env:
+          PERFORMANCE_DOTNET: dotnet
+        run: node scripts/check-performance-native.mjs unity
       - name: Compile and test managed Editor/Android/iOS branches
         run: |
           for platform in UNITY_EDITOR UNITY_ANDROID UNITY_IOS; do

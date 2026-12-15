@@ -1,0 +1,211 @@
+{
+  "scope": "Simulator host correctness, not device performance profiling or production delivery",
+  "results": [
+    {
+      "platform": "ios",
+      "suiteChecks": [
+        {
+          "name": "real_display_frames",
+          "passed": true
+        },
+        {
+          "name": "real_stall_recorded",
+          "passed": true
+        },
+        {
+          "name": "ad_pause_stops_collection",
+          "passed": true
+        },
+        {
+          "name": "ad_resume_restarts_frames",
+          "passed": true
+        },
+        {
+          "name": "display_link_released",
+          "passed": true
+        },
+        {
+          "name": "disposed_no_more_records",
+          "passed": true
+        },
+        {
+          "name": "window_budget_stops_capture",
+          "passed": true
+        },
+        {
+          "name": "200_drivers_released",
+          "passed": true
+        }
+      ],
+      "adBackgroundOverlap": "PASS",
+      "hostBackgroundResume": "PASS",
+      "backgroundCaptureToResumedCaptureSeconds": 34.948401927948,
+      "resumedIntervals": 6668,
+      "resumedMaxIntervalMs": 16.666667938232422,
+      "evidenceSha256": {
+        "ios-suite.json": "f2461bd945ce7393e6c847204f173733d6fde70007248dc97a66497a5017ebda",
+        "ios-background-ad.json": "1cae80cbfbbab9e8a102fab1c866e73212642bc03af1b57ff20ec81a75eabce6",
+        "ios-resumed-ad.json": "6bf9d1d13b05a5f0ee4e665b892eef7c149f747a4905a11f327b1cdf9f38dd52",
+        "ios-background.json": "4b3a2c54ed98237889bd73bf57088ae7e4ac55106a4cee0a24c95ed64210310e",
+        "ios-resumed.json": "5855cbbcf107d2c2f9570d6c5db3703f0319c201b5f73dc8d2043cd2de85afaa",
+        "ios-final.json": "0342e76175687ac16142d39b557740688a4751b0facbab7edff08fa5bf9f4091"
+      }
+    },
+    {
+      "platform": "android",
+      "suiteChecks": [
+        {
+          "name": "real_display_frames",
+          "passed": true
+        },
+        {
+          "name": "real_stall_recorded",
+          "passed": true
+        },
+        {
+          "name": "ad_pause_stops_collection",
+          "passed": true
+        },
+        {
+          "name": "ad_resume_restarts_frames",
+          "passed": true
+        },
+        {
+          "name": "disposed_no_more_records",
+          "passed": true
+        },
+        {
+          "name": "window_budget_stops_capture",
+          "passed": true
+        },
+        {
+          "name": "200_drivers_released",
+          "passed": true
+        }
+      ],
+      "adBackgroundOverlap": "PASS",
+      "hostBackgroundResume": "PASS",
+      "backgroundCaptureToResumedCaptureSeconds": 6.638999938964844,
+      "resumedIntervals": 44,
+      "resumedMaxIntervalMs": 33.33333200000925,
+      "evidenceSha256": {
+        "android-suite.json": "8cf34d9e3ab17fdefff8e15a7b1d057df75373217bdf6d015c4e5b36615800fa",
+        "android-background-ad.json": "cb435003d13801d059c6282616de72925cba5a2235dd7e8900a9be1157837289",
+        "android-resumed-ad.json": "a8063eaef0d8b958cc12779a2cb26074f242b5cdacb31becb73e854622215677",
+        "android-background.json": "8c5d92323ac00d5875bd65ccae7c1634ac7db3f15b2e7937017f649a83ceeb8f",
+        "android-resumed.json": "75670e53a4caab79ea0ce15f3c08ab1b6c9ae3eddc2e28ef1a958fdcf6f158cd",
+        "android-final.json": "fda5ec75f95269154ae74c7a748122511f05cee3f35343838a76f216680bb43f"
+      }
+    },
+    {
+      "platform": "godot-ios",
+      "suiteChecks": [
+        {
+          "name": "real_engine_frames",
+          "passed": true
+        },
+        {
+          "name": "real_stall_recorded",
+          "passed": true
+        },
+        {
+          "name": "ad_pause_stops_collection",
+          "passed": true
+        },
+        {
+          "name": "ad_resume_restarts_frames",
+          "passed": true
+        },
+        {
+          "name": "node_exit_disposes_monitor",
+          "passed": true
+        },
+        {
+          "name": "disposed_no_more_records",
+          "passed": true
+        },
+        {
+          "name": "window_budget_stops_capture",
+          "passed": true
+        },
+        {
+          "name": "200_nodes_released",
+          "passed": true
+        }
+      ],
+      "adBackgroundOverlap": "PASS",
+      "hostBackgroundResume": "PASS",
+      "backgroundCaptureToResumedCaptureSeconds": 23.761900186538696,
+      "resumedIntervals": 657,
+      "resumedMaxIntervalMs": 61.5479999999952,
+      "evidenceSha256": {
+        "godot-ios-suite.json": "f0dc21b9ddf813173cbb80978bdc0d594c09fb00f8b01c3dcbfe02f734651e15",
+        "godot-ios-background-ad.json": "de5ae3352c6604c2af14338cf0feb92dbc69e776cae3ad8dc7d8706a1f4db883",
+        "godot-ios-resumed-ad.json": "4c8034d9936f6fc399bdeb1ec7bdd02c47353a9fdebb32b4d40f36d48c2d862a",
+        "godot-ios-background.json": "7dad0774b88462d3f740c34cbc3c8adc91b6085b4c0db4f401a234a7eca6dc69",
+        "godot-ios-resumed.json": "cd3731404628e1064bf2e2e9ea166e5659f2c001835d163e0fe46e0652272ef5",
+        "godot-ios-final.json": "4ea0392af11c09bf6389f82ca88952fa898035becdd22fb27b309d51a73c0cd1"
+      }
+    },
+    {
+      "platform": "godot-android",
+      "suiteChecks": [
+        {
+          "name": "real_engine_frames",
+          "passed": true
+        },
+        {
+          "name": "real_stall_recorded",
+          "passed": true
+        },
+        {
+          "name": "ad_pause_stops_collection",
+          "passed": true
+        },
+        {
+          "name": "ad_resume_restarts_frames",
+          "passed": true
+        },
+        {
+          "name": "node_exit_disposes_monitor",
+          "passed": true
+        },
+        {
+          "name": "disposed_no_more_records",
+          "passed": true
+        },
+        {
+          "name": "window_budget_stops_capture",
+          "passed": true
+        },
+        {
+          "name": "200_nodes_released",
+          "passed": true
+        }
+      ],
+      "adBackgroundOverlap": "PASS",
+      "hostBackgroundResume": "PASS",
+      "backgroundCaptureToResumedCaptureSeconds": 11.695739984512329,
+      "resumedIntervals": 353,
+      "resumedMaxIntervalMs": 115.674999999988,
+      "evidenceSha256": {
+        "godot-android-suite.json": "55fd932a6a6394fe0bd82ed49116518fbb65181a2343c63dbce832825222e300",
+        "godot-android-background-ad.json": "9301be4e6a434a47a199fdcc0b1f22c5be5154b567f30166a0d528ff94fe9a32",
+        "godot-android-resumed-ad.json": "aa0e94a536d8941b2f6e7c8857f711790e4f46ac862bd394cf5a3e7121f78de3",
+        "godot-android-background.json": "e13ebaafcfe4d54e1b30982b367596003624f5169c847448e652bcd57c2adeb5",
+        "godot-android-resumed.json": "e1de4138c86758183877c3414cc4186e654952f49e210a6ac78376212c34ebe0",
+        "godot-android-final.json": "18a3a12c4cd46e3e5086a1ba7000bf73f1a061ced2d937138a7b83e2ddb9f61c"
+      }
+    }
+  ],
+  "date": "2026-12-11",
+  "sdkCommit": "09e1c5d",
+  "environments": {
+    "ios": "iOS 27.0 ARM64 Simulator",
+    "android": "Android 15 / API 35 ARM64 Emulator",
+    "godot": "4.7.2.stable.official.ed1daf0bf",
+    "godotAndroidRenderer": "OpenGL Compatibility",
+    "godotIosRenderer": "Metal, custom simulator engine",
+    "godotIosEngineSha256": "95406be807d1257c3c82c18bb0aad688a49414ba6402b0563428e329645dd12b"
+  }
+}

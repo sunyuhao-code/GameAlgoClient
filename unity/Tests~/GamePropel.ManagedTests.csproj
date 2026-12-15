@@ -13,5 +13,6 @@
     <Compile Include="UnityStubs.cs" />
     <Compile Include="ManagedTests.cs" />
     <Compile Include="JsonTests.cs" />
+    <Compile Include="PerformanceTests.cs" />
   </ItemGroup>
 </Project>

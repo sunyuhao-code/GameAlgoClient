@@ -66,6 +66,8 @@ jobs:
           "$PWD/Godot.app/Contents/MacOS/Godot" --version
       - name: Godot SDK contracts
         run: npm run check:godot:core
+      - name: Performance contracts (Godot)
+        run: npm run check:performance:native -- godot
 
   rest-ios-lua:
     runs-on: macos-15
@@ -104,3 +106,5 @@ jobs:
       - run: lua lua/tests/MakerAutoStorageFirstRunTest.lua
       - run: lua lua/tests/GameAlgoConfigTest.lua
       - run: lua lua/tests/GameAlgoScriptRuntimeTest.lua
+      - name: Performance contracts (Swift and Lua)
+        run: npm run check:performance:native -- swift lua

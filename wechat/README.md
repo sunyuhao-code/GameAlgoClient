@@ -191,3 +191,8 @@ Android WeChat, Developer Tools and real rewarded ads remain unverified.
 
 Server integration requirements and the exact validation boundary are in
 [SERVER_HANDOFF.md](./SERVER_HANDOFF.md).
+
+## Optional performance monitoring
+
+The independent performance module is disabled by default and starts only when
+explicitly created. See [integration and lifecycle instructions](PERFORMANCE.md).

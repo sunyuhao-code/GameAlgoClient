@@ -82,6 +82,7 @@ const WEB_SESSION_HEARTBEAT_INTERVAL_MS = 120_000;
 const MAX_SYNC_SESSION_END_MIRROR = 5;
 
 const STANDARD_EVENT_TYPES = new Set([
+  "_sdk_perf_environment", "_sdk_perf_window", "_sdk_perf_loading", "_sdk_perf_fault",
   "session_end", "level_start", "level_end", "ad_view", "ad_offer", "ad_fail", "purchase", "milestone",
 ]);
 const AD_OFFER_DEBOUNCE_MS = 1_000;

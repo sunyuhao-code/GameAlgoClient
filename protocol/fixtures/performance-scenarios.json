@@ -1,0 +1,791 @@
+{
+  "hashKeys": [
+    "hello",
+    "玩家🎮",
+    "é",
+    "𐐀-test"
+  ],
+  "cases": [
+    {
+      "name": "thresholds",
+      "options": {
+        "firstWindowMs": 30000,
+        "windowMs": 60000,
+        "maxWindows": 20,
+        "maxFaults": 4,
+        "emitPartialWindows": true
+      },
+      "ops": [
+        [
+          "frame",
+          0
+        ],
+        [
+          "frame",
+          50
+        ],
+        [
+          "frame",
+          150
+        ],
+        [
+          "frame",
+          400
+        ],
+        [
+          "frame",
+          1400
+        ],
+        [
+          "frame",
+          7400
+        ],
+        [
+          "flush"
+        ]
+      ]
+    },
+    {
+      "name": "boundaries",
+      "options": {
+        "firstWindowMs": 20,
+        "windowMs": 60,
+        "maxWindows": 20,
+        "maxFaults": 4,
+        "emitPartialWindows": true
+      },
+      "ops": [
+        [
+          "frame",
+          0
+        ],
+        [
+          "frame",
+          20
+        ],
+        [
+          "frame",
+          120
+        ],
+        [
+          "scene",
+          "battle"
+        ],
+        [
+          "frame",
+          200
+        ],
+        [
+          "frame",
+          240
+        ],
+        [
+          "pause",
+          "ad"
+        ],
+        [
+          "pause",
+          "hidden"
+        ],
+        [
+          "frame",
+          10000
+        ],
+        [
+          "resume",
+          "ad"
+        ],
+        [
+          "frame",
+          20000
+        ],
+        [
+          "resume",
+          "hidden"
+        ],
+        [
+          "frame",
+          20000
+        ],
+        [
+          "frame",
+          20040
+        ],
+        [
+          "error",
+          20,
+          "TypeError",
+          "broken ga_live_secret Bearer secret",
+          "at https://game.test/a.js?token=secret"
+        ],
+        [
+          "loadingStart",
+          "level"
+        ],
+        [
+          "clock",
+          20240
+        ],
+        [
+          "loadingEnd",
+          "level"
+        ],
+        [
+          "ready"
+        ],
+        [
+          "flush"
+        ]
+      ]
+    },
+    {
+      "name": "budget",
+      "options": {
+        "firstWindowMs": 20,
+        "windowMs": 60,
+        "maxWindows": 2,
+        "maxFaults": 4,
+        "emitPartialWindows": true
+      },
+      "ops": [
+        [
+          "frame",
+          0
+        ],
+        [
+          "frame",
+          20
+        ],
+        [
+          "frame",
+          120
+        ],
+        [
+          "frame",
+          140
+        ],
+        [
+          "error",
+          5,
+          "Error",
+          "ignored",
+          ""
+        ],
+        [
+          "ready"
+        ],
+        [
+          "flush"
+        ]
+      ]
+    },
+    {
+      "name": "caps",
+      "options": {
+        "firstWindowMs": 30000,
+        "windowMs": 60000,
+        "maxWindows": 20,
+        "maxFaults": 2,
+        "emitPartialWindows": true
+      },
+      "ops": [
+        [
+          "frame",
+          0
+        ],
+        [
+          "frame",
+          10
+        ],
+        [
+          "error",
+          1,
+          "Error",
+          "different-0",
+          ""
+        ],
+        [
+          "error",
+          1,
+          "Error",
+          "different-1",
+          ""
+        ],
+        [
+          "error",
+          1,
+          "Error",
+          "different-2",
+          ""
+        ],
+        [
+          "error",
+          1,
+          "Error",
+          "different-3",
+          ""
+        ],
+        [
+          "error",
+          1,
+          "Error",
+          "different-4",
+          ""
+        ],
+        [
+          "error",
+          1,
+          "Error",
+          "different-5",
+          ""
+        ],
+        [
+          "error",
+          1,
+          "Error",
+          "different-6",
+          ""
+        ],
+        [
+          "error",
+          1,
+          "Error",
+          "different-7",
+          ""
+        ],
+        [
+          "error",
+          1,
+          "Error",
+          "different-8",
+          ""
+        ],
+        [
+          "error",
+          1,
+          "Error",
+          "different-9",
+          ""
+        ],
+        [
+          "error",
+          1,
+          "Error",
+          "different-10",
+          ""
+        ],
+        [
+          "error",
+          1,
+          "Error",
+          "different-11",
+          ""
+        ],
+        [
+          "loadingStart",
+          "load-0"
+        ],
+        [
+          "loadingStart",
+          "load-1"
+        ],
+        [
+          "loadingStart",
+          "load-2"
+        ],
+        [
+          "loadingStart",
+          "load-3"
+        ],
+        [
+          "loadingStart",
+          "load-4"
+        ],
+        [
+          "loadingStart",
+          "load-5"
+        ],
+        [
+          "clock",
+          100
+        ],
+        [
+          "loadingEnd",
+          "load-0"
+        ],
+        [
+          "loadingEnd",
+          "load-1"
+        ],
+        [
+          "loadingEnd",
+          "load-2"
+        ],
+        [
+          "loadingEnd",
+          "load-3"
+        ],
+        [
+          "loadingEnd",
+          "load-4"
+        ],
+        [
+          "loadingEnd",
+          "load-5"
+        ],
+        [
+          "flush"
+        ]
+      ]
+    },
+    {
+      "name": "disabled",
+      "options": {
+        "firstWindowMs": 30000,
+        "windowMs": 60000,
+        "maxWindows": 20,
+        "maxFaults": 4,
+        "emitPartialWindows": true,
+        "enabled": false
+      },
+      "ops": [
+        [
+          "frames",
+          1000,
+          16
+        ],
+        [
+          "error",
+          100,
+          "Error",
+          "ignored",
+          ""
+        ],
+        [
+          "ready"
+        ]
+      ]
+    },
+    {
+      "name": "sampled-out",
+      "options": {
+        "firstWindowMs": 30000,
+        "windowMs": 60000,
+        "maxWindows": 20,
+        "maxFaults": 4,
+        "emitPartialWindows": true,
+        "sampleKey": "hello",
+        "sampleRate": 0.31
+      },
+      "ops": [
+        [
+          "frames",
+          1000,
+          16
+        ],
+        [
+          "ready"
+        ]
+      ]
+    },
+    {
+      "name": "bad-clock",
+      "options": {
+        "firstWindowMs": 30000,
+        "windowMs": 60000,
+        "maxWindows": 20,
+        "maxFaults": 4,
+        "emitPartialWindows": true
+      },
+      "ops": [
+        [
+          "frame",
+          0
+        ],
+        [
+          "frame",
+          10
+        ],
+        [
+          "frame",
+          10
+        ],
+        [
+          "frame",
+          5
+        ],
+        [
+          "invalid"
+        ],
+        [
+          "frame",
+          1000
+        ],
+        [
+          "frame",
+          1010
+        ],
+        [
+          "flush"
+        ]
+      ]
+    },
+    {
+      "name": "continuous",
+      "options": {
+        "firstWindowMs": 300000,
+        "windowMs": 300000,
+        "maxWindows": 20,
+        "maxFaults": 4,
+        "emitPartialWindows": true
+      },
+      "ops": [
+        [
+          "frames",
+          100000,
+          16
+        ],
+        [
+          "flush"
+        ]
+      ]
+    },
+    {
+      "name": "repeated-errors",
+      "options": {
+        "firstWindowMs": 30000,
+        "windowMs": 60000,
+        "maxWindows": 20,
+        "maxFaults": 4,
+        "emitPartialWindows": true
+      },
+      "ops": [
+        [
+          "error",
+          10000,
+          "Error",
+          "repeat",
+          "stack"
+        ],
+        [
+          "flush"
+        ]
+      ]
+    },
+    {
+      "name": "pause-cap",
+      "options": {
+        "firstWindowMs": 30000,
+        "windowMs": 60000,
+        "maxWindows": 20,
+        "maxFaults": 4,
+        "emitPartialWindows": true
+      },
+      "ops": [
+        [
+          "frame",
+          0
+        ],
+        [
+          "frame",
+          10
+        ],
+        [
+          "pause",
+          "reason-0"
+        ],
+        [
+          "pause",
+          "reason-1"
+        ],
+        [
+          "pause",
+          "reason-2"
+        ],
+        [
+          "pause",
+          "reason-3"
+        ],
+        [
+          "pause",
+          "reason-4"
+        ],
+        [
+          "pause",
+          "reason-5"
+        ],
+        [
+          "pause",
+          "reason-6"
+        ],
+        [
+          "pause",
+          "reason-7"
+        ],
+        [
+          "pause",
+          "reason-8"
+        ],
+        [
+          "pause",
+          "reason-9"
+        ],
+        [
+          "pause",
+          "reason-10"
+        ],
+        [
+          "pause",
+          "reason-11"
+        ],
+        [
+          "pause",
+          "reason-12"
+        ],
+        [
+          "pause",
+          "reason-13"
+        ],
+        [
+          "pause",
+          "reason-14"
+        ],
+        [
+          "pause",
+          "reason-15"
+        ],
+        [
+          "pause",
+          "reason-16"
+        ],
+        [
+          "resume",
+          "reason-0"
+        ],
+        [
+          "resume",
+          "reason-1"
+        ],
+        [
+          "resume",
+          "reason-2"
+        ],
+        [
+          "resume",
+          "reason-3"
+        ],
+        [
+          "resume",
+          "reason-4"
+        ],
+        [
+          "resume",
+          "reason-5"
+        ],
+        [
+          "resume",
+          "reason-6"
+        ],
+        [
+          "resume",
+          "reason-7"
+        ],
+        [
+          "resume",
+          "reason-8"
+        ],
+        [
+          "resume",
+          "reason-9"
+        ],
+        [
+          "resume",
+          "reason-10"
+        ],
+        [
+          "resume",
+          "reason-11"
+        ],
+        [
+          "resume",
+          "reason-12"
+        ],
+        [
+          "resume",
+          "reason-13"
+        ],
+        [
+          "resume",
+          "reason-14"
+        ],
+        [
+          "resume",
+          "reason-15"
+        ],
+        [
+          "resume",
+          "reason-16"
+        ],
+        [
+          "frame",
+          10000
+        ],
+        [
+          "frame",
+          10020
+        ],
+        [
+          "flush"
+        ]
+      ]
+    },
+    {
+      "name": "default_complete_window",
+      "options": {},
+      "ops": [
+        [
+          "frames",
+          20000,
+          16
+        ],
+        [
+          "scene",
+          "second"
+        ],
+        [
+          "frames",
+          20000,
+          16
+        ],
+        [
+          "error",
+          1,
+          "Late",
+          "after window",
+          "stack"
+        ],
+        [
+          "flush"
+        ]
+      ]
+    },
+    {
+      "name": "fault_only_sampling",
+      "options": {
+        "sampleRate": 0
+      },
+      "ops": [
+        [
+          "pause",
+          "hidden"
+        ],
+        [
+          "error",
+          10000,
+          "Fault",
+          "independent",
+          "stack"
+        ],
+        [
+          "flush"
+        ]
+      ]
+    },
+    {
+      "name": "default_no_partial",
+      "options": {},
+      "ops": [
+        [
+          "frame",
+          0
+        ],
+        [
+          "frame",
+          16
+        ],
+        [
+          "scene",
+          "battle"
+        ],
+        [
+          "frame",
+          100
+        ],
+        [
+          "frame",
+          116
+        ],
+        [
+          "pause",
+          "ad"
+        ],
+        [
+          "resume",
+          "ad"
+        ],
+        [
+          "flush"
+        ]
+      ]
+    },
+    {
+      "name": "diagnostic_hooks",
+      "options": {
+        "sampleRate": 0
+      },
+      "context": {
+        "phase": "battle",
+        "secret": "Bearer secret"
+      },
+      "snapshot": {
+        "render_backend": "engine",
+        "memory_available": false
+      },
+      "ops": [
+        [
+          "breadcrumb",
+          "ad:closed"
+        ],
+        [
+          "clock",
+          100
+        ],
+        [
+          "render",
+          "webgl_context_lost",
+          0
+        ],
+        [
+          "render",
+          "webgl_context_restored",
+          20
+        ],
+        [
+          "render",
+          "restore_timeout",
+          15000
+        ],
+        [
+          "render",
+          "restore_failed",
+          15010
+        ],
+        [
+          "render",
+          "renderer_ready",
+          15020
+        ],
+        [
+          "error",
+          1,
+          "Error",
+          "render failed",
+          "stack"
+        ],
+        [
+          "flush"
+        ]
+      ]
+    }
+  ]
+}

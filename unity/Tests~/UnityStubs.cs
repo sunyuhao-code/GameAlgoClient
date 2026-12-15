@@ -3,13 +3,20 @@ using System;
 namespace UnityEngine
 {
     public class Object { public static void DontDestroyOnLoad(Object value) {} public static void Destroy(Object value) {} }
-    public class MonoBehaviour : Object {}
+    public class MonoBehaviour : Object { public bool enabled = true; public bool isActiveAndEnabled => enabled; }
     public class GameObject : Object
     {
         public GameObject(string name) {}
         public T AddComponent<T>() where T : new() => new T();
     }
-    public static class Application { public static string unityVersion = "test-editor"; public static string version = "test-app"; }
+    public enum LogType { Error, Assert, Warning, Log, Exception }
+    public static class Application
+    {
+        public static string unityVersion = "test-editor"; public static string version = "test-app";
+        public static event Action<string, string, LogType> logMessageReceived;
+        public static int LogListenerCount => logMessageReceived?.GetInvocationList().Length ?? 0;
+        public static void EmitLog(string message, LogType type) => logMessageReceived?.Invoke(message, "stack", type);
+    }
     public static class Time { public static double realtimeSinceStartupAsDouble; }
     public static class Debug { public static void Log(object value) {} public static void LogException(Exception value) {} }
     public enum RuntimeInitializeLoadType { SubsystemRegistration }

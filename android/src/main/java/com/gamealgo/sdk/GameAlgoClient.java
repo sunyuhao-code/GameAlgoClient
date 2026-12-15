@@ -172,6 +172,7 @@ public final class GameAlgoClient {
         this.oldUserStateKeyPrefix = "gamealgo:v1:old-user:" + this.baseUrl + ":" + gameKeyHash + ":";
         this.sessionSeqKeyPrefix = "gamealgo:v1:session-seq:" + this.baseUrl + ":" + gameKeyHash + ":";
         String namespace = this.baseUrl + ":" + gameKeyHash + ":" + userScope;
+        String eventQueueKeyPrefix = "gamealgo:v1:event-queue:" + this.baseUrl + ":" + gameKeyHash + ":";
         this.legacySnapshotCacheKey = "gamealgo:v1:snapshot:" + this.baseUrl + ":" + gameKey.substring(0, Math.min(16, gameKey.length()));
         this.snapshotCacheKey = cacheKey == null ? "gamealgo:v1:snapshot:" + namespace : cacheKey;
         this.attributionAckCacheKey = "gamealgo:v1:attribution:" + namespace;
@@ -184,7 +185,8 @@ public final class GameAlgoClient {
                 1000,
                 30000L,
                 cacheStorage,
-                "gamealgo:v1:event-queue:" + namespace
+                eventQueueKeyPrefix,
+                userScope
         );
         this.readyFuture = autoStart ? initializeAsync(initialRequest == null ? new GameAlgoFetchConfigRequest(null) : initialRequest) : CompletableFuture.completedFuture(null);
         GameAlgoPlatformServices.attach(tracker);

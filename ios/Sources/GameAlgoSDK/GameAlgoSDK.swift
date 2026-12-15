@@ -227,6 +227,7 @@ public actor GameAlgoSDK {
             initialAppVersion: appVersion,
             storage: cacheStorage,
             persistenceKey: "gamealgo:v1:event-queue:\(namespace)",
+            persistenceKeyPrefix: "gamealgo:v1:event-queue:\(baseURL.absoluteString):\(gameKeyHash):",
             sessionSeqAllocator: { uid in
                 userIdentityStore.nextSessionSeq(forKey: seqPrefix + uid)
             },

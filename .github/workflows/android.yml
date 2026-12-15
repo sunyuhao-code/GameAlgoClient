@@ -5,6 +5,9 @@ name: Android CI
     branches: ["main"]
     paths:
       - "android/**"
+      - "performance/**"
+      - "protocol/fixtures/performance-*.json"
+      - "scripts/check-performance-native.mjs"
       - "runtime/rust/**"
       - ".github/workflows/android.yml"
       - ".github/workflows/release.yml"
@@ -12,6 +15,9 @@ name: Android CI
     branches: ["main"]
     paths:
       - "android/**"
+      - "performance/**"
+      - "protocol/fixtures/performance-*.json"
+      - "scripts/check-performance-native.mjs"
       - "runtime/rust/**"
       - ".github/workflows/android.yml"
       - ".github/workflows/release.yml"
@@ -61,6 +67,12 @@ jobs:
             -d /tmp/gamealgo-android-classes \
             src/main/java/com/gamealgo/sdk/*.java \
             src/test/java/com/gamealgo/sdk/*.java
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Performance contracts (Java)
+        run: node scripts/check-performance-native.mjs java
 
       - name: Run Android smoke tests
         working-directory: android

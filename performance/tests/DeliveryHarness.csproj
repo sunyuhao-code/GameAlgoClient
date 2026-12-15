@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../unity/Runtime/GamePropelPerformance.cs" />
+    <Compile Include="../../unity/Runtime/GamePropelPerformanceDelivery.cs" />
+    <Compile Include="../../unity/Runtime/JsonValue.cs" />
+    <Compile Include="DeliveryHarness.cs" />
+  </ItemGroup>
+</Project>

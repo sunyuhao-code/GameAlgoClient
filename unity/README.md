@@ -231,3 +231,8 @@ apps and compares ZIP-compressed IPA payloads; it does not execute on a device.
 Simulator app directory sizes are not used for this budget. Apple signing,
 encryption and App Store processing can change delivered sizes; repeat the
 comparison with the game's actual release pipeline before publishing.
+
+## Optional performance monitoring
+
+The independent performance module is disabled by default and starts only when
+explicitly created. See [integration and lifecycle instructions](../performance/INTEGRATION.md).
