@@ -87,6 +87,7 @@ local TAPDB_CONTEXT_LINK_DISCOVERY_WINDOW_MS = 10000
 local STANDARD_EVENT_TYPES = {
     session_end = true, level_start = true, level_end = true,
     ad_view = true, ad_offer = true, ad_fail = true, purchase = true, milestone = true,
+    currency_summary = true,
     experiment_exposure = true, experiment_execution = true,
 }
 local adFunnel_ = {
@@ -96,6 +97,16 @@ local adFunnel_ = {
     MAX_PENDING_OFFERS = 128,
     MAX_LAST_SEEN = 256,
     MAX_ERROR_MESSAGE_LENGTH = 256,
+    economy = {
+        MAX_CURRENCIES_PER_SESSION = 16,
+        MAX_PERSISTED_CURRENCIES = 64,
+        MAX_CURRENCY_KEY_LENGTH = 64,
+        BACKGROUND_COOLDOWN_MS = 30000,
+        FIRST_THRESHOLD_MS = 60000,
+        SECOND_THRESHOLD_MS = 180000,
+        THIRD_THRESHOLD_MS = 300000,
+        STEP_THRESHOLD_MS = 300000,
+    },
 }
 
 local state_ = {
@@ -234,6 +245,17 @@ local state_ = {
     eventGuardDiagnosticCount = 0,
     reachedMilestoneKeys = {},
     pendingMilestoneKeys = {},
+    currencyWindowBuckets = {},
+    currencyTrackedSet = {},
+    currencyTrackedCount = 0,
+    currencyCapWarned = false,
+    currencyBucketOrder = 0,
+    currencyLifetimeTotals = {},
+    currencyTotalsDirty = false,
+    currencyNextScheduledFgMs = 60000,
+    currencySessionFlushCount = 0,
+    currencyLastBackgroundFlushAtMs = nil,
+    rewardAdInFlightCount = 0,
     pendingTracks = {},
     consecutiveFlushFailures = 0,
     queuePersistenceDirty = false,
@@ -1121,6 +1143,103 @@ local function restoreReachedMilestones()
     end
 end
 
+function adFunnel_.economy.isFiniteNumber(value)
+    return type(value) == "number" and value == value and value > -math.huge and value < math.huge
+end
+
+function adFunnel_.economy.normalizeCurrency(currency)
+    if type(currency) ~= "string" then return nil end
+    local trimmed = currency:match("^%s*(.-)%s*$")
+    if not trimmed or trimmed == "" or #trimmed > adFunnel_.economy.MAX_CURRENCY_KEY_LENGTH then return nil end
+    return trimmed
+end
+
+function adFunnel_.economy.normalizeSource(source)
+    if source == "ad" or source == "iap" then return source end
+    return "gameplay"
+end
+
+function adFunnel_.economy.storageKey()
+    return userStorageNamespace() .. ":currency_totals:" .. (state_.isDebug and "debug" or "live")
+end
+
+function adFunnel_.economy.nextThresholdMs(fgMs)
+    if fgMs < adFunnel_.economy.FIRST_THRESHOLD_MS then return adFunnel_.economy.FIRST_THRESHOLD_MS end
+    if fgMs < adFunnel_.economy.SECOND_THRESHOLD_MS then return adFunnel_.economy.SECOND_THRESHOLD_MS end
+    if fgMs < adFunnel_.economy.THIRD_THRESHOLD_MS then return adFunnel_.economy.THIRD_THRESHOLD_MS end
+    return (math.floor(fgMs / adFunnel_.economy.STEP_THRESHOLD_MS) + 1) * adFunnel_.economy.STEP_THRESHOLD_MS
+end
+
+function adFunnel_.economy.resetSessionState()
+    state_.currencyWindowBuckets = {}
+    state_.currencyTrackedSet = {}
+    state_.currencyTrackedCount = 0
+    state_.currencyCapWarned = false
+    state_.currencyBucketOrder = 0
+    state_.currencyNextScheduledFgMs = adFunnel_.economy.FIRST_THRESHOLD_MS
+    state_.currencySessionFlushCount = 0
+    state_.currencyLastBackgroundFlushAtMs = nil
+end
+
+function adFunnel_.economy.persistTotals()
+    local payload = {}
+    local count = 0
+    local keys = {}
+    for currency in pairs(state_.currencyLifetimeTotals) do table.insert(keys, currency) end
+    table.sort(keys)
+    for _, currency in ipairs(keys) do
+        if count >= adFunnel_.economy.MAX_PERSISTED_CURRENCIES then break end
+        local totals = state_.currencyLifetimeTotals[currency]
+        if type(totals) == "table" then
+            payload[currency] = {
+                cumulativeSource = (adFunnel_.economy.isFiniteNumber(totals.cumulativeSource) and totals.cumulativeSource >= 0) and (totals.cumulativeSource + 0.0) or 0.0,
+                cumulativeSourceAd = (adFunnel_.economy.isFiniteNumber(totals.cumulativeSourceAd) and totals.cumulativeSourceAd >= 0) and (totals.cumulativeSourceAd + 0.0) or 0.0,
+                cumulativeSpent = (adFunnel_.economy.isFiniteNumber(totals.cumulativeSpent) and totals.cumulativeSpent >= 0) and (totals.cumulativeSpent + 0.0) or 0.0,
+            }
+            count = count + 1
+        end
+    end
+    local ok, encoded = pcall(cjson.encode, payload)
+    return ok and storageSet(adFunnel_.economy.storageKey(), encoded)
+end
+
+function adFunnel_.economy.restoreTotals()
+    local preInitDeltas = state_.currencyLifetimeTotals or {}
+    local merged = {}
+    local raw = storageGet(adFunnel_.economy.storageKey())
+    if type(raw) == "string" and raw ~= "" then
+        local ok, decoded = pcall(cjson.decode, raw)
+        if ok and type(decoded) == "table" then
+            for currency, entry in pairs(decoded) do
+                local key = adFunnel_.economy.normalizeCurrency(currency)
+                if key and type(entry) == "table" then
+                    merged[key] = {
+                        cumulativeSource = (adFunnel_.economy.isFiniteNumber(entry.cumulativeSource) and entry.cumulativeSource >= 0) and (entry.cumulativeSource + 0.0) or 0.0,
+                        cumulativeSourceAd = (adFunnel_.economy.isFiniteNumber(entry.cumulativeSourceAd) and entry.cumulativeSourceAd >= 0) and (entry.cumulativeSourceAd + 0.0) or 0.0,
+                        cumulativeSpent = (adFunnel_.economy.isFiniteNumber(entry.cumulativeSpent) and entry.cumulativeSpent >= 0) and (entry.cumulativeSpent + 0.0) or 0.0,
+                    }
+                end
+            end
+        else
+            storageSet(adFunnel_.economy.storageKey(), "")
+        end
+    end
+    local hadPreInit = false
+    for currency, deltaTotals in pairs(preInitDeltas) do
+        local key = adFunnel_.economy.normalizeCurrency(currency)
+        if key and type(deltaTotals) == "table" then
+            local existing = merged[key] or { cumulativeSource = 0.0, cumulativeSourceAd = 0.0, cumulativeSpent = 0.0 }
+            existing.cumulativeSource = existing.cumulativeSource + ((adFunnel_.economy.isFiniteNumber(deltaTotals.cumulativeSource) and deltaTotals.cumulativeSource >= 0) and deltaTotals.cumulativeSource or 0.0)
+            existing.cumulativeSourceAd = existing.cumulativeSourceAd + ((adFunnel_.economy.isFiniteNumber(deltaTotals.cumulativeSourceAd) and deltaTotals.cumulativeSourceAd >= 0) and deltaTotals.cumulativeSourceAd or 0.0)
+            existing.cumulativeSpent = existing.cumulativeSpent + ((adFunnel_.economy.isFiniteNumber(deltaTotals.cumulativeSpent) and deltaTotals.cumulativeSpent >= 0) and deltaTotals.cumulativeSpent or 0.0)
+            merged[key] = existing
+            hadPreInit = true
+        end
+    end
+    state_.currencyLifetimeTotals = merged
+    if hadPreInit then state_.currencyTotalsDirty = true end
+end
+
 local function eventMilestoneKey(eventType, payload, isDebug)
     if eventType == "milestone" and type(payload) == "table"
         and type(payload.milestoneType) == "string" and payload.milestoneType ~= ""
@@ -1355,7 +1474,7 @@ local reconcileSessionCheckpointAfterPersist
 
 local function persistEventQueue()
     if not state_.eventQueueStorage then return true end
-    if not state_.queuePersistenceDirty and not state_.milestoneMarkersDirty then return true end
+    if not state_.queuePersistenceDirty and not state_.milestoneMarkersDirty and not state_.currencyTotalsDirty then return true end
     local queue = state_.eventQueueStorage
     local memoryOnly = not state_.persistentStorageAvailable
     local ok, persisted = pcall(function()
@@ -1364,6 +1483,10 @@ local function persistEventQueue()
         if state_.milestoneMarkersDirty then
             if not persistReachedMilestones() and not memoryOnly then return false end
             state_.milestoneMarkersDirty = false
+        end
+        if state_.currencyTotalsDirty then
+            if not adFunnel_.economy.persistTotals() and not memoryOnly then return false end
+            state_.currencyTotalsDirty = false
         end
         if #state_.deferredMilestoneAcks > 0 then
             queue:Remove(state_.deferredMilestoneAcks)
@@ -1486,6 +1609,79 @@ local function enqueueTrack(eventType, payload, timestamp, createdLocalAt, sessi
     if eventType == "ad_view" then state_.pendingAdFlush = true end
     scheduleEventQueuePersistence()
     return true, nil, event
+end
+
+function adFunnel_.economy.flushBucketsToQueue(reason, force)
+    local buckets = state_.currencyWindowBuckets
+    if type(buckets) ~= "table" or next(buckets) == nil then return 0 end
+    if reason == "background" and force ~= true then
+        if (state_.rewardAdInFlightCount or 0) > 0 then return 0 end
+        if (state_.currencySessionFlushCount or 0) > 0 and state_.currencyLastBackgroundFlushAtMs ~= nil then
+            local now = clockMs()
+            if now >= state_.currencyLastBackgroundFlushAtMs
+                and (now - state_.currencyLastBackgroundFlushAtMs) < adFunnel_.economy.BACKGROUND_COOLDOWN_MS then
+                return 0
+            end
+        end
+    end
+    local entries = {}
+    for _, bucket in pairs(buckets) do
+        if type(bucket) == "table" and (bucket.txCount or 0) >= 1 then
+            table.insert(entries, bucket)
+        end
+    end
+    state_.currencyWindowBuckets = {}
+    if #entries == 0 then return 0 end
+    table.sort(entries, function(a, b) return (a.order or 0) < (b.order or 0) end)
+
+    local totalFgMs = math.max(0, math.floor((state_.foregroundTimeMs or 0) + 0.5))
+    local emitted = 0
+    for _, bucket in ipairs(entries) do
+        local totals = state_.currencyLifetimeTotals[bucket.currency]
+        local payload = {
+            currency = bucket.currency,
+            windowDurationMs = math.max(0, totalFgMs - (bucket.windowStartFgMs or totalFgMs)),
+            foregroundTimeMs = totalFgMs,
+            sourceTotal = (bucket.sourceTotal or 0.0) + 0.0,
+            sourceAd = (bucket.sourceAd or 0.0) + 0.0,
+            sourceIap = (bucket.sourceIap or 0.0) + 0.0,
+            sinkTotal = (bucket.sinkTotal or 0.0) + 0.0,
+            txCount = bucket.txCount,
+            cumulativeSource = (totals and totals.cumulativeSource or 0.0) + 0.0,
+            cumulativeSourceAd = (totals and totals.cumulativeSourceAd or 0.0) + 0.0,
+            cumulativeSpent = (totals and totals.cumulativeSpent or 0.0) + 0.0,
+        }
+        if bucket.hasBalance then
+            payload.balanceBefore = (bucket.balanceBefore or 0.0) + 0.0
+            payload.balanceAfter = (bucket.balanceAfter or 0.0) + 0.0
+        end
+        if state_.storageReady then
+            local tracked = enqueueTrack("currency_summary", payload)
+            if tracked then emitted = emitted + 1 end
+        else
+            if not queueAdmissionError("currency_summary", #state_.pendingTracks) then
+                table.insert(state_.pendingTracks, {
+                    eventType = "currency_summary",
+                    payload = payload,
+                    timestamp = isoNow(),
+                    createdLocalAt = localIsoNow(),
+                    occurredAtMs = clockMs(),
+                    sessionId = state_.sessionId,
+                })
+                emitted = emitted + 1
+            end
+        end
+    end
+    if emitted > 0 then
+        state_.currencySessionFlushCount = (state_.currencySessionFlushCount or 0) + 1
+        if reason == "background" then
+            state_.currencyLastBackgroundFlushAtMs = clockMs()
+        end
+    end
+    if state_.storageReady and state_.currencyTotalsDirty then
+        persistEventQueue()
+    end
+    return emitted
 end
 
 local function sanitizeDurationMs(value)
@@ -2086,6 +2282,11 @@ local function updateSessionCheckpointAndHeartbeat()
     end
     if durationMs < SESSION_CHECKPOINT_MIN_FOREGROUND_MS then return end
 
+    if durationMs >= (state_.currencyNextScheduledFgMs or adFunnel_.economy.FIRST_THRESHOLD_MS) then
+        state_.currencyNextScheduledFgMs = adFunnel_.economy.nextThresholdMs(durationMs)
+        pcall(adFunnel_.economy.flushBucketsToQueue, "scheduled", false)
+    end
+
     if state_.sessionHeartbeatEnabled then
         local heartbeatDue = (not state_.sessionHeartbeatEmitted and durationMs >= SESSION_HEARTBEAT_INITIAL_MS)
             or (state_.sessionHeartbeatEmitted and durationMs - state_.sessionHeartbeatLastForegroundMs >= SESSION_HEARTBEAT_INTERVAL_MS)
@@ -2184,6 +2385,7 @@ local function handleLifecycleSessionEnd(eventName, reason)
         })
         state_.backgroundWillSnapshotPending = eventName == "AppWillEnterBackground"
         if reason == "app_background" then state_.sessionHasBackgroundSnapshot = true end
+        pcall(adFunnel_.economy.flushBucketsToQueue, "background", false)
         state_.lifecycleFlushPending = true
         return
     end
@@ -2204,7 +2406,9 @@ local function handleLifecycleSessionEnd(eventName, reason)
     else
         persistEventQueue()
     end
+    pcall(adFunnel_.economy.flushBucketsToQueue, "background", false)
     adFunnel_.flushPendingOffers(true)
+    persistEventQueue()
     flushAutomaticStorage()
     GameAlgo.Flush(nil)
 end
@@ -2285,6 +2489,7 @@ local function completeInitialization(options)
     ensureAccountIdentity(options.accountUserId or state_.prefetchedMakerUserId, options.accountUserCreatedAt)
     state_.sessionAttribution = sessionAttribution()
     restoreReachedMilestones()
+    adFunnel_.economy.restoreTotals()
     restoreEventQueue()
     recoverUnendedSessionCheckpoint()
 
@@ -2416,6 +2621,11 @@ function GameAlgo.Init(options)
             end
         end
     end
+    if state_.storageReady and state_.initializationComplete then
+        pcall(adFunnel_.economy.flushBucketsToQueue, "reinit", true)
+        persistEventQueue()
+        flushAutomaticStorage()
+    end
 
     local storage = state_.storage
     if not storage or state_.persistentStorageAvailable then
@@ -2532,6 +2742,10 @@ function GameAlgo.Init(options)
     state_.eventGuardDiagnosticCount = 0
     state_.reachedMilestoneKeys = {}
     state_.pendingMilestoneKeys = {}
+    adFunnel_.economy.resetSessionState()
+    state_.currencyLifetimeTotals = {}
+    state_.currencyTotalsDirty = false
+    state_.rewardAdInFlightCount = 0
     state_.consecutiveFlushFailures = 0
     state_.queuePersistenceDirty = false
     state_.milestoneMarkersDirty = false
@@ -3541,11 +3755,18 @@ function GameAlgo.ShowRewardVideoAd(adPlacementId, callback, payload, extra)
 
     local requestId = randomId("ga_ad")
     local returned, accepted, received, delivered = false, nil, false, false
+    local adFlightReleased = false
+    local function releaseAdInFlight()
+        if adFlightReleased then return end
+        adFlightReleased = true
+        state_.rewardAdInFlightCount = math.max(0, (state_.rewardAdInFlightCount or 0) - 1)
+    end
     local firstResult
     local requestedAt, resultAt
     local function deliver()
         if delivered or not received then return end
         delivered = true
+        releaseAdInFlight()
         if accepted == true then
             local trackId
             local ok, queued = pcall(function()
@@ -3580,6 +3801,7 @@ function GameAlgo.ShowRewardVideoAd(adPlacementId, callback, payload, extra)
     end
 
     local hostUnavailable = false
+    state_.rewardAdInFlightCount = (state_.rewardAdInFlightCount or 0) + 1
     local ok, value, returnErr = pcall(function()
         local host = sdk -- Maker globals may be exposed through a metatable.
         if not host or type(host.ShowRewardVideoAd) ~= "function" then
@@ -3593,6 +3815,7 @@ function GameAlgo.ShowRewardVideoAd(adPlacementId, callback, payload, extra)
     returned = true
     log("reward ad request: requestId=" .. requestId .. " accepted=" .. tostring(accepted))
     if accepted ~= true then
+        releaseAdInFlight()
         local failOk, failErr = pcall(function()
             local failPayload = adFunnel_.shallowCopy(snapshot)
             failPayload.trackId = nil
@@ -3635,6 +3858,106 @@ function GameAlgo.TrackPurchase(productId, revenue, currency, payload)
     if revenue ~= nil then merged.revenue = revenue end
     if currency then merged.currency = currency end
     return GameAlgo.Track("purchase", merged)
+end
+
+--- Records a currency gain (delta > 0) or spend (delta < 0) into an O(1)
+--- in-memory window bucket aggregated into periodic `currency_summary` events.
+--- Invalid inputs (0, NaN, Infinity, bad currency) are silently ignored.
+---@param currency string Currency identifier (non-empty trimmed string <= 64 chars).
+---@param delta number Positive for gain, negative for spend.
+---@param source string|nil Optional source: "gameplay" (default), "ad", or "iap".
+---@param balanceAfter number|nil Optional current balance after this change.
+---@return boolean accepted
+function GameAlgo.TrackCurrency(currency, delta, source, balanceAfter, extra)
+    if currency == GameAlgo then
+        currency, delta, source, balanceAfter = delta, source, balanceAfter, extra
+    end
+    local key = adFunnel_.economy.normalizeCurrency(currency)
+    if not key then return false end
+    if not adFunnel_.economy.isFiniteNumber(delta) or delta == 0 then return false end
+
+    if not state_.currencyTrackedSet[key] then
+        if (state_.currencyTrackedCount or 0) >= adFunnel_.economy.MAX_CURRENCIES_PER_SESSION then
+            if not state_.currencyCapWarned then
+                state_.currencyCapWarned = true
+                log("TrackCurrency ignored: session currency cap (" .. tostring(adFunnel_.economy.MAX_CURRENCIES_PER_SESSION) .. ") exceeded")
+            end
+            return false
+        end
+        state_.currencyTrackedSet[key] = true
+        state_.currencyTrackedCount = (state_.currencyTrackedCount or 0) + 1
+    end
+
+    local normalizedSource = adFunnel_.economy.normalizeSource(source)
+    local totalFgMs = math.max(0, math.floor((state_.foregroundTimeMs or 0) + 0.5))
+    local bucket = state_.currencyWindowBuckets[key]
+    if not bucket then
+        state_.currencyBucketOrder = (state_.currencyBucketOrder or 0) + 1
+        bucket = {
+            currency = key,
+            sourceTotal = 0.0,
+            sourceAd = 0.0,
+            sourceIap = 0.0,
+            sinkTotal = 0.0,
+            txCount = 0,
+            windowStartFgMs = totalFgMs,
+            hasBalance = false,
+            balanceBefore = nil,
+            balanceAfter = nil,
+            order = state_.currencyBucketOrder,
+        }
+        state_.currencyWindowBuckets[key] = bucket
+    end
+
+    local totals = state_.currencyLifetimeTotals[key]
+    if not totals then
+        totals = { cumulativeSource = 0.0, cumulativeSourceAd = 0.0, cumulativeSpent = 0.0 }
+        state_.currencyLifetimeTotals[key] = totals
+    end
+
+    if delta > 0 then
+        bucket.sourceTotal = bucket.sourceTotal + delta
+        totals.cumulativeSource = totals.cumulativeSource + delta
+        if normalizedSource == "ad" then
+            bucket.sourceAd = bucket.sourceAd + delta
+            totals.cumulativeSourceAd = totals.cumulativeSourceAd + delta
+        elseif normalizedSource == "iap" then
+            bucket.sourceIap = bucket.sourceIap + delta
+        end
+    else
+        local spent = -delta
+        bucket.sinkTotal = bucket.sinkTotal + spent
+        totals.cumulativeSpent = totals.cumulativeSpent + spent
+    end
+    bucket.txCount = bucket.txCount + 1
+    state_.currencyTotalsDirty = true
+
+    if adFunnel_.economy.isFiniteNumber(balanceAfter) then
+        if not bucket.hasBalance then
+            bucket.hasBalance = true
+            bucket.balanceBefore = balanceAfter - delta
+        end
+        bucket.balanceAfter = balanceAfter + 0.0
+    end
+    return true
+end
+
+--- Convenience wrapper for positive currency gain.
+function GameAlgo.TrackCurrencyGain(currency, amount, source, balanceAfter, extra)
+    if currency == GameAlgo then
+        currency, amount, source, balanceAfter = amount, source, balanceAfter, extra
+    end
+    if not adFunnel_.economy.isFiniteNumber(amount) or amount <= 0 then return false end
+    return GameAlgo.TrackCurrency(currency, amount, source, balanceAfter)
+end
+
+--- Convenience wrapper for positive currency spend amount.
+function GameAlgo.TrackCurrencySpend(currency, amount, balanceAfter, extra)
+    if currency == GameAlgo then
+        currency, amount, balanceAfter = amount, balanceAfter, extra
+    end
+    if not adFunnel_.economy.isFiniteNumber(amount) or amount <= 0 then return false end
+    return GameAlgo.TrackCurrency(currency, -amount, "gameplay", balanceAfter)
 end
 
 --- Cumulative sampled foreground milliseconds since Init. Read-only; session
@@ -3818,7 +4141,9 @@ function GameAlgo.TrackSessionEnd(payload)
     if merged.sessionDurationMs == nil and state_.sessionStartMs then
         merged.sessionDurationMs = GameAlgo.GetForegroundTimeMs() - state_.sessionForegroundStartMs
     end
-    return GameAlgo.Track("session_end", merged)
+    local tracked, err = GameAlgo.Track("session_end", merged)
+    pcall(adFunnel_.economy.flushBucketsToQueue, "session_end", true)
+    return tracked, err
 end
 
 local function hasFlushableEvents()
@@ -4345,6 +4670,8 @@ rotateSessionInternal = function(sessionId, callback, skipEndIfSnapshot)
         safeCallback(callback, persistError, nil)
         return nil, persistError
     end
+    pcall(adFunnel_.economy.flushBucketsToQueue, "new_session", true)
+    adFunnel_.economy.resetSessionState()
     state_.ordinaryEventCounts["pending:" .. tostring(previousSessionId)] = nil
     state_.adOfferLastSeenAtMs = {}
     state_.sessionId = nextSessionId

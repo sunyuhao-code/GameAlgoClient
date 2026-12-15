@@ -10,8 +10,13 @@ await build({
   logLevel: "warn",
   build: {
     outDir: resolve(root, "wechat/dist"), emptyOutDir: true, target: "es2019", sourcemap: true,
-    lib: { entry: resolve(root, "wechat/src/index.ts"), formats: ["es", "cjs"], fileName: format => format === "cjs" ? "commonjs/index.js" : "index.js" },
-    rollupOptions: { output: { exports: "named" } },
+    lib: { entry: resolve(root, "wechat/src/index.ts") },
+    rollupOptions: {
+      output: [
+        { format: "es", entryFileNames: "index.js", exports: "named" },
+        { format: "cjs", entryFileNames: "commonjs/index.js", exports: "named", intro: "(function(){", outro: "})();" },
+      ],
+    },
   },
 });
 execFileSync(process.execPath, [resolve(root, "node_modules/typescript/bin/tsc"), "-p", resolve(root, "wechat/tsconfig.json")], { stdio: "inherit" });

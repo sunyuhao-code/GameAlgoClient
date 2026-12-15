@@ -1,6 +1,8 @@
 import { GameAlgoApiError, GameAlgoRestClient } from "../../rest-api/src/core-client.ts";
 import type {
   ConfigResponse,
+  CurrencySource,
+  CurrencySummaryPayload,
   FetchConfigOptions,
   GameAlgoRestClientOptions,
   GameAlgoStorage,
@@ -189,6 +191,7 @@ export class GameAlgoWebClient extends GameAlgoRestClient {
         return this.tracker.trackAdFail(id, reason, failPayload);
       },
     });
+    this.tracker.setAdInFlightCheck(() => this.rewardVideos.isAdInFlight());
     this.deviceOverrides = withoutRuntimeIdentity(options.device);
     this.matchmaking = new GameAlgoMatchmakingClient({
       apiBaseUrl: options.baseUrl,
@@ -785,6 +788,8 @@ export type {
 } from "./multiplayer.ts";
 export type {
   ConfigResponse,
+  CurrencySource,
+  CurrencySummaryPayload,
   EventBatchResponse,
   EventPayload,
   FetchConfigOptions,

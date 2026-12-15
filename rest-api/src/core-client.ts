@@ -4,6 +4,8 @@ import type {
   ConfigResponse,
   ContextIdentifierResponse,
   ContextIdentifierType,
+  CurrencySource,
+  CurrencySummaryPayload,
   EventBatchResponse,
   EventQuotaConfig,
   EventPayload,
@@ -37,6 +39,7 @@ import { parseHttpBaseUrl, resolveHttpUrl, type HttpBaseUrl } from "./http-url.t
 import type { GameAlgoDDAOptions } from "./types.ts";
 import { GameAlgoDDAController } from "./dda.ts";
 import { IncrementalEventQueue } from "./event-queue-store.ts";
+import { CurrencyAggregator, type CurrencyFlushReason } from "./currency-tracker.ts";
 import {
   GameAlgoSessionStateStore,
   sanitizeRestoredSessionStateSnapshot,
@@ -83,6 +86,7 @@ const MAX_SYNC_SESSION_END_MIRROR = 5;
 
 const STANDARD_EVENT_TYPES = new Set([
   "session_end", "level_start", "level_end", "ad_view", "ad_offer", "ad_fail", "purchase", "milestone",
+  "currency_summary",
 ]);
 const AD_OFFER_DEBOUNCE_MS = 1_000;
 const AD_OFFER_AGGREGATE_WINDOW_MS = 120_000;
@@ -833,6 +837,35 @@ export class GameAlgoRestClient {
     return this.tracker.trackAdOffer(adPlacementId, payload);
   }
 
+  /** Record a currency gain (delta > 0) or spend (delta < 0) into the windowed currency aggregator. */
+  trackCurrency(
+    currency: string,
+    delta: number,
+    source?: CurrencySource | string,
+    balanceAfter?: number,
+  ): boolean {
+    return this.tracker.trackCurrency(currency, delta, source, balanceAfter);
+  }
+
+  /** Convenience wrapper for positive currency gain. */
+  trackCurrencyGain(
+    currency: string,
+    amount: number,
+    source?: CurrencySource | string,
+    balanceAfter?: number,
+  ): boolean {
+    return this.tracker.trackCurrencyGain(currency, amount, source, balanceAfter);
+  }
+
+  /** Convenience wrapper for positive currency spend amount. */
+  trackCurrencySpend(
+    currency: string,
+    amount: number,
+    balanceAfter?: number,
+  ): boolean {
+    return this.tracker.trackCurrencySpend(currency, amount, balanceAfter);
+  }
+
   snapshotValue(): GameAlgoSnapshot {
     return {
       config: this.snapshot.config,
@@ -1091,6 +1124,12 @@ export class GameAlgoEventTracker {
   // Hold its immutable close envelope; never invent a temporary player ID.
   private readonly pendingIdentityAds: Array<{ payload: JsonValue; options: TrackEventOptions }> = [];
   private readonly pendingIdentitySessionEnds: Array<Omit<GameEvent, "userId">> = [];
+  private readonly pendingIdentityCurrencySummaries: Array<Omit<GameEvent, "userId">> = [];
+  private readonly currencyAggregator: CurrencyAggregator;
+  private currencyTotalsPersistPromise: Promise<void> = Promise.resolve();
+  private currencyTotalsRestorePromise: Promise<void> = Promise.resolve();
+  private currencyTotalsLoadedKey?: string;
+  private adInFlightCheck?: () => boolean;
   private timersStopped = false;
   private readonly onAdIdentityState?: (state: "buffered" | "released", count: number) => void;
   private restored = false;
@@ -1166,6 +1205,9 @@ export class GameAlgoEventTracker {
     this.sessionState = new GameAlgoSessionStateStore(
       options.logger ? (message) => options.logger!(`[GameAlgoSDK] ${message}`) : undefined,
     );
+    this.currencyAggregator = new CurrencyAggregator(
+      options.logger ? (message) => options.logger!(`[GameAlgoSDK] ${message}`) : undefined,
+    );
     this.sessionStartMs = this.now();
     this.sessionDurationSampleAt = this.sessionStartMs;
     if (isBrowserHost(this.platform)) {
@@ -1186,12 +1228,159 @@ export class GameAlgoEventTracker {
     this.restorePromise = Promise.all([
       this.restorePersistedQueue().then(() => this.restoreSyncSessionEndsAndCheckpoint()),
       this.milestoneRestorePromise,
+      this.restorePersistedCurrencyTotals(),
     ]).then(() => { this.restored = true; });
   }
 
+  /** @internal Register a callback indicating whether a fullscreen rewarded ad is currently in flight. */
+  setAdInFlightCheck(check: () => boolean): void {
+    this.adInFlightCheck = check;
+  }
+
+  private currencyTotalsStorageKey(userId = this.userId, isDebug = this.isDebug): string | undefined {
+    if (!this.persistenceKey) return undefined;
+    const normalizedUser = clean(userId);
+    if (!normalizedUser) return undefined;
+    return `${this.persistenceKey}:currency_totals:${sha256HexSync(normalizedUser)}:${isDebug ? "debug" : "live"}`;
+  }
+
+  private async restorePersistedCurrencyTotals(targetKey = this.currencyTotalsStorageKey()): Promise<void> {
+    if (!this.storage || !targetKey) return;
+    if (this.currencyTotalsLoadedKey === targetKey) return;
+    this.currencyTotalsLoadedKey = targetKey;
+    try {
+      const raw = await this.storage.getItem(targetKey);
+      if (this.currencyTotalsStorageKey() !== targetKey) return;
+      this.currencyAggregator.mergeRestoredTotalsJson(raw);
+    } catch { /* Storage unavailability must never disrupt gameplay. */ }
+  }
+
+  private persistCurrencyTotals(targetKey = this.currencyTotalsStorageKey()): void {
+    if (!this.storage || !targetKey || !this.currencyAggregator.isTotalsDirty()) return;
+    const serialized = this.currencyAggregator.exportTotalsJson();
+    this.currencyAggregator.markTotalsClean();
+    const storage = this.storage;
+    this.currencyTotalsPersistPromise = this.currencyTotalsPersistPromise
+      .catch(() => undefined)
+      .then(async () => {
+        await storage.setItem(targetKey, serialized);
+      })
+      .catch(() => undefined);
+  }
+
+  private currentTotalForegroundMs(now = this.now()): number {
+    if (isBrowserHost(this.platform)) return this.getForegroundTimeMs();
+    return Math.max(0, now - (this.sessionStartMs ?? now));
+  }
+
+  private enqueueCurrencySummaries(payloads: CurrencySummaryPayload[]): void {
+    if (payloads.length === 0) return;
+    const now = this.now();
+    const userId = clean(this.userId);
+    for (const payload of payloads) {
+      if (!userId) {
+        this.pendingIdentityCurrencySummaries.push({
+          eventId: randomId(),
+          contextId: this.contextId ?? "",
+          sessionId: this.sessionId,
+          eventType: "currency_summary",
+          isDebug: this.isDebug,
+          timestamp: new Date(now).toISOString(),
+          createdLocalAt: localTimestamp(now),
+          accountUserId: this.accountUserId,
+          payload: payload as unknown as Record<string, JsonValue>,
+        });
+        if (this.pendingIdentityCurrencySummaries.length > this.queueLimit) {
+          this.pendingIdentityCurrencySummaries.shift();
+        }
+      } else {
+        this.track("currency_summary", payload as unknown as Record<string, JsonValue>);
+      }
+    }
+    this.persistCurrencyTotals();
+  }
+
+  private flushScheduledCurrencyBuckets(sessionForegroundMs: number): void {
+    try {
+      const payloads = this.currencyAggregator.drainScheduledIfDue(
+        sessionForegroundMs,
+        this.currentTotalForegroundMs(),
+      );
+      this.enqueueCurrencySummaries(payloads);
+    } catch { /* Currency flushing must never disrupt session heartbeats. */ }
+  }
+
+  private flushCurrencyBuckets(reason: CurrencyFlushReason, force: boolean): void {
+    try {
+      let adInFlight = false;
+      if (reason === "background" && !force && this.adInFlightCheck) {
+        try { adInFlight = this.adInFlightCheck(); } catch { adInFlight = false; }
+      }
+      const payloads = this.currencyAggregator.drainForLifecycle(reason, {
+        totalForegroundMs: this.currentTotalForegroundMs(),
+        nowMs: this.now(),
+        adInFlight,
+        force,
+      });
+      this.enqueueCurrencySummaries(payloads);
+      if (force) this.persistCurrencyTotals();
+    } catch { /* Currency tail flush must never block or throw into session_end. */ }
+  }
+
+  trackCurrency(
+    currency: string,
+    delta: number,
+    source?: CurrencySource | string,
+    balanceAfter?: number,
+  ): boolean {
+    try {
+      return this.currencyAggregator.track(
+        currency,
+        delta,
+        source,
+        balanceAfter,
+        this.currentTotalForegroundMs(),
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  trackCurrencyGain(
+    currency: string,
+    amount: number,
+    source?: CurrencySource | string,
+    balanceAfter?: number,
+  ): boolean {
+    if (typeof amount !== "number" || !Number.isFinite(amount) || amount <= 0) return false;
+    return this.trackCurrency(currency, amount, source, balanceAfter);
+  }
+
+  trackCurrencySpend(
+    currency: string,
+    amount: number,
+    balanceAfter?: number,
+  ): boolean {
+    if (typeof amount !== "number" || !Number.isFinite(amount) || amount <= 0) return false;
+    return this.trackCurrency(currency, -amount, "gameplay", balanceAfter);
+  }
+
   identify(userId: string, sessionId?: string, userCreatedAt?: string, accountUserId?: string): void {
-    if (clean(userId)) this.userId = userId;
+    const nextUserId = clean(userId);
+    const previousUserId = clean(this.userId);
+    const userSwitched = Boolean(previousUserId && nextUserId && previousUserId !== nextUserId);
+    if (userSwitched) {
+      this.flushCurrencyBuckets("identity_switch", true);
+      this.persistCurrencyTotals(this.currencyTotalsStorageKey(previousUserId, this.isDebug));
+      this.currencyAggregator.resetAll();
+      this.currencyTotalsLoadedKey = undefined;
+    }
+    if (nextUserId) this.userId = nextUserId;
     if (clean(sessionId) && sessionId !== this.sessionId) {
+      if (!userSwitched) {
+        this.flushCurrencyBuckets("new_session", true);
+        this.currencyAggregator.resetSession();
+      }
       this.sessionId = sessionId!;
       this.sessionHasEnd = false;
       this.sessionHasSnapshot = false;
@@ -1222,6 +1411,16 @@ export class GameAlgoEventTracker {
         this.enqueueSessionEndSnapshot({ ...event, payload: updatedPayload, userId: this.userId!,
           accountUserId: event.accountUserId ?? this.accountUserId });
       }
+      const pendingCurrency = this.pendingIdentityCurrencySummaries.splice(0);
+      for (const event of pendingCurrency) {
+        this.enqueue({
+          ...event,
+          contextId: clean(event.contextId) ?? this.contextId ?? "",
+          userId: this.userId!,
+          accountUserId: event.accountUserId ?? this.accountUserId,
+        });
+      }
+      this.currencyTotalsRestorePromise = this.restorePersistedCurrencyTotals().catch(() => undefined);
     }
   }
 
@@ -1306,6 +1505,8 @@ export class GameAlgoEventTracker {
       this.enqueue(endEvent);
       this.mirrorSyncSessionEnd(endEvent);
     }
+    this.flushCurrencyBuckets("new_session", true);
+    this.currencyAggregator.resetSession();
     this.persistSessionCheckpoint(true, endedAt);
     this.sessionId = sessionId;
     this.sessionHasEnd = false;
@@ -1342,6 +1543,7 @@ export class GameAlgoEventTracker {
 
   async waitForRestore(): Promise<void> {
     await this.restorePromise;
+    await this.currencyTotalsRestorePromise;
   }
 
   setContextId(contextId: string): void {
@@ -1376,7 +1578,18 @@ export class GameAlgoEventTracker {
   }
 
   setDebug(isDebug: boolean): void {
-    this.isDebug = isDebug;
+    const nextDebug = Boolean(isDebug);
+    if (nextDebug !== this.isDebug) {
+      const previousKey = this.currencyTotalsStorageKey(this.userId, this.isDebug);
+      this.flushCurrencyBuckets("debug_switch", true);
+      this.persistCurrencyTotals(previousKey);
+      this.isDebug = nextDebug;
+      this.currencyAggregator.resetAll();
+      this.currencyTotalsLoadedKey = undefined;
+      this.currencyTotalsRestorePromise = this.restorePersistedCurrencyTotals().catch(() => undefined);
+      return;
+    }
+    this.isDebug = nextDebug;
   }
 
   setTimezone(timezone?: string): void {
@@ -1508,6 +1721,8 @@ export class GameAlgoEventTracker {
       this.persistSessionCheckpoint(false, now, true);
     }
     if (durationMs < WEB_SESSION_CHECKPOINT_MIN_MS) return;
+
+    this.flushScheduledCurrencyBuckets(durationMs);
 
     if (this.sessionHeartbeatEnabled) {
       const due = (!this.sessionHeartbeatEmitted && durationMs >= WEB_SESSION_HEARTBEAT_INITIAL_MS)
@@ -1816,7 +2031,9 @@ export class GameAlgoEventTracker {
     if (durationMs !== undefined) {
       merged.sessionDurationMs = durationMs;
     }
-    return this.track("session_end", merged);
+    const tracked = this.track("session_end", merged);
+    this.flushCurrencyBuckets("session_end", true);
+    return tracked;
   }
 
   /** SDK lifecycle snapshot: retain the live session and bypass gameplay quotas. */
@@ -1838,6 +2055,7 @@ export class GameAlgoEventTracker {
       this.pendingIdentitySessionEnds.push(event);
       if (this.pendingIdentitySessionEnds.length > this.queueLimit) this.pendingIdentitySessionEnds.shift();
     } else this.enqueueSessionEndSnapshot({ ...event, userId });
+    this.flushCurrencyBuckets("background", false);
     return true;
   }
 
@@ -2181,6 +2399,7 @@ export class GameAlgoEventTracker {
   }
 
   close(): void {
+    this.flushCurrencyBuckets("close", true);
     this.flushPendingAdOffers(true);
     this.adOfferLastSeenAt.clear();
     this.timersStopped = true;
