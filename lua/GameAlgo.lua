@@ -96,6 +96,7 @@ local STANDARD_EVENT_TYPES = {
 local adFunnel_ = {
     DEBOUNCE_MS = 1000,
     AGGREGATE_WINDOW_MS = 120000,
+    RETRY_BACKOFF_MS = 5000,
     MAX_OFFER_COUNT = 10000,
     MAX_PENDING_OFFERS = 128,
     MAX_LAST_SEEN = 256,
@@ -948,7 +949,8 @@ end
 
 local function consumeOrdinaryEventQuota(eventType, consume)
     local quota = state_.eventQuota
-    if eventType == "purchase" or eventType == "ad_view"
+    if eventType == "purchase" or eventType == "ad_view" or eventType == "session_end"
+        or eventType == "ad_offer" or eventType == "ad_fail" or eventType == "currency_summary"
         or (quota and quota.exemptEventTypes and quota.exemptEventTypes[eventType]) then
         return true, nil
     end
@@ -2296,11 +2298,13 @@ local function updateSessionCheckpointAndHeartbeat()
     if not state_.storageReady or state_.sessionHasEnd then return end
     if not state_.contextId or state_.contextId == "" then return end
     local durationMs = currentSessionForegroundMs()
+    local now = clockMs()
     if state_.sessionStateDirtyForCheckpoint
         and state_.persistentStorageAvailable
         and state_.pendingRecoveryCheckpoint == nil
+        and (state_.sessionCheckpointNextRetryAtMs == nil or now >= state_.sessionCheckpointNextRetryAtMs)
         and (state_.sessionStateLastCheckpointAtMs == 0
-            or clockMs() - state_.sessionStateLastCheckpointAtMs >= CONST.SESSION_STATE_CHECKPOINT_THROTTLE_MS) then
+            or now - state_.sessionStateLastCheckpointAtMs >= CONST.SESSION_STATE_CHECKPOINT_THROTTLE_MS) then
         persistSessionCheckpoint(false, { allowBeforeMinDuration = true })
     end
     if durationMs < CONST.SESSION_CHECKPOINT_MIN_FOREGROUND_MS then return end
@@ -3534,7 +3538,7 @@ end
 function adFunnel_.nextDueOfferAtMs()
     local earliest = nil
     for _, entry in pairs(state_.adOfferPending) do
-        local dueAt = (entry.firstAtMs or clockMs()) + adFunnel_.AGGREGATE_WINDOW_MS
+        local dueAt = entry.nextRetryAtMs or ((entry.firstAtMs or clockMs()) + adFunnel_.AGGREGATE_WINDOW_MS)
         if earliest == nil or dueAt < earliest then earliest = dueAt end
     end
     return earliest
@@ -3570,7 +3574,14 @@ function adFunnel_.flushPendingOffers(force)
     local remaining = {}
     for key, entry in pairs(state_.adOfferPending) do
         local firstAt = entry.firstAtMs or currentTime
-        local due = force == true or currentTime < firstAt or (currentTime - firstAt) >= adFunnel_.AGGREGATE_WINDOW_MS
+        local due
+        if force == true then
+            due = true
+        elseif entry.nextRetryAtMs ~= nil then
+            due = currentTime >= entry.nextRetryAtMs
+        else
+            due = currentTime < firstAt or (currentTime - firstAt) >= adFunnel_.AGGREGATE_WINDOW_MS
+        end
         if due then
             table.insert(entries, { key = key, entry = entry })
         else
@@ -3588,8 +3599,15 @@ function adFunnel_.flushPendingOffers(force)
         offerPayload.offerCount = item.entry.count
         if GameAlgo.Track("ad_offer", offerPayload) ~= true then
             if state_.adOfferPending[item.key] == nil then
+                item.entry.nextRetryAtMs = currentTime + adFunnel_.RETRY_BACKOFF_MS
                 state_.adOfferPending[item.key] = item.entry
             end
+        end
+    end
+    if next(state_.adOfferPending) ~= nil then
+        local nextDue = adFunnel_.nextDueOfferAtMs()
+        if nextDue and (not state_.nextAutoFlushAtMs or nextDue < state_.nextAutoFlushAtMs) then
+            state_.nextAutoFlushAtMs = nextDue
         end
     end
 end
@@ -3847,7 +3865,9 @@ function GameAlgo.ShowRewardVideoAd(adPlacementId, callback, payload, extra)
 
     local hostUnavailable = false
     state_.rewardAdInFlightCount = (state_.rewardAdInFlightCount or 0) + 1
-    state_.rewardAdInFlightSinceMs = clockMs()
+    if state_.rewardAdInFlightCount == 1 then
+        state_.rewardAdInFlightSinceMs = clockMs()
+    end
     local ok, value, returnErr = pcall(function()
         local host = sdk -- Maker globals may be exposed through a metatable.
         if not host or type(host.ShowRewardVideoAd) ~= "function" then

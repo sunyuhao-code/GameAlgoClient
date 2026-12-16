@@ -13,7 +13,12 @@ test("Maker SDK does not expose multiplayer", async () => {
     readdir(luaRootUrl),
   ]);
 
-  assert.match(gameAlgo, /local SDK_VERSION = "2\.6\.0-lua"/);
+  const versionMatch = gameAlgo.match(/local SDK_VERSION = "(\d+\.\d+\.\d+-lua)"/);
+  assert.ok(versionMatch, "GameAlgo.lua must declare a semver SDK_VERSION ending in -lua");
+  assert.ok(
+    readme.includes(`当前仓库源码版本：\`${versionMatch[1]}\``),
+    `lua/README.md must match GameAlgo.lua SDK_VERSION (${versionMatch[1]})`,
+  );
   assert.doesNotMatch(gameAlgo, /Multiplayer|multiplayer|Matchmaking|ConnectRoom/);
   assert.doesNotMatch(readme, /GameAlgo\.(?:Matchmaking|ConnectRoom|DefineMultiplayerProtocol)/);
   assert.match(readme, /Maker \/ Lua SDK 不提供匹配、Lobby、房间连接或实时状态同步/);

@@ -411,6 +411,7 @@ do
             end
         end,
     }
+    local qfullLogs = {}
     now = 1500000
     timed.Init({
         baseUrl = "https://sdk.example.test",
@@ -424,7 +425,7 @@ do
         nowMs = function() return now end,
         autoFetch = true,
         preloadConfigFiles = false,
-        logger = function() end,
+        logger = function(m) qfullLogs[#qfullLogs + 1] = m end,
     })
     holdEvents = true
     for i = 1, 10 do
@@ -433,16 +434,24 @@ do
     local offersBeforeQFull = #eventsOfType("ad_offer")
     assert(timed.TrackAdOffer(id, { scene = "qfull_a" }) == true)
     assert(timed.TrackAdOffer(id2, { scene = "qfull_b" }) == true)
-    -- Flush while queue is full cannot enqueue ad_offer, so entries must stay in adOfferPending
+    -- Flush while queue is full cannot enqueue ad_offer, so entries stay in adOfferPending with 5s retry backoff
     timed.Flush()
     assert(#eventsOfType("ad_offer") == offersBeforeQFull, "ad_offer cannot enqueue while queue is full")
-    -- Release held HTTP requests to drain the queue, then flush -> both ad_offer entries must emit
+    local logsAfterFirstReject = #qfullLogs
+    -- Calling Update() repeatedly within 5s backoff window must NOT spin/re-reject every frame
+    for step = 1, 10 do
+        now = now + 100
+        timed.Update()
+    end
+    assert(#qfullLogs == logsAfterFirstReject, "ad_offer retry must respect 5s backoff instead of spinning per frame")
+    -- Release held HTTP requests to drain the queue, then advance past 5s backoff -> Update auto-flushes both
     holdEvents = false
     for _, finish in ipairs(heldCallbacks) do finish() end
     heldCallbacks = {}
-    timed.Flush()
+    now = now + 5000
+    timed.Update()
     local afterQFullDrain = eventsOfType("ad_offer")
-    assert(#afterQFullDrain == offersBeforeQFull + 2, "preserved ad_offer entries must flush after queue frees space, got " .. tostring(#afterQFullDrain - offersBeforeQFull))
+    assert(#afterQFullDrain == offersBeforeQFull + 2, "preserved ad_offer entries must flush after queue frees space and backoff elapses, got " .. tostring(#afterQFullDrain - offersBeforeQFull))
     assert(afterQFullDrain[#afterQFullDrain - 1].payload.adPlacementId == id)
     assert(afterQFullDrain[#afterQFullDrain].payload.adPlacementId == id2)
 end
