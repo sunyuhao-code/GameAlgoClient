@@ -399,11 +399,12 @@ export type LeaderboardSubmitResponse = {
 
 export type LeaderboardEntry = {
   rank: number;
-  playerId: string;
+  playerId?: string;
   score: number;
   displayName: string;
   metadata: Record<string, JsonValue>;
   achievedAt: string;
+  isMe?: boolean;
 };
 
 export type LeaderboardPeriodInfo = {
