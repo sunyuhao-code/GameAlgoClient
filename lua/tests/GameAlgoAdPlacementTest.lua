@@ -510,6 +510,25 @@ do
     timed.Flush()
     assert(#eventsOfType("ad_offer") == offersBeforeQuota + 1, "ad_offer must be exempt from ordinary event quota")
     assert(#eventsOfType("ad_fail") == failsBeforeQuota + 1, "ad_fail must be exempt from ordinary event quota")
+
+    -- UTF-8-safe byte truncation (<= 128B) for oversized unregistered adPlacementId
+    local longUtf8Id = ("<中>"):rep(30) -- 150 bytes; byte 127-129 is a 3-byte '中'
+    local expectedTruncated = ("<中>"):rep(25) .. "<" -- 126 bytes, no split UTF-8 codepoint
+    local viewsBeforeUtf8 = #eventsOfType("ad_view")
+    local offersBeforeUtf8 = #eventsOfType("ad_offer")
+    assert(timed.TrackAdPlacement(longUtf8Id, 0, "taptap") == true)
+    assert(timed.TrackAdOffer(longUtf8Id, { scene = "utf8_trunc" }) == true)
+    timed.Flush()
+    local viewsAfterUtf8 = eventsOfType("ad_view")
+    assert(#viewsAfterUtf8 == viewsBeforeUtf8 + 1)
+    local lastViewPayload = viewsAfterUtf8[#viewsAfterUtf8].payload
+    assert(#lastViewPayload.invalidAdPlacementId <= 128, "invalidAdPlacementId must stay within 128 bytes")
+    assert(lastViewPayload.invalidAdPlacementId == expectedTruncated,
+        "invalidAdPlacementId must truncate on UTF-8 boundary, got len=" .. tostring(#lastViewPayload.invalidAdPlacementId))
+    assert(lastViewPayload.placement == expectedTruncated)
+    local offersAfterUtf8 = eventsOfType("ad_offer")
+    assert(#offersAfterUtf8 == offersBeforeUtf8 + 1)
+    assert(offersAfterUtf8[#offersAfterUtf8].payload.invalidAdPlacementId == expectedTruncated)
 end
 
 print("Lua registered ad placements and Maker reward ad wrapper contracts passed")

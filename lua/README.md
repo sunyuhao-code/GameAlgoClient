@@ -318,6 +318,8 @@ SDK 自动监听 Maker 的 `AppWillEnterBackground`、`AppDidEnterBackground`、
 
 `GameAlgo.NewSession(sessionId, callback)` 自动为尚未结束的旧会话入队 `reason=new_session` 的 `session_end`，保留旧用户、session 和 context，时长截止切换；主动保存队列变化并立即触发 Flush，再取新会话配置，无需游戏先调用 `TrackSessionEnd()`。旧会话已手动结束时不再补报或延长时长，相同 ID 为无操作。初始化存储尚未就绪、队列全在途无法接纳结束事件，或结束事件未能写入本地队列且仍未收到确认时，返回 `nil, error` 并回调错误，**不切换会话**：旧会话继续计时，直接重试即可。HTTP 上传失败只影响补报，留队重试，不阻止本地切换。
 
+后台空闲超限自动轮换会话默认阈值为 30 分钟，可在 `Init` 中通过可选参数 `sessionIdleTimeoutMs` 调整（默认 `1800000`；传入 `<= 0` 时回退默认 30 分钟）。
+
 未绑定的旧事件不再随切换丢弃。重叠的配置请求按各自原会话排队，响应只绑定对应身份与调试环境的事件；当前会话可接管同一用户、同一 `isDebug` 环境的跨启动孤儿事件，旧响应不会发布为新会话的配置。已绑定事件可先发送，不被未绑定旧事件阻塞；旧会话失败重试会让出在途槽位给新会话。
 
 队列默认最多保留 500 个事件，包含所有在途请求仍持有的事件，优先通道不另加队列容量。默认剩余 8 个位置时停止接纳普通事件，交给 `ad_view`、`session_end` 使用；最后 1 个位置专留 `session_end`。因此普通事件在总积压达到 492 条时返回 `false, "event queue is full ..."`，广告在 499 条时返回 false，结束事件仍可进入第 500 个位置。显式结束（`TrackSessionEnd`、`NewSession` 和重新 `Init`）可以替换**同一会话**尚未交给 HTTP 的心跳快照，因此队列达到上限时仍可能被接纳；其他会话的心跳不会被替换，它们是该会话时长仅剩的本地记录。初始化完成前的暂存事件采用相同规则。除心跳替换外只拒绝新事件，不腾挪或丢弃旧事件；关键事件也受总上限约束。
@@ -441,5 +443,4 @@ local client = httpManager:Create()
 - **上报边界与脱敏：** `_sdk_perf_fault` 可能携带 `error_name`（≤ 80B）、`error_message`（≤ 300B）、`error_stack`（≤ 1200B）及最多 8 条 `breadcrumbs`（每条 ≤ 64B）。内置脱敏会自动擦除 URL query/fragment、`Bearer` 令牌与 GameGrowth 各类 API Key（`ga_live_*`、`ga_test_*`、`ga_admin_*`、`ga_org_*`、`ga_setup_*`、`ga_game_*`）；请勿把玩家个人敏感信息写入自定义错误文案、面包屑或上下文回调。
 - **控量机制：** 性能事件由 `PerformanceDelivery` 通过单用户持久化每日预算控量（与普通事件配额独立叠加；`ad_offer` / `ad_fail` / `currency_summary` 豁免普通事件配额，`_sdk_perf_*` 不豁免）。
 - **无 `os` 沙箱宿主：** 若宿主移除了 Lua 全局 `os` 库，创建时请传入 `wallNow`（以及 `PerformanceDelivery` 的 `now`）。
-- **空闲切 Session 说明：** `Init` 可选配置 `sessionIdleTimeoutMs`（默认 `1800000` 即 30 分钟；传入 `<= 0` 时回退默认 30 分钟）。
 - 完整跨端性能接入说明见上游 `GameAlgoClient` 仓库 `performance/INTEGRATION.md`。

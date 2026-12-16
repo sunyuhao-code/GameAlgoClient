@@ -3456,14 +3456,31 @@ function adFunnel_.trimText(value)
     return value:match("^%s*(.-)%s*$") or ""
 end
 
+function adFunnel_.truncateUtf8Bytes(str, maxBytes)
+    if type(str) ~= "string" or maxBytes <= 0 then return "" end
+    if #str <= maxBytes then return str end
+    local n = maxBytes
+    while n > 0 do
+        local b = str:byte(n)
+        if b < 128 then
+            return str:sub(1, n)
+        elseif b >= 192 then
+            local charLen = (b >= 240 and 4) or (b >= 224 and 3) or 2
+            if n + charLen - 1 <= maxBytes then
+                return str:sub(1, n + charLen - 1)
+            end
+            return str:sub(1, n - 1)
+        end
+        n = n - 1
+    end
+    return ""
+end
+
 function adFunnel_.truncateErrorMessage(value)
     if type(value) ~= "string" then return nil end
     local trimmed = adFunnel_.trimText(value)
     if trimmed == "" then return nil end
-    if #trimmed > adFunnel_.MAX_ERROR_MESSAGE_LENGTH then
-        return trimmed:sub(1, adFunnel_.MAX_ERROR_MESSAGE_LENGTH)
-    end
-    return trimmed
+    return adFunnel_.truncateUtf8Bytes(trimmed, adFunnel_.MAX_ERROR_MESSAGE_LENGTH)
 end
 
 function adFunnel_.extractErrorInfo(source)
@@ -3485,8 +3502,7 @@ local function setAdFields(payload, adPlacementId, revenue, network, fallbackAdT
         payload.adPlacementId = adPlacementId
         if revenue ~= nil then payload.revenue = revenue end
     else
-        local rawId = adFunnel_.trimText(adPlacementId)
-        if #rawId > 128 then rawId = rawId:sub(1, 128) end
+        local rawId = adFunnel_.truncateUtf8Bytes(adFunnel_.trimText(adPlacementId), 128)
         payload.adPlacementId = nil
         payload.adPlacementUnregistered = true
         if rawId ~= "" then payload.invalidAdPlacementId = rawId end
@@ -3505,8 +3521,7 @@ end
 
 function adFunnel_.offerPlacementKey(adPlacementId, payload)
     if validAdPlacementId(adPlacementId) then return adPlacementId end
-    local rawId = adFunnel_.trimText(adPlacementId)
-    if #rawId > 128 then rawId = rawId:sub(1, 128) end
+    local rawId = adFunnel_.truncateUtf8Bytes(adFunnel_.trimText(adPlacementId), 128)
     if rawId ~= "" then return "fallback:" .. rawId end
     local name = type(payload) == "table" and adFunnel_.trimText(payload.placement) or ""
     return "fallback:" .. (name ~= "" and name or "未登记广告位")
