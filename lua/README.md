@@ -434,10 +434,12 @@ local client = httpManager:Create()
 
 官方 `HttpTransport.lua` 已包含这一兼容处理。接入游戏时应整体使用官方文件，不要额外添加基于 `rawget(_G, "http")` 的本地兜底补丁。
 
-## Optional performance monitoring
+## 可选性能监控模块
 
-The independent performance modules (`Performance.lua`, `PerformanceDelivery.lua`, `PerformanceBudgetStore.lua`) are disabled by default and start only when explicitly created.
+独立的性能监控模块（`Performance.lua`、`PerformanceDelivery.lua`、`PerformanceBudgetStore.lua`）默认关闭，仅在业务显式创建时生效。
 
-- **Data scope & redaction:** `_sdk_perf_fault` may include `error_name` (≤ 80B), `error_message` (≤ 300B), `error_stack` (≤ 1200B), and up to 8 `breadcrumbs` (≤ 64B each). Built-in scrubbing strips URL query/fragment strings, `Bearer` tokens, and GameGrowth API keys (`ga_live_*`, `ga_test_*`, `ga_admin_*`, `ga_org_*`, `ga_setup_*`, `ga_game_*`); avoid placing player PII into custom error messages, breadcrumbs, or snapshot/context providers.
-- **Sandboxed Lua hosts:** Pass `wallNow` (and `now` on `PerformanceDelivery`) if the host removes Lua's `os` library.
-- Full cross-SDK lifecycle guide lives in `performance/INTEGRATION.md` in the upstream `GameAlgoClient` repository.
+- **上报边界与脱敏：** `_sdk_perf_fault` 可能携带 `error_name`（≤ 80B）、`error_message`（≤ 300B）、`error_stack`（≤ 1200B）及最多 8 条 `breadcrumbs`（每条 ≤ 64B）。内置脱敏会自动擦除 URL query/fragment、`Bearer` 令牌与 GameGrowth 各类 API Key（`ga_live_*`、`ga_test_*`、`ga_admin_*`、`ga_org_*`、`ga_setup_*`、`ga_game_*`）；请勿把玩家个人敏感信息写入自定义错误文案、面包屑或上下文回调。
+- **控量机制：** 性能事件由 `PerformanceDelivery` 通过单用户持久化每日预算控量（与普通事件配额独立叠加；`ad_offer` / `ad_fail` / `currency_summary` 豁免普通事件配额，`_sdk_perf_*` 不豁免）。
+- **无 `os` 沙箱宿主：** 若宿主移除了 Lua 全局 `os` 库，创建时请传入 `wallNow`（以及 `PerformanceDelivery` 的 `now`）。
+- **空闲切 Session 说明：** `Init` 可选配置 `sessionIdleTimeoutMs`（默认 `1800000` 即 30 分钟；传入 `<= 0` 时回退默认 30 分钟）。
+- 完整跨端性能接入说明见上游 `GameAlgoClient` 仓库 `performance/INTEGRATION.md`。

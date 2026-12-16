@@ -85,6 +85,14 @@ local CONST = {
     TAPDB_CONTEXT_LINK_EVENT = "gamealgo_context_link",
     TAPDB_CONTEXT_LINK_DISCOVERY_INTERVAL_MS = 500,
     TAPDB_CONTEXT_LINK_DISCOVERY_WINDOW_MS = 10000,
+    QUOTA_EXEMPT_EVENT_TYPES = {
+        purchase = true,
+        ad_view = true,
+        session_end = true,
+        ad_offer = true,
+        ad_fail = true,
+        currency_summary = true,
+    },
 }
 local STANDARD_EVENT_TYPES = {
     _sdk_perf_environment=true, _sdk_perf_window=true, _sdk_perf_loading=true, _sdk_perf_fault=true,
@@ -949,8 +957,7 @@ end
 
 local function consumeOrdinaryEventQuota(eventType, consume)
     local quota = state_.eventQuota
-    if eventType == "purchase" or eventType == "ad_view" or eventType == "session_end"
-        or eventType == "ad_offer" or eventType == "ad_fail" or eventType == "currency_summary"
+    if CONST.QUOTA_EXEMPT_EVENT_TYPES[eventType]
         or (quota and quota.exemptEventTypes and quota.exemptEventTypes[eventType]) then
         return true, nil
     end
@@ -980,7 +987,8 @@ local function normalizeEventQuota(config)
     if limit == nil or limit < 0 or limit % 1 ~= 0 then
         return nil
     end
-    local exempt = { purchase = true, ad_view = true }
+    local exempt = {}
+    for eventType in pairs(CONST.QUOTA_EXEMPT_EVENT_TYPES) do exempt[eventType] = true end
     if type(quota.exemptEventTypes) == "table" then
         for _, eventType in ipairs(quota.exemptEventTypes) do
             if type(eventType) == "string" and eventType ~= "" then exempt[eventType] = true end
@@ -4037,8 +4045,9 @@ local function markSessionStateDirty()
     if not state_.storageReady or not state_.persistentStorageAvailable or state_.sessionHasEnd then return end
     if not state_.contextId or state_.contextId == "" or state_.pendingRecoveryCheckpoint ~= nil then return end
     local now = clockMs()
-    if state_.sessionStateLastCheckpointAtMs == 0
-        or now - state_.sessionStateLastCheckpointAtMs >= CONST.SESSION_STATE_CHECKPOINT_THROTTLE_MS then
+    if (state_.sessionCheckpointNextRetryAtMs == nil or now >= state_.sessionCheckpointNextRetryAtMs)
+        and (state_.sessionStateLastCheckpointAtMs == 0
+            or now - state_.sessionStateLastCheckpointAtMs >= CONST.SESSION_STATE_CHECKPOINT_THROTTLE_MS) then
         persistSessionCheckpoint(false, { allowBeforeMinDuration = true })
     end
 end
