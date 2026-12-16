@@ -222,7 +222,7 @@ public final class GameAlgoPerformance implements AutoCloseable {
     private static String required(String s) { if (s == null || s.trim().isEmpty() || s.length() > 128) throw new IllegalArgumentException("Performance IDs must contain 1–128 characters"); return s; }
     private static String scrub(String s, int size) {
         String clean = text(s, 4096).replaceAll("(?i)(https?://[^\\s?#)]+)[?#][^\\s)]*", "$1")
-            .replaceAll("(?i)\\bga_(live|admin)_[a-z0-9_-]+", "[redacted]")
+            .replaceAll("(?i)\\bga_(live|test|admin|org|setup|game)_[a-z0-9_-]+", "[redacted]")
             .replaceAll("(?i)\\bBearer\\s+[^\\s,;]+", "Bearer [redacted]");
         return text(clean, size);
     }

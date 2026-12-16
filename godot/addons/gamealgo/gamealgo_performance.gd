@@ -287,7 +287,7 @@ static func _finite(n: float) -> bool: return not is_nan(n) and not is_inf(n)
 static func _bound(n: float, fallback: float, low: float, high: float) -> float: return clampf(n, low, high) if _finite(n) else fallback
 static func _scrub(value: String, size: int) -> String:
 	if _redactors.is_empty():
-		for pattern in ["(?i)(https?://[^\\s?#)]+)[?#][^\\s)]*", "(?i)\\bga_(live|admin)_[a-z0-9_-]+", "(?i)\\bBearer\\s+[^\\s,;]+"]:
+		for pattern in ["(?i)(https?://[^\\s?#)]+)[?#][^\\s)]*", "(?i)\\bga_(live|test|admin|org|setup|game)_[a-z0-9_-]+", "(?i)\\bBearer\\s+[^\\s,;]+"]:
 			var regex := RegEx.new(); regex.compile(pattern); _redactors.append(regex)
 	var clean := _redactors[0].sub(value.left(4096), "$1", true)
 	clean = _redactors[1].sub(clean, "[redacted]", true)

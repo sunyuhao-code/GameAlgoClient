@@ -131,14 +131,14 @@ test("long tasks from an earlier scene are not attributed to the current scene",
 
 test("repeated faults retain occurrence counts while detail events are capped", () => {
   const f = fixture({ maxFaults: 2 });
-  const error = { name: "TypeError", message: "broken ga_live_secret Bearer token", stack: "at https://game.test/a.js?token=secret#value:1" };
+  const error = { name: "TypeError", message: "broken ga_live_secret ga_test_s1 ga_admin_s2 ga_org_s3 ga_setup_s4 ga_game_s5 Bearer token", stack: "at https://game.test/a.js?token=secret#value:1" };
   for (let i = 0; i < 100; i++) f.collector.error("error", error);
   f.collector.closeWindow();
   for (let i = 0; i < 10; i++) f.collector.error("error", error);
   f.collector.closeWindow();
   const details = f.collector.pending().filter(event => event.type === "_sdk_perf_fault");
   assert.deepEqual(details.map(event => event.payload.count_delta), [1, 99]);
-  assert.doesNotMatch(JSON.stringify(details), /ga_live_secret|Bearer token|token=secret/);
+  assert.doesNotMatch(JSON.stringify(details), /ga_live_secret|ga_test_s1|ga_admin_s2|ga_org_s3|ga_setup_s4|ga_game_s5|Bearer token|token=secret/);
   const windows = f.collector.pending().filter(event => event.type === "_sdk_perf_window");
   assert.deepEqual(windows.map(event => event.payload.runtime_error_count), [100, 10]);
   assert.equal(windows[1].payload.suppressed_fault_count, 10);

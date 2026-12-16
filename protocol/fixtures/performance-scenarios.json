@@ -115,7 +115,7 @@
           "error",
           20,
           "TypeError",
-          "broken ga_live_secret Bearer secret",
+          "broken ga_live_secret ga_test_secret ga_admin_secret ga_org_secret ga_setup_secret ga_game_secret Bearer secret",
           "at https://game.test/a.js?token=secret"
         ],
         [

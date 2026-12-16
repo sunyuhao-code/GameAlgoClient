@@ -422,7 +422,7 @@ function sanitizeError(error: unknown): { name: string; message: string; stack: 
 function scrub(value: string, limit: number): string {
   return value.slice(0, 4096)
     .replace(/https?:\/\/[^\s)]+/gi, url => url.split(/[?#]/)[0])
-    .replace(/\bga_(?:live|admin)_[a-z0-9_-]+/gi, "[redacted]")
+    .replace(/\bga_(?:live|test|admin|org|setup|game)_[a-z0-9_-]+/gi, "[redacted]")
     .replace(/\bBearer\s+[^\s,;]+/gi, "Bearer [redacted]")
     .slice(0, limit);
 }
