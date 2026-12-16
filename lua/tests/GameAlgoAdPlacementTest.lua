@@ -411,6 +411,16 @@ do
             end
         end,
     }
+    -- Queue full WITHOUT an active HTTP flush: verify ad_offer 5s retry backoff truly prevents per-frame retries,
+    -- retries after 5s, and flushes both entries once queue drains.
+    local qfullLogs = {}
+    local function countOfferRejectLogs()
+        local n = 0
+        for _, m in ipairs(qfullLogs) do
+            if m:find("event rejected: ad_offer", 1, true) then n = n + 1 end
+        end
+        return n
+    end
     now = 1500000
     timed.Init({
         baseUrl = "https://sdk.example.test",
@@ -422,29 +432,129 @@ do
         maxQueueSize = 10,
         transport = fullTransport,
         nowMs = function() return now end,
-        autoFetch = true,
+        autoFetch = false, -- Keep contextId=nil so events stay queued with activeFlush=nil
         preloadConfigFiles = false,
-        logger = function() end,
+        logger = function(m) qfullLogs[#qfullLogs + 1] = m end,
     })
-    holdEvents = true
     for i = 1, 10 do
         timed.TrackEvent("filler", { idx = i })
     end
     local offersBeforeQFull = #eventsOfType("ad_offer")
     assert(timed.TrackAdOffer(id, { scene = "qfull_a" }) == true)
     assert(timed.TrackAdOffer(id2, { scene = "qfull_b" }) == true)
-    -- Flush while queue is full cannot enqueue ad_offer, so entries must stay in adOfferPending
-    timed.Flush()
+    -- Advance to 120s window expiry while queue is full and activeFlush == nil
+    now = now + 120000
+    timed.Update()
     assert(#eventsOfType("ad_offer") == offersBeforeQFull, "ad_offer cannot enqueue while queue is full")
-    -- Release held HTTP requests to drain the queue, then flush -> both ad_offer entries must emit
-    holdEvents = false
-    for _, finish in ipairs(heldCallbacks) do finish() end
-    heldCallbacks = {}
+    local rejectsAfterFirstDue = countOfferRejectLogs()
+    assert(rejectsAfterFirstDue == 2, "expected 2 rejected logs on first due attempt, got " .. tostring(rejectsAfterFirstDue))
+    -- Repeated Update() ticks within the 5s backoff window (4.9s total) must produce ZERO new retries
+    for _ = 1, 49 do
+        now = now + 100
+        timed.Update()
+    end
+    assert(countOfferRejectLogs() == rejectsAfterFirstDue, "ad_offer retry must respect 5s backoff instead of spinning per frame")
+    -- Advancing past 5s backoff retries once (still full -> +2 rejects)
+    now = now + 200
+    timed.Update()
+    assert(countOfferRejectLogs() == rejectsAfterFirstDue + 2, "expected retry once after 5s backoff elapsed")
+    -- Now fetch config so queued filler events drain, advance past next 5s backoff -> both preserved ad_offer entries emit
+    timed.FetchConfig(function(err) assert(err == nil, tostring(err)) end)
     timed.Flush()
+    now = now + 5100
+    timed.Update()
     local afterQFullDrain = eventsOfType("ad_offer")
-    assert(#afterQFullDrain == offersBeforeQFull + 2, "preserved ad_offer entries must flush after queue frees space, got " .. tostring(#afterQFullDrain - offersBeforeQFull))
+    assert(#afterQFullDrain == offersBeforeQFull + 2, "preserved ad_offer entries must flush after queue frees space and backoff elapses, got " .. tostring(#afterQFullDrain - offersBeforeQFull))
     assert(afterQFullDrain[#afterQFullDrain - 1].payload.adPlacementId == id)
     assert(afterQFullDrain[#afterQFullDrain].payload.adPlacementId == id2)
+
+    -- Quota exemption: ad_offer and ad_fail must NOT consume or be blocked by ordinary event quota
+    -- even when server config omits them from exemptEventTypes.
+    local quotaConfig = cjson.decode(readFile("protocol/fixtures/config-response.json"))
+    quotaConfig.eventQuota = { mode = "enforce", ordinaryEventLimit = 1, policyVersion = 1, quotaDate = "2026-12-16", exemptEventTypes = {} }
+    local quotaTransport = {
+        Request = function(req, complete)
+            if req.url:find("/v1/config", 1, true) then
+                complete(nil, { status = 200, body = cjson.encode(quotaConfig), headers = {} })
+                return
+            end
+            if req.url:find("/v1/events/batch", 1, true) then
+                local body = cjson.decode(req.body)
+                eventRequests[#eventRequests + 1] = body
+                complete(nil, { status = 200, body = cjson.encode({ ok = true, accepted = #body.events, rejected = 0, duplicates = 0 }), headers = {} })
+                return
+            end
+            complete(nil, { status = 200, body = '{"ok":true,"accepted":1}', headers = {} })
+        end,
+    }
+    now = 2000000
+    timed.Init({
+        baseUrl = "https://sdk.example.test",
+        gameKey = "ga_live_ad_quota_exempt_test",
+        userId = "ad-quota-user",
+        sessionId = "ad-quota-session",
+        experimentIntegrationVersion = 1,
+        transport = quotaTransport,
+        nowMs = function() return now end,
+        autoFetch = true,
+        preloadConfigFiles = false,
+        logger = function() end,
+    })
+    assert(timed.TrackEvent("ordinary_1", { n = 1 }) == true)
+    assert(timed.TrackEvent("ordinary_2_blocked", { n = 2 }) == false, "2nd ordinary event must be blocked by ordinaryEventLimit=1")
+    local offersBeforeQuota = #eventsOfType("ad_offer")
+    local failsBeforeQuota = #eventsOfType("ad_fail")
+    assert(timed.TrackAdOffer(id, { scene = "quota_exempt" }) == true)
+    sdk = { ShowRewardVideoAd = function() return false end }
+    assert(timed.ShowRewardVideoAd(id, function() end, { scene = "quota_exempt" }) == false)
+    timed.Flush()
+    assert(#eventsOfType("ad_offer") == offersBeforeQuota + 1, "ad_offer must be exempt from ordinary event quota")
+    assert(#eventsOfType("ad_fail") == failsBeforeQuota + 1, "ad_fail must be exempt from ordinary event quota")
+
+    -- UTF-8-safe byte truncation (<= 128B) for oversized unregistered adPlacementId
+    local longUtf8Id = ("<中>"):rep(30) -- 150 bytes; byte 127-129 is a 3-byte '中'
+    local expectedTruncated = ("<中>"):rep(25) .. "<" -- 126 bytes, no split UTF-8 codepoint
+    local viewsBeforeUtf8 = #eventsOfType("ad_view")
+    local offersBeforeUtf8 = #eventsOfType("ad_offer")
+    assert(timed.TrackAdPlacement(longUtf8Id, 0, "taptap") == true)
+    assert(timed.TrackAdOffer(longUtf8Id, { scene = "utf8_trunc" }) == true)
+    timed.Flush()
+    local viewsAfterUtf8 = eventsOfType("ad_view")
+    assert(#viewsAfterUtf8 == viewsBeforeUtf8 + 1)
+    local lastViewPayload = viewsAfterUtf8[#viewsAfterUtf8].payload
+    assert(#lastViewPayload.invalidAdPlacementId <= 128, "invalidAdPlacementId must stay within 128 bytes")
+    assert(lastViewPayload.invalidAdPlacementId == expectedTruncated,
+        "invalidAdPlacementId must truncate on UTF-8 boundary, got len=" .. tostring(#lastViewPayload.invalidAdPlacementId))
+    assert(lastViewPayload.placement == expectedTruncated)
+    local offersAfterUtf8 = eventsOfType("ad_offer")
+    assert(#offersAfterUtf8 == offersBeforeUtf8 + 1)
+    assert(offersAfterUtf8[#offersAfterUtf8].payload.invalidAdPlacementId == expectedTruncated)
+
+    -- UTF-8-safe offerPlacementKey aggregation: two IDs differing at byte 127-128 ('中'=E4 B8 AD vs '字'=E5 AD 97)
+    -- share the same 126B valid UTF-8 prefix and must coalesce into one ad_offer with offerCount=2.
+    local longUtf8IdA = ("<中>"):rep(25) .. "<中>"
+    local longUtf8IdB = ("<中>"):rep(25) .. "<字>"
+    local offersBeforeKeyMerge = #eventsOfType("ad_offer")
+    now = now + 5000
+    assert(timed.TrackAdOffer(longUtf8IdA, { scene = "utf8_key_merge" }) == true)
+    now = now + 2000
+    assert(timed.TrackAdOffer(longUtf8IdB, { scene = "utf8_key_merge" }) == true)
+    timed.Flush()
+    local offersAfterKeyMerge = eventsOfType("ad_offer")
+    assert(#offersAfterKeyMerge == offersBeforeKeyMerge + 1, "oversized UTF-8 IDs sharing 126B prefix must share offerPlacementKey")
+    assert(offersAfterKeyMerge[#offersAfterKeyMerge].payload.offerCount == 2)
+    assert(offersAfterKeyMerge[#offersAfterKeyMerge].payload.invalidAdPlacementId == expectedTruncated)
+
+    -- UTF-8-safe truncation of errorMessage in ad_fail (<= 256 bytes)
+    sdk = { ShowRewardVideoAd = function() error(("错误"):rep(60), 0) end } -- 360 bytes; byte 256 is inside a character
+    local failsBeforeUtf8 = #eventsOfType("ad_fail")
+    assert(timed.ShowRewardVideoAd(id, function() end, { scene = "utf8_fail" }) == false)
+    timed.Flush()
+    local failMessages = eventsOfType("ad_fail")
+    assert(#failMessages == failsBeforeUtf8 + 1)
+    local failMessage = failMessages[#failMessages].payload.errorMessage
+    assert(failMessage == ("错误"):rep(42) .. "错",
+        "errorMessage must truncate on UTF-8 boundary within 256 bytes, got len=" .. tostring(failMessage and #failMessage))
 end
 
 print("Lua registered ad placements and Maker reward ad wrapper contracts passed")

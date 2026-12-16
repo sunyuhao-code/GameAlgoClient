@@ -19,11 +19,11 @@ local GameAlgo = require("urhox-libs.GameAlgo")
 ```
 
 - 已有项目从 `scripts/sdk/` 迁移到内置库时，请删除或移除旧 `scripts/sdk/` 副本，避免双实例或旧版模块混用。
-- 当前 Maker 线上内置库版本为 `urhox-libs 1.0.115`（`2.2.0-lua`），后续由 Maker 侧按上游发布节点同步升级；快速核对本地版本可执行 `rg 'local SDK_VERSION|function GameAlgo\.' .cache/packages/urhox-libs/current/urhox-libs/GameAlgo.lua`。若业务明确必须立即使用内置库尚未同步的上游新版特性（如 `2.3.0-lua`+ `SetPage` / `SetSessionState`、`2.5.0-lua`+ `TrackAdOffer` 与自动 `ad_fail` / `rewarded`、`2.7.0-lua`+ 可选性能监控）或做发版前测试，再使用下方方式二引入。
+- 当前 Maker 线上内置库版本为 `urhox-libs 1.0.115`（`2.2.0-lua`），后续由 Maker 侧按上游发布节点同步升级；快速核对本地版本可执行 `rg 'local SDK_VERSION|function GameAlgo\.' .cache/packages/urhox-libs/current/urhox-libs/GameAlgo.lua`。若业务明确必须立即使用内置库尚未同步的上游新版特性（如 `2.3.0-lua`+ `SetPage` / `SetSessionState`、`2.5.0-lua`+ `TrackAdOffer` 与自动 `ad_fail` / `rewarded`、`2.6.0-lua`+ 可选性能监控与经济监控）或做发版前测试，再使用下方方式二引入。
 
 ### 方式二：项目内引入 / 覆盖新版（`scripts/sdk/`）
 
-若旧项目不含 `sources.urhox-libs`、锁定了不含 `GameAlgo` 的旧 tag，或需要显式使用上游新版（如 `2.3.0-lua`+ / `2.5.0-lua`+ / `2.7.0-lua`+），把以下六个核心运行时文件放入客户端脚本（`gamegrowth sdk download --type maker --dest scripts/sdk --json` 默认下载这六个文件）：
+若旧项目不含 `sources.urhox-libs`、锁定了不含 `GameAlgo` 的旧 tag，或需要显式使用上游新版（如 `2.3.0-lua`+ / `2.5.0-lua`+ / `2.6.0-lua`+），把以下六个核心运行时文件放入客户端脚本（`gamegrowth sdk download --type maker --dest scripts/sdk --json` 默认下载这六个文件）：
 
 - `GameAlgo.lua`
 - `HttpTransport.lua`
@@ -32,7 +32,7 @@ local GameAlgo = require("urhox-libs.GameAlgo")
 - `DDA.lua`
 - `MakerAutoStorage.lua`
 
-如需显式启用 `2.7.0-lua`+ 可选性能监控模块，还需从本目录额外放入以下三个文件（默认不启用、不引入不影响核心 SDK 运行）：
+如需显式启用 `2.6.0-lua`+ 可选性能监控模块，还需从本目录额外放入以下三个文件（默认不启用、不引入不影响核心 SDK 运行）：
 
 - `Performance.lua`
 - `PerformanceDelivery.lua`
@@ -186,7 +186,7 @@ TapDB 身份关联默认关闭。仅在本次 `GameAlgo.Init` 取得新鲜、有
 
 如果配置成功且开关开启时宿主接口尚未就绪，SDK 保留该次 Context 和身份，在更新循环中每 500ms 检查接口，持续最多 10 秒，不阻塞初始化。后续成功且开启的配置响应也会再次检查接口，但不会覆盖待发的首次身份；关闭会清除该身份，之后重新开启使用新响应的身份。只有真正调用宿主前才设置“已尝试”；调用被拒绝或抛错后不再重试。重新 Init 会清除旧的待发关联。
 
-Lua SDK 会同时记录 UTC 时间和带 UTC offset 的客户端本地时间：通过内部自动存储持久化 `userCreatedAt` / `userCreatedLocalAt`，context 上报 `createdLocalAt`，事件上报 `timestamp` / `createdLocalAt`。这些字段由 SDK 自动维护；事件进入队列时即固定发生时间，延迟上传或重试不会改写。
+Lua SDK 会同时记录 UTC 时间和带 UTC offset 的客户端本地时间：通过内部自动存储持久化 `userCreatedAt` / `userCreatedLocalAt`，context 上报 `createdLocalAt`，事件上报 `timestamp` / `createdLocalAt`。自 `2.4.1-lua` 起，新用户的 `userCreatedAt` / `userCreatedLocalAt` 在首次 `/v1/config` 成功时以服务端 `serverTime` 校准并持久化，避免设备本地时钟偏差污染注册日期；在此之前（含完全离线首启），事件不含 `userCreatedAt`、`milestone` 的 `elapsedSinceRegistrationMs` 为 `nil`（服务端与数仓均兼容缺失并按接收时间兜底）。事件进入队列时即固定发生时间，延迟上传或重试不会改写。
 
 ## 读取前台耗时
 
@@ -318,6 +318,8 @@ SDK 自动监听 Maker 的 `AppWillEnterBackground`、`AppDidEnterBackground`、
 
 `GameAlgo.NewSession(sessionId, callback)` 自动为尚未结束的旧会话入队 `reason=new_session` 的 `session_end`，保留旧用户、session 和 context，时长截止切换；主动保存队列变化并立即触发 Flush，再取新会话配置，无需游戏先调用 `TrackSessionEnd()`。旧会话已手动结束时不再补报或延长时长，相同 ID 为无操作。初始化存储尚未就绪、队列全在途无法接纳结束事件，或结束事件未能写入本地队列且仍未收到确认时，返回 `nil, error` 并回调错误，**不切换会话**：旧会话继续计时，直接重试即可。HTTP 上传失败只影响补报，留队重试，不阻止本地切换。
 
+后台空闲超限自动轮换会话默认阈值为 30 分钟，可在 `Init` 中通过可选参数 `sessionIdleTimeoutMs` 调整（默认 `1800000`；传入 `<= 0` 时回退默认 30 分钟）。
+
 未绑定的旧事件不再随切换丢弃。重叠的配置请求按各自原会话排队，响应只绑定对应身份与调试环境的事件；当前会话可接管同一用户、同一 `isDebug` 环境的跨启动孤儿事件，旧响应不会发布为新会话的配置。已绑定事件可先发送，不被未绑定旧事件阻塞；旧会话失败重试会让出在途槽位给新会话。
 
 队列默认最多保留 500 个事件，包含所有在途请求仍持有的事件，优先通道不另加队列容量。默认剩余 8 个位置时停止接纳普通事件，交给 `ad_view`、`session_end` 使用；最后 1 个位置专留 `session_end`。因此普通事件在总积压达到 492 条时返回 `false, "event queue is full ..."`，广告在 499 条时返回 false，结束事件仍可进入第 500 个位置。显式结束（`TrackSessionEnd`、`NewSession` 和重新 `Init`）可以替换**同一会话**尚未交给 HTTP 的心跳快照，因此队列达到上限时仍可能被接纳；其他会话的心跳不会被替换，它们是该会话时长仅剩的本地记录。初始化完成前的暂存事件采用相同规则。除心跳替换外只拒绝新事件，不腾挪或丢弃旧事件；关键事件也受总上限约束。
@@ -434,10 +436,11 @@ local client = httpManager:Create()
 
 官方 `HttpTransport.lua` 已包含这一兼容处理。接入游戏时应整体使用官方文件，不要额外添加基于 `rawget(_G, "http")` 的本地兜底补丁。
 
-## Optional performance monitoring
+## 可选性能监控模块
 
-The independent performance modules (`Performance.lua`, `PerformanceDelivery.lua`, `PerformanceBudgetStore.lua`) are disabled by default and start only when explicitly created.
+独立的性能监控模块（`Performance.lua`、`PerformanceDelivery.lua`、`PerformanceBudgetStore.lua`）默认关闭，仅在业务显式创建时生效。
 
-- **Data scope & redaction:** `_sdk_perf_fault` may include `error_name` (≤ 80B), `error_message` (≤ 300B), `error_stack` (≤ 1200B), and up to 8 `breadcrumbs` (≤ 64B each). Built-in scrubbing strips URL query/fragment strings, `Bearer` tokens, and GameGrowth API keys (`ga_live_*`, `ga_test_*`, `ga_admin_*`, `ga_org_*`, `ga_setup_*`, `ga_game_*`); avoid placing player PII into custom error messages, breadcrumbs, or snapshot/context providers.
-- **Sandboxed Lua hosts:** Pass `wallNow` (and `now` on `PerformanceDelivery`) if the host removes Lua's `os` library.
-- Full cross-SDK lifecycle guide lives in `performance/INTEGRATION.md` in the upstream `GameAlgoClient` repository.
+- **上报边界与脱敏：** `_sdk_perf_fault` 可能携带 `error_name`（≤ 80B）、`error_message`（≤ 300B）、`error_stack`（≤ 1200B）及最多 8 条 `breadcrumbs`（每条 ≤ 64B）。内置脱敏会自动擦除 URL query/fragment、`Bearer` 令牌与 GameGrowth 各类 API Key（`ga_live_*`、`ga_test_*`、`ga_admin_*`、`ga_org_*`、`ga_setup_*`、`ga_game_*`）；请勿把玩家个人敏感信息写入自定义错误文案、面包屑或上下文回调。
+- **控量机制：** 性能事件由 `PerformanceDelivery` 通过单用户持久化每日预算控量（与普通事件配额独立叠加；`ad_offer` / `ad_fail` / `currency_summary` 豁免普通事件配额，`_sdk_perf_*` 不豁免）。
+- **无 `os` 沙箱宿主：** 若宿主移除了 Lua 全局 `os` 库，创建时请传入 `wallNow`（以及 `PerformanceDelivery` 的 `now`）。
+- 完整跨端性能接入说明见上游 `GameAlgoClient` 仓库 `performance/INTEGRATION.md`。

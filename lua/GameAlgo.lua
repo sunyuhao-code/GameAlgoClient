@@ -85,6 +85,14 @@ local CONST = {
     TAPDB_CONTEXT_LINK_EVENT = "gamealgo_context_link",
     TAPDB_CONTEXT_LINK_DISCOVERY_INTERVAL_MS = 500,
     TAPDB_CONTEXT_LINK_DISCOVERY_WINDOW_MS = 10000,
+    QUOTA_EXEMPT_EVENT_TYPES = {
+        purchase = true,
+        ad_view = true,
+        session_end = true,
+        ad_offer = true,
+        ad_fail = true,
+        currency_summary = true,
+    },
 }
 local STANDARD_EVENT_TYPES = {
     _sdk_perf_environment=true, _sdk_perf_window=true, _sdk_perf_loading=true, _sdk_perf_fault=true,
@@ -96,6 +104,7 @@ local STANDARD_EVENT_TYPES = {
 local adFunnel_ = {
     DEBOUNCE_MS = 1000,
     AGGREGATE_WINDOW_MS = 120000,
+    RETRY_BACKOFF_MS = 5000,
     MAX_OFFER_COUNT = 10000,
     MAX_PENDING_OFFERS = 128,
     MAX_LAST_SEEN = 256,
@@ -948,7 +957,7 @@ end
 
 local function consumeOrdinaryEventQuota(eventType, consume)
     local quota = state_.eventQuota
-    if eventType == "purchase" or eventType == "ad_view"
+    if CONST.QUOTA_EXEMPT_EVENT_TYPES[eventType]
         or (quota and quota.exemptEventTypes and quota.exemptEventTypes[eventType]) then
         return true, nil
     end
@@ -978,7 +987,8 @@ local function normalizeEventQuota(config)
     if limit == nil or limit < 0 or limit % 1 ~= 0 then
         return nil
     end
-    local exempt = { purchase = true, ad_view = true }
+    local exempt = {}
+    for eventType in pairs(CONST.QUOTA_EXEMPT_EVENT_TYPES) do exempt[eventType] = true end
     if type(quota.exemptEventTypes) == "table" then
         for _, eventType in ipairs(quota.exemptEventTypes) do
             if type(eventType) == "string" and eventType ~= "" then exempt[eventType] = true end
@@ -2296,11 +2306,13 @@ local function updateSessionCheckpointAndHeartbeat()
     if not state_.storageReady or state_.sessionHasEnd then return end
     if not state_.contextId or state_.contextId == "" then return end
     local durationMs = currentSessionForegroundMs()
+    local now = clockMs()
     if state_.sessionStateDirtyForCheckpoint
         and state_.persistentStorageAvailable
         and state_.pendingRecoveryCheckpoint == nil
+        and (state_.sessionCheckpointNextRetryAtMs == nil or now >= state_.sessionCheckpointNextRetryAtMs)
         and (state_.sessionStateLastCheckpointAtMs == 0
-            or clockMs() - state_.sessionStateLastCheckpointAtMs >= CONST.SESSION_STATE_CHECKPOINT_THROTTLE_MS) then
+            or now - state_.sessionStateLastCheckpointAtMs >= CONST.SESSION_STATE_CHECKPOINT_THROTTLE_MS) then
         persistSessionCheckpoint(false, { allowBeforeMinDuration = true })
     end
     if durationMs < CONST.SESSION_CHECKPOINT_MIN_FOREGROUND_MS then return end
@@ -3444,14 +3456,31 @@ function adFunnel_.trimText(value)
     return value:match("^%s*(.-)%s*$") or ""
 end
 
+function adFunnel_.truncateUtf8Bytes(str, maxBytes)
+    if type(str) ~= "string" or maxBytes <= 0 then return "" end
+    if #str <= maxBytes then return str end
+    local n = maxBytes
+    while n > 0 do
+        local b = str:byte(n)
+        if b < 128 then
+            return str:sub(1, n)
+        elseif b >= 192 then
+            local charLen = (b >= 240 and 4) or (b >= 224 and 3) or 2
+            if n + charLen - 1 <= maxBytes then
+                return str:sub(1, n + charLen - 1)
+            end
+            return str:sub(1, n - 1)
+        end
+        n = n - 1
+    end
+    return ""
+end
+
 function adFunnel_.truncateErrorMessage(value)
     if type(value) ~= "string" then return nil end
     local trimmed = adFunnel_.trimText(value)
     if trimmed == "" then return nil end
-    if #trimmed > adFunnel_.MAX_ERROR_MESSAGE_LENGTH then
-        return trimmed:sub(1, adFunnel_.MAX_ERROR_MESSAGE_LENGTH)
-    end
-    return trimmed
+    return adFunnel_.truncateUtf8Bytes(trimmed, adFunnel_.MAX_ERROR_MESSAGE_LENGTH)
 end
 
 function adFunnel_.extractErrorInfo(source)
@@ -3473,8 +3502,7 @@ local function setAdFields(payload, adPlacementId, revenue, network, fallbackAdT
         payload.adPlacementId = adPlacementId
         if revenue ~= nil then payload.revenue = revenue end
     else
-        local rawId = adFunnel_.trimText(adPlacementId)
-        if #rawId > 128 then rawId = rawId:sub(1, 128) end
+        local rawId = adFunnel_.truncateUtf8Bytes(adFunnel_.trimText(adPlacementId), 128)
         payload.adPlacementId = nil
         payload.adPlacementUnregistered = true
         if rawId ~= "" then payload.invalidAdPlacementId = rawId end
@@ -3493,8 +3521,7 @@ end
 
 function adFunnel_.offerPlacementKey(adPlacementId, payload)
     if validAdPlacementId(adPlacementId) then return adPlacementId end
-    local rawId = adFunnel_.trimText(adPlacementId)
-    if #rawId > 128 then rawId = rawId:sub(1, 128) end
+    local rawId = adFunnel_.truncateUtf8Bytes(adFunnel_.trimText(adPlacementId), 128)
     if rawId ~= "" then return "fallback:" .. rawId end
     local name = type(payload) == "table" and adFunnel_.trimText(payload.placement) or ""
     return "fallback:" .. (name ~= "" and name or "未登记广告位")
@@ -3534,7 +3561,7 @@ end
 function adFunnel_.nextDueOfferAtMs()
     local earliest = nil
     for _, entry in pairs(state_.adOfferPending) do
-        local dueAt = (entry.firstAtMs or clockMs()) + adFunnel_.AGGREGATE_WINDOW_MS
+        local dueAt = entry.nextRetryAtMs or ((entry.firstAtMs or clockMs()) + adFunnel_.AGGREGATE_WINDOW_MS)
         if earliest == nil or dueAt < earliest then earliest = dueAt end
     end
     return earliest
@@ -3570,7 +3597,14 @@ function adFunnel_.flushPendingOffers(force)
     local remaining = {}
     for key, entry in pairs(state_.adOfferPending) do
         local firstAt = entry.firstAtMs or currentTime
-        local due = force == true or currentTime < firstAt or (currentTime - firstAt) >= adFunnel_.AGGREGATE_WINDOW_MS
+        local due
+        if force == true then
+            due = true
+        elseif entry.nextRetryAtMs ~= nil then
+            due = currentTime >= entry.nextRetryAtMs
+        else
+            due = currentTime < firstAt or (currentTime - firstAt) >= adFunnel_.AGGREGATE_WINDOW_MS
+        end
         if due then
             table.insert(entries, { key = key, entry = entry })
         else
@@ -3588,8 +3622,15 @@ function adFunnel_.flushPendingOffers(force)
         offerPayload.offerCount = item.entry.count
         if GameAlgo.Track("ad_offer", offerPayload) ~= true then
             if state_.adOfferPending[item.key] == nil then
+                item.entry.nextRetryAtMs = currentTime + adFunnel_.RETRY_BACKOFF_MS
                 state_.adOfferPending[item.key] = item.entry
             end
+        end
+    end
+    if next(state_.adOfferPending) ~= nil then
+        local nextDue = adFunnel_.nextDueOfferAtMs()
+        if nextDue and (not state_.nextAutoFlushAtMs or nextDue < state_.nextAutoFlushAtMs) then
+            state_.nextAutoFlushAtMs = nextDue
         end
     end
 end
@@ -3847,7 +3888,9 @@ function GameAlgo.ShowRewardVideoAd(adPlacementId, callback, payload, extra)
 
     local hostUnavailable = false
     state_.rewardAdInFlightCount = (state_.rewardAdInFlightCount or 0) + 1
-    state_.rewardAdInFlightSinceMs = clockMs()
+    if state_.rewardAdInFlightCount == 1 then
+        state_.rewardAdInFlightSinceMs = clockMs()
+    end
     local ok, value, returnErr = pcall(function()
         local host = sdk -- Maker globals may be exposed through a metatable.
         if not host or type(host.ShowRewardVideoAd) ~= "function" then
@@ -4017,8 +4060,9 @@ local function markSessionStateDirty()
     if not state_.storageReady or not state_.persistentStorageAvailable or state_.sessionHasEnd then return end
     if not state_.contextId or state_.contextId == "" or state_.pendingRecoveryCheckpoint ~= nil then return end
     local now = clockMs()
-    if state_.sessionStateLastCheckpointAtMs == 0
-        or now - state_.sessionStateLastCheckpointAtMs >= CONST.SESSION_STATE_CHECKPOINT_THROTTLE_MS then
+    if (state_.sessionCheckpointNextRetryAtMs == nil or now >= state_.sessionCheckpointNextRetryAtMs)
+        and (state_.sessionStateLastCheckpointAtMs == 0
+            or now - state_.sessionStateLastCheckpointAtMs >= CONST.SESSION_STATE_CHECKPOINT_THROTTLE_MS) then
         persistSessionCheckpoint(false, { allowBeforeMinDuration = true })
     end
 end
