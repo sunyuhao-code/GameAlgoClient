@@ -8,7 +8,7 @@ It is not a generic SDK for WeChat or other minigame hosts.
 import { GamePropelTapTapH5Client } from "@gamepropel/sdk-taptap-h5";
 
 const gamePropel = GamePropelTapTapH5Client.init({
-  baseUrl: "https://gamegrowth.dirichlet.cn", // Overseas: "https://gamegrowth.dirichlet.ai"
+  baseUrl: "https://game-algo-sdk.dictapis.cn",
   gameKey: "ga_live_xxx",
   experimentIntegrationVersion: 1,
 });

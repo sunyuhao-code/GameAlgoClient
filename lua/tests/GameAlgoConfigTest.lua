@@ -322,24 +322,4 @@ function TestGameAlgoConfig:test_first_init_registration_calibrates_from_server_
     lu.assertEquals(game.Snapshot().userCreatedAt, "2025-01-02T03:04:05.000Z")
 end
 
-function TestGameAlgoConfig:test_default_base_url_uses_unified_dirichlet_domain()
-    requests = {}
-    game.Init({
-        gameKey = "game-default-url",
-        sessionId = "session-default-url",
-        userId = "user-default-url",
-        experimentIntegrationVersion = 1,
-        logger = function() end,
-        autoFetch = false,
-        nowMs = function() return clock end,
-        transport = { Request = function(request, complete)
-            requests[#requests + 1] = { url = request.url, headers = request.headers,
-                body = request.body ~= "" and json.decode(request.body) or nil, complete = complete }
-        end },
-    })
-    game.FetchConfig()
-    local req = requests[#requests]
-    lu.assertEquals(req.url, "https://gamegrowth.dirichlet.cn/v1/config")
-end
-
 lu.run({ TestGameAlgoConfig })

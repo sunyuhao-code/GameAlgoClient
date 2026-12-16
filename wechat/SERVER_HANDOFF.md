@@ -9,7 +9,7 @@
 ## 需要服务端接通的部分
 
 复用已有 SDK 协议，不增加微信专用的配置或事件路由。所有请求使用真实 Client Game
-Key 的 `X-GameAlgo-Key` 请求头，支持国内（`https://gamegrowth.dirichlet.cn`）、海外（`https://gamegrowth.dirichlet.ai`）及旧部署前缀（如 `/algo_sdk`）。
+Key 的 `X-GameAlgo-Key` 请求头，支持国内地址及海外 `/algo_sdk` 部署前缀。
 
 | 接口 | 客户端行为 | 服务端要求 |
 | --- | --- | --- |

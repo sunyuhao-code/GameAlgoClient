@@ -29,7 +29,7 @@ const elements = {
 };
 
 const state = {
-  baseUrl: localStorage.getItem(`${STORAGE_PREFIX}baseUrl`) || "https://gamegrowth.dirichlet.cn",
+  baseUrl: localStorage.getItem(`${STORAGE_PREFIX}baseUrl`) || "https://game-algo-sdk.dictapis.cn",
   gameKey: localStorage.getItem(`${STORAGE_PREFIX}gameKey`) || "",
   adPlacementId: localStorage.getItem(`${STORAGE_PREFIX}adPlacementId`) || "",
   userId: localStorage.getItem(`${STORAGE_PREFIX}userId`) || `web-demo-user-${crypto.randomUUID()}`,
@@ -422,7 +422,7 @@ function logEvent(name, detail) {
 }
 
 function normalizeBaseUrl(value) {
-  const url = new URL(value.trim() || "https://gamegrowth.dirichlet.cn");
+  const url = new URL(value.trim() || "https://game-algo-sdk.dictapis.cn");
   url.pathname = url.pathname.replace(/\/+$/, "");
   url.search = "";
   url.hash = "";

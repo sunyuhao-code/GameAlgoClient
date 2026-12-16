@@ -4,7 +4,7 @@ if not okGameAlgo then
 end
 
 GameAlgo.Init({
-    baseUrl = "https://gamegrowth.dirichlet.cn",
+    baseUrl = "https://game-algo-sdk.dictapis.cn",
     gameKey = "ga_live_xxx",
     appVersion = "1.0.0",
     experimentIntegrationVersion = 1,
