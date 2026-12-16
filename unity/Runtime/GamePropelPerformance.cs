@@ -226,7 +226,7 @@ namespace GamePropel
         private static string Scrub(string value, int size)
         {
             string clean = Regex.Replace(Text(value, 4096), @"(?i)(https?://[^\s?#)]+)[?#][^\s)]*", "$1");
-            clean = Regex.Replace(clean, @"(?i)\bga_(live|admin)_[a-z0-9_-]+", "[redacted]");
+            clean = Regex.Replace(clean, @"(?i)\bga_(live|test|admin|org|setup|game)_[a-z0-9_-]+", "[redacted]");
             return Text(Regex.Replace(clean, @"(?i)\bBearer\s+[^\s,;]+", "Bearer [redacted]"), size);
         }
         private static Dictionary<string, object> Map(params object[] pairs) { var m = new Dictionary<string, object>(); for (int i = 0; i < pairs.Length; i += 2) m[(string)pairs[i]] = pairs[i+1]; return m; }

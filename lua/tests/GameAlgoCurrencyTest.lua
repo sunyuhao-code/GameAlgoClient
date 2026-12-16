@@ -102,7 +102,7 @@ local function initSdk(opts)
         transport = transport,
         autoFetch = false,
         preloadConfigFiles = false,
-        clock = function() return now end,
+        nowMs = function() return now end,
         logger = function(msg) table.insert(logs, msg) end,
     }
     if opts then
@@ -223,8 +223,8 @@ local reqBg2 = #eventRequests + 1
 eventSubscriptions.AppWillEnterBackground()
 assert(#currencySummariesSince(reqBg2) == 0, "second background within 30s must be suppressed by cooldown")
 
--- Advance 35s (> 30s cooldown) and background -> flushes!
-advanceForegroundSeconds(35)
+-- Advance 25s (35s since bg1 > 30s cooldown, while total fg=55s < 60s scheduled threshold) and background -> flushes!
+advanceForegroundSeconds(25)
 local reqBg3 = #eventRequests + 1
 eventSubscriptions.AppWillEnterBackground()
 local bg3Summaries = currencySummariesSince(reqBg3)
@@ -306,5 +306,58 @@ assert(sawUrgentEnd, "session_end must dispatch immediately without waiting on c
 holdNormalBatch = false
 for _, cb in ipairs(heldNormalCallbacks) do cb() end
 heldNormalCallbacks = {}
+
+-- 7. Queue full during flushBucketsToQueue preserves bucket for retry once queue drains
+initSdk({ userId = "econ-user-qfull", sessionId = "sess-qfull", maxBatchSize = 5, maxQueueSize = 10 })
+holdNormalBatch = true
+for i = 1, 10 do
+    GameAlgo.TrackEvent("filler", { idx = i })
+end
+assert(GameAlgo.TrackCurrency("gold", 420, "gameplay", 420) == true)
+local reqQFull = #eventRequests + 1
+-- Background flush cannot enqueue currency_summary while queue is full, so bucket must stay in memory
+eventSubscriptions.AppWillEnterBackground()
+assert(#currencySummariesSince(reqQFull) == 0, "currency_summary cannot enqueue while queue is full")
+-- Drain queued events, then flush again -> preserved bucket MUST emit with original 420
+holdNormalBatch = false
+for _, cb in ipairs(heldNormalCallbacks) do cb() end
+heldNormalCallbacks = {}
+GameAlgo.Flush()
+advanceForegroundSeconds(35)
+eventSubscriptions.AppWillEnterBackground()
+GameAlgo.Flush()
+local recovered = currencySummariesSince(reqQFull)
+assert(#recovered == 1, "preserved bucket must flush after queue frees space, got " .. tostring(#recovered))
+assert(recovered[1].payload.sourceTotal == 420, "expected preserved sourceTotal 420, got " .. tostring(recovered[1].payload.sourceTotal))
+assert(recovered[1].payload.balanceBefore == 0 and recovered[1].payload.balanceAfter == 420)
+
+-- 8. Dropped native reward ad callback is cleared on NewSession and by 5m safety ceiling
+initSdk({ userId = "econ-user-stuckad", sessionId = "sess-stuck-1" })
+_G.sdk = {
+    ShowRewardVideoAd = function(_, _cb)
+        return true -- Never invokes callback (simulates stuck/dropped native ad callback)
+    end,
+}
+assert(GameAlgo.ShowRewardVideoAd("gap_0123456789abcdef0123456789abcdef", function() end) == true)
+GameAlgo.TrackCurrency("gold", 111, "gameplay", 111)
+local reqStuck = #eventRequests + 1
+eventSubscriptions.AppWillEnterBackground()
+assert(#currencySummariesSince(reqStuck) == 0, "fresh in-flight ad suppresses background flush")
+-- After 5m ceiling passes, stuck in-flight counter auto-releases
+now = now + 301000
+eventSubscriptions.AppWillEnterBackground()
+GameAlgo.Flush()
+local afterCeiling = currencySummariesSince(reqStuck)
+assert(#afterCeiling == 1 and afterCeiling[1].payload.sourceTotal == 111, "5m safety ceiling must release stuck rewardAdInFlightCount")
+
+-- NewSession also resets stuck rewardAdInFlightCount immediately
+assert(GameAlgo.ShowRewardVideoAd("gap_0123456789abcdef0123456789abcdef", function() end) == true)
+GameAlgo.NewSession("sess-stuck-2")
+GameAlgo.TrackCurrency("gold", 222, "gameplay", 333)
+local reqAfterNewSession = #eventRequests + 1
+eventSubscriptions.AppWillEnterBackground()
+GameAlgo.Flush()
+local afterRotate = currencySummariesSince(reqAfterNewSession)
+assert(#afterRotate == 1 and afterRotate[1].payload.sourceTotal == 222, "NewSession must reset stuck rewardAdInFlightCount")
 
 print("Lua TrackCurrency economy monitoring tests passed")

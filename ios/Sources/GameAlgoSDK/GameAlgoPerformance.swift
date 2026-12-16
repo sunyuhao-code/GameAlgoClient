@@ -191,7 +191,7 @@ public final class GameAlgoPerformance {
     private static func text(_ value: String, _ size: Int) -> String { String(value.prefix(size)) }
     private static func scrub(_ value: String, _ size: Int) -> String {
         let clean = text(value, 4096).replacingOccurrences(of: "(?i)(https?://[^\\s?#)]+)[?#][^\\s)]*", with: "$1", options: .regularExpression)
-            .replacingOccurrences(of: "(?i)\\bga_(live|admin)_[a-z0-9_-]+", with: "[redacted]", options: .regularExpression)
+            .replacingOccurrences(of: "(?i)\\bga_(live|test|admin|org|setup|game)_[a-z0-9_-]+", with: "[redacted]", options: .regularExpression)
             .replacingOccurrences(of: "(?i)\\bBearer\\s+[^\\s,;]+", with: "Bearer [redacted]", options: .regularExpression)
         return text(clean, size)
     }
