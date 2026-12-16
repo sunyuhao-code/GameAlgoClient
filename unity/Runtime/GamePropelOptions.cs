@@ -6,7 +6,7 @@ namespace GamePropel
     public sealed class GamePropelOptions
     {
         public string GameKey { get; set; }
-        public string BaseUrl { get; set; } = "https://game-algo-sdk.dictapis.cn";
+        public string BaseUrl { get; set; } = "https://gamegrowth.dirichlet.cn";
         public string AppVersion { get; set; }
         public string AccountUserId { get; set; }
         public string AccountUserCreatedAt { get; set; }

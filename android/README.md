@@ -11,7 +11,7 @@ GameGrowth 原名 GamePropel / GameAlgo，现有 `GameAlgo*` API、模块名和�
 ```kotlin
 val sdk = GameAlgo.init(
     "ga_live_xxx",
-    "https://gamealgo.example.com",
+    "https://gamegrowth.dirichlet.cn", // 海外使用 https://gamegrowth.dirichlet.ai
     "1.0.0",
     "1.2.3",
     3

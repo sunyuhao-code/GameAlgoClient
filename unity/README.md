@@ -31,6 +31,7 @@ using GamePropel;
 
 var sdk = GamePropel.GamePropelSDK.Initialize(new GamePropel.GamePropelOptions {
     GameKey = clientKey,       // ga_live_* only
+    // BaseUrl defaults to "https://gamegrowth.dirichlet.cn"; set "https://gamegrowth.dirichlet.ai" for overseas.
     AppVersion = "1.0.0",
     IsDebug = true,            // set false for production
     ExperimentIntegrationVersion = 1 // required positive integer (>= 1)
