@@ -331,29 +331,44 @@ assert(#recovered == 1, "preserved bucket must flush after queue frees space, go
 assert(recovered[1].payload.sourceTotal == 420, "expected preserved sourceTotal 420, got " .. tostring(recovered[1].payload.sourceTotal))
 assert(recovered[1].payload.balanceBefore == 0 and recovered[1].payload.balanceAfter == 420)
 
--- 8. Dropped native reward ad callback is cleared on NewSession and by 5m safety ceiling
+-- 8. Dropped native reward ad callback is cleared on NewSession and by 5m safety ceiling,
+--    and a late callback from an expired ad cannot decrement a newer ad's in-flight count
 initSdk({ userId = "econ-user-stuckad", sessionId = "sess-stuck-1" })
+local capturedCallbacks = {}
 _G.sdk = {
-    ShowRewardVideoAd = function(_, _cb)
-        return true -- Never invokes callback (simulates stuck/dropped native ad callback)
+    ShowRewardVideoAd = function(_, cb)
+        table.insert(capturedCallbacks, cb)
+        return true
     end,
 }
 assert(GameAlgo.ShowRewardVideoAd("gap_0123456789abcdef0123456789abcdef", function() end) == true)
+local staleAdACallback = capturedCallbacks[#capturedCallbacks]
 GameAlgo.TrackCurrency("gold", 111, "gameplay", 111)
 local reqStuck = #eventRequests + 1
 eventSubscriptions.AppWillEnterBackground()
 assert(#currencySummariesSince(reqStuck) == 0, "fresh in-flight ad suppresses background flush")
--- After 5m ceiling passes, stuck in-flight counter auto-releases
+-- After 5m ceiling passes, stuck in-flight counter auto-releases and advances generation
 now = now + 301000
 eventSubscriptions.AppWillEnterBackground()
 GameAlgo.Flush()
 local afterCeiling = currencySummariesSince(reqStuck)
 assert(#afterCeiling == 1 and afterCeiling[1].payload.sourceTotal == 111, "5m safety ceiling must release stuck rewardAdInFlightCount")
 
+-- Start a new ad C; then ad A's late callback fires -> must NOT clear ad C's in-flight suppression!
+assert(GameAlgo.ShowRewardVideoAd("gap_0123456789abcdef0123456789abcdef", function() end) == true)
+local adCCallback = capturedCallbacks[#capturedCallbacks]
+staleAdACallback({ success = true, trackId = "late-a" })
+GameAlgo.TrackCurrency("gold", 333, "gameplay", 444)
+now = now + 40000
+local reqWhileAdC = #eventRequests + 1
+eventSubscriptions.AppWillEnterBackground()
+assert(#currencySummariesSince(reqWhileAdC) == 0, "late callback from expired ad A must not cancel ad C in-flight suppression")
+adCCallback({ success = true, trackId = "ok-c" })
+
 -- NewSession also resets stuck rewardAdInFlightCount immediately
 assert(GameAlgo.ShowRewardVideoAd("gap_0123456789abcdef0123456789abcdef", function() end) == true)
 GameAlgo.NewSession("sess-stuck-2")
-GameAlgo.TrackCurrency("gold", 222, "gameplay", 333)
+GameAlgo.TrackCurrency("gold", 222, "gameplay", 666)
 local reqAfterNewSession = #eventRequests + 1
 eventSubscriptions.AppWillEnterBackground()
 GameAlgo.Flush()
