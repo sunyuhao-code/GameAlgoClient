@@ -13,7 +13,7 @@ test("Maker SDK does not expose multiplayer", async () => {
     readdir(luaRootUrl),
   ]);
 
-  assert.match(gameAlgo, /local SDK_VERSION = "2\.6\.0-lua"/);
+  assert.match(gameAlgo, /local SDK_VERSION = "2\.7\.0-lua"/);
   assert.match(gameAlgo, /DEFAULT_BASE_URL = "https:\/\/gamegrowth\.dirichlet\.cn"/);
   assert.doesNotMatch(gameAlgo, /Multiplayer|multiplayer|Matchmaking|ConnectRoom/);
   assert.doesNotMatch(readme, /GameAlgo\.(?:Matchmaking|ConnectRoom|DefineMultiplayerProtocol)/);
