@@ -23,6 +23,7 @@ var last_error := ""
 var status := "unconfigured"
 
 var _bridge: Variant = null
+var _is_mock_bridge := false
 var _js_receiver: Variant = null
 var _req_seq := 0
 var _pending_calls: Dictionary = {}
@@ -58,9 +59,11 @@ func configure(options: Dictionary) -> bool:
 	var injected_bridge: Variant = options.get("js_bridge", null)
 	if injected_bridge != null:
 		_bridge = injected_bridge
+		_is_mock_bridge = true
 		if _bridge.has_method("setReceiver"):
 			_bridge.call("setReceiver", Callable(self, "_on_js_message"))
 	else:
+		_is_mock_bridge = false
 		if not is_web_runtime():
 			last_error = "web_runtime_required"
 			status = "unsupported"
@@ -362,10 +365,12 @@ func close() -> void:
 				"error": {"code": "closed", "message": "GameAlgo TapTap H5 bridge closed"},
 			})
 	if _bridge != null:
-		if _bridge.has_method("setReceiver"):
-			_bridge.call("setReceiver", null)
+		if _is_mock_bridge:
+			if _bridge.has_method("setReceiver"):
+				_bridge.call("setReceiver", null)
 		elif is_web_runtime():
 			_bridge.setReceiver(null)
+	_is_mock_bridge = false
 	_js_receiver = null
 	_bridge = null
 
@@ -381,7 +386,7 @@ func _call_sync(method: String, args: Dictionary) -> Dictionary:
 		return {"ok": false, "error": {"code": "not_configured", "message": "Bridge is not configured"}}
 	var encoded := JSON.stringify(args)
 	var raw_result: Variant
-	if _bridge.has_method("callSync"):
+	if _is_mock_bridge:
 		raw_result = _bridge.call("callSync", method, encoded)
 	else:
 		raw_result = _bridge.callSync(method, encoded)
@@ -400,7 +405,7 @@ func _call_async(method: String, args: Dictionary) -> Dictionary:
 	var pending := PendingCall.new()
 	_pending_calls[req_id] = pending
 	var encoded := JSON.stringify(args)
-	if _bridge.has_method("callAsync"):
+	if _is_mock_bridge:
 		_bridge.call("callAsync", req_id, method, encoded)
 	else:
 		_bridge.callAsync(req_id, method, encoded)
