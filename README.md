@@ -12,8 +12,8 @@ JavaScript 新接入使用 `@gamepropel` 下的独立宿主包；旧 `@gamealgo/
 
 | 环境 | Admin host | SDK API |
 | --- | --- | --- |
-| 国内 | `https://game-algo-admin.dictapis.cn` | `https://game-algo-sdk.dictapis.cn` |
-| 海外 | `https://dirichlet.ai/algo_admin` | `https://dirichlet.ai/algo_sdk` |
+| 国内 | `https://gamegrowth.dirichlet.cn` | `https://gamegrowth.dirichlet.cn`（TapTap Maker / TapTap H5 暂保留 `https://game-algo-sdk.dictapis.cn`） |
+| 海外 | `https://gamegrowth.dirichlet.ai` | `https://gamegrowth.dirichlet.ai` |
 
 ```bash
 npm install -g @gamepropel/cli@latest
@@ -23,7 +23,7 @@ gamegrowth docs sdk-integration --host <admin-host>
 gamegrowth listapi --host <admin-host>
 ```
 
-在游戏项目根目录执行 `gamegrowth whoami --json`，先复用有效的项目绑定或已有组织登录，再按当前 Server 的 [SDK 接入文档](https://game-algo-admin.dictapis.cn/dashboard/docs/index.html?topic=sdk-integration)选择流程；海外使用上表对应 Admin host。不要要求所有开发者先在网页注册、创建游戏和复制管理密钥。
+在游戏项目根目录执行 `gamegrowth whoami --json`，先复用有效的项目绑定或已有组织登录，再按当前 Server 的 [SDK 接入文档](https://gamegrowth.dirichlet.cn/dashboard/docs/index.html?topic=sdk-integration)选择流程；海外使用上表对应 Admin host。不要要求所有开发者先在网页注册、创建游戏和复制管理密钥。
 
 - **Maker / TapTap H5 首次基础接入**：项目能提供真实运行时小游戏 ID 时，按在线文档执行 `gamegrowth integration bootstrap`，取得真实 SDK Key 和有效期 24 小时的临时接入 Key。Maker 至少正常构建过一次才会生成 `.project/project.json`，读取 `taptap_publish.miniapp_id`；H5 按文档从已授权的 TapTap 发布流程获取 `mini_app_id`，不要用数字 App ID、项目 ID 或猜测的值代替。临时接入权限支持元数据登记、初始 Report Pack 配置和实时验证，不开放历史查询、配置文件、脚本或实验。
 - **已有游戏、其他平台或正式管理**：优先复用有效登录。没有适用权限时，使用下面的 TapTap 浏览器授权；开发者网页已登录时可以直接确认。在开发者本机执行可加 `--open`，远程 Agent 展示返回的 `authorizationUrl`，并在发起命令的同一 CLI 环境完成登录。授权后再通过 `game list` / `game bind` 选择目标游戏，不自动选择第一项，也不为已接入游戏重复创建数据空间。
@@ -70,7 +70,7 @@ gamegrowth experiment run create --help
 - [客户端示例](./examples/README.md)
 - [Protocol OpenAPI](./protocol/openapi.yaml)
 
-海外 SDK 地址包含 `/algo_sdk` 路径前缀，必须完整保留。客户端只能配置 `ga_live_*`；`ga_org_*`、`ga_admin_*`、`ga_setup_*` 只允许用于开发机器、AI Agent 或 CI，不写入日志或聊天摘要。
+国内与海外已统一为无路径前缀域名（国内 `https://gamegrowth.dirichlet.cn`，海外 `https://gamegrowth.dirichlet.ai`）。**国内 TapTap Maker 与 TapTap H5 小游戏暂保持上报到 `https://game-algo-sdk.dictapis.cn`**（复用 TapTap 既有请求域名白名单）。旧域名（国内 `https://game-algo-sdk.dictapis.cn` / `https://game-algo-admin.dictapis.cn`，海外 `https://dirichlet.ai/algo_sdk` / `https://dirichlet.ai/algo_admin`）在服务端继续保持兼容；如使用自定义代理或旧部署地址，`baseUrl` 仍完整支持路径前缀。客户端只能配置 `ga_live_*`；`ga_org_*`、`ga_admin_*`、`ga_setup_*` 只允许用于开发机器、AI Agent 或 CI，不写入日志或聊天摘要。
 
 ## Godot SDK
 

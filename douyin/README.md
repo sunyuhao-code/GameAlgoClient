@@ -20,7 +20,7 @@ npm install @gamepropel/sdk-douyin
 ```js
 const { GamePropelDouyinClient } = require('./gamepropel-sdk.js');
 const gamePropel = GamePropelDouyinClient.init({
-  baseUrl: yourGamePropelBaseUrl,
+  baseUrl: yourGamePropelBaseUrl, // 例如 'https://gamegrowth.dirichlet.cn'（海外使用 'https://gamegrowth.dirichlet.ai'）
   gameKey: yourExistingClientGameKey,
   experimentIntegrationVersion: 1, // 必填正整数（>= 1）。
   isDebug: true, // 测试项目打开；正式版按游戏需要配置。

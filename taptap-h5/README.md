@@ -65,7 +65,7 @@ only records observations; it adds no server-side binding check or filtering.
 import { GamePropelTapTapH5Client } from "@gamepropel/sdk-taptap-h5";
 
 const gamePropel = GamePropelTapTapH5Client.init({
-  baseUrl: "https://game-algo-sdk.dictapis.cn",
+  baseUrl: "https://game-algo-sdk.dictapis.cn", // Domestic TapTap allowlist; Overseas: "https://gamegrowth.dirichlet.ai"
   gameKey: "ga_live_xxx",
   appVersion: "1.0.0",
   isDebug: false, // Production telemetry; use true only in intentional test builds.

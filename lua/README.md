@@ -1,6 +1,6 @@
 # GameGrowth TapTap Maker / 小游戏 Lua SDK
 
-当前仓库源码版本：`2.6.0-lua`。新增经济监控窗口聚合接口（`TrackCurrency` / `currency_summary`，前台阶梯定时 + 生命周期聚合）与可选性能监控模块（`Performance.lua`、`PerformanceDelivery.lua`、`PerformanceBudgetStore.lua`，复用既有事件上报通道并按单用户持久化日上限控量）；延续广告漏斗标准事件（`2.5.0-lua`+：`TrackAdOffer` 内置 1s 防抖与 120s 独立聚合窗口、`ShowRewardVideoAd` 重复回调防护与自动上报 `ad_fail` / `ad_view.rewarded`）、广告位容错上报（`2.4.2-lua`+）、会话增强（`2.4.0-lua`+：30 分钟空闲自动轮换与 `snapshotSeq` / `sessionSeq` / `previousPage`）、标准化会话状态与退出页面上报接口（`2.3.0-lua`+：`SetPage` / `SetSessionState` / `ClearSessionState`）及 `2.2.0-lua`+ `experimentIntegrationVersion` 为必填正整数（`>= 1`）的规范。
+当前仓库源码版本：`2.7.0-lua`。新增经济监控窗口聚合接口（`TrackCurrency` / `currency_summary`，前台阶梯定时 + 生命周期聚合）与可选性能监控模块（`Performance.lua`、`PerformanceDelivery.lua`、`PerformanceBudgetStore.lua`，复用既有事件上报通道并按单用户持久化日上限控量）；延续广告漏斗标准事件（`2.5.0-lua`+：`TrackAdOffer` 内置 1s 防抖与 120s 独立聚合窗口、`ShowRewardVideoAd` 重复回调防护与自动上报 `ad_fail` / `ad_view.rewarded`）、广告位容错上报（`2.4.2-lua`+）、会话增强（`2.4.0-lua`+：30 分钟空闲自动轮换与 `snapshotSeq` / `sessionSeq` / `previousPage`）、标准化会话状态与退出页面上报接口（`2.3.0-lua`+：`SetPage` / `SetSessionState` / `ClearSessionState`）及 `2.2.0-lua`+ `experimentIntegrationVersion` 为必填正整数（`>= 1`）的规范。
 
 > **行为变更提示（`2.4.2-lua`+）：** `TrackAdPlacement` 与 `ShowRewardVideoAd` 在传入非法或未登记格式的 `adPlacementId` 时，不再直接返回 `false` 阻断展示或上报，而是照常执行并携带兜底诊断字段（`adPlacementUnregistered = true`、`invalidAdPlacementId`、`placement = "未登记广告位"`），由服务端保留归因并提示修复；依赖返回值拦截非法广告位 ID 的调用方请改为在接入校验阶段核对。
 
@@ -19,11 +19,11 @@ local GameAlgo = require("urhox-libs.GameAlgo")
 ```
 
 - 已有项目从 `scripts/sdk/` 迁移到内置库时，请删除或移除旧 `scripts/sdk/` 副本，避免双实例或旧版模块混用。
-- 当前 Maker 线上内置库版本为 `urhox-libs 1.0.115`（`2.2.0-lua`），后续由 Maker 侧按上游发布节点同步升级；快速核对本地版本可执行 `rg 'local SDK_VERSION|function GameAlgo\.' .cache/packages/urhox-libs/current/urhox-libs/GameAlgo.lua`。若业务明确必须立即使用内置库尚未同步的上游新版特性（如 `2.3.0-lua`+ `SetPage` / `SetSessionState`、`2.5.0-lua`+ `TrackAdOffer` 与自动 `ad_fail` / `rewarded`、`2.6.0-lua`+ 可选性能监控）或做发版前测试，再使用下方方式二引入。
+- 当前 Maker 线上内置库版本为 `urhox-libs 1.0.115`（`2.2.0-lua`），后续由 Maker 侧按上游发布节点同步升级；快速核对本地版本可执行 `rg 'local SDK_VERSION|function GameAlgo\.' .cache/packages/urhox-libs/current/urhox-libs/GameAlgo.lua`。若业务明确必须立即使用内置库尚未同步的上游新版特性（如 `2.3.0-lua`+ `SetPage` / `SetSessionState`、`2.5.0-lua`+ `TrackAdOffer` 与自动 `ad_fail` / `rewarded`、`2.7.0-lua`+ 可选性能监控）或做发版前测试，再使用下方方式二引入。
 
 ### 方式二：项目内引入 / 覆盖新版（`scripts/sdk/`）
 
-若旧项目不含 `sources.urhox-libs`、锁定了不含 `GameAlgo` 的旧 tag，或需要显式使用上游新版（如 `2.3.0-lua`+ / `2.5.0-lua`+ / `2.6.0-lua`+），把以下六个核心运行时文件放入客户端脚本（`gamegrowth sdk download --type maker --dest scripts/sdk --json` 默认下载这六个文件）：
+若旧项目不含 `sources.urhox-libs`、锁定了不含 `GameAlgo` 的旧 tag，或需要显式使用上游新版（如 `2.3.0-lua`+ / `2.5.0-lua`+ / `2.7.0-lua`+），把以下六个核心运行时文件放入客户端脚本（`gamegrowth sdk download --type maker --dest scripts/sdk --json` 默认下载这六个文件）：
 
 - `GameAlgo.lua`
 - `HttpTransport.lua`
@@ -32,7 +32,7 @@ local GameAlgo = require("urhox-libs.GameAlgo")
 - `DDA.lua`
 - `MakerAutoStorage.lua`
 
-如需显式启用 `2.6.0-lua`+ 可选性能监控模块，还需从本目录额外放入以下三个文件（默认不启用、不引入不影响核心 SDK 运行）：
+如需显式启用 `2.7.0-lua`+ 可选性能监控模块，还需从本目录额外放入以下三个文件（默认不启用、不引入不影响核心 SDK 运行）：
 
 - `Performance.lua`
 - `PerformanceDelivery.lua`
@@ -75,7 +75,7 @@ SDK 同步读取 Maker `lobby:GetMyUserId()` 作为独立的 `accountUserId`，�
 local GameAlgo = require("urhox-libs.GameAlgo") -- 若走方式二放到 scripts/sdk/，改为 require("sdk.GameAlgo")
 
 GameAlgo.Init({
-    baseUrl = "https://game-algo-sdk.dictapis.cn",
+    baseUrl = "https://game-algo-sdk.dictapis.cn", -- 国内 TapTap 小游戏当前白名单域名（海外使用 https://gamegrowth.dirichlet.ai）
     gameKey = "ga_live_xxx",
     appVersion = "1.0.0",
     experimentIntegrationVersion = 3,
@@ -92,7 +92,7 @@ Lua SDK 会自动上报 `platform=maker`，接入代码不需要也不能选择�
 
 Maker / Lua SDK 不提供匹配、Lobby、房间连接或实时状态同步；需要这些能力的 TapTap H5 游戏请使用 [`@gamepropel/sdk-taptap-h5`](../taptap-h5/README.md)。
 
-`ga_live_xxx` 只是示例占位。实际接入必须通过 CLI 取得真实 `ga_live_*`。首次 Maker 接入可用真实小游戏 ID 领取临时接入凭据；已有游戏优先复用有效绑定，需要正式管理时再走 TapTap 授权或使用管理 Key。具体流程以 [Server SDK 接入文档](https://game-algo-admin.dictapis.cn/dashboard/docs/index.html?topic=sdk-integration)为准；`ga_org_*`、`ga_admin_*`、`ga_setup_*` 只给 CLI 使用，不放入客户端。
+`ga_live_xxx` 只是示例占位。实际接入必须通过 CLI 取得真实 `ga_live_*`。首次 Maker 接入可用真实小游戏 ID 领取临时接入凭据；已有游戏优先复用有效绑定，需要正式管理时再走 TapTap 授权或使用管理 Key。具体流程以 [Server SDK 接入文档](https://gamegrowth.dirichlet.cn/dashboard/docs/index.html?topic=sdk-integration)为准；`ga_org_*`、`ga_admin_*`、`ga_setup_*` 只给 CLI 使用，不放入客户端。
 
 `experimentIntegrationVersion` 为**必填正整数（`>= 1`）**，来自 `gamegrowth experiment integration-version create`，表示当前小游戏版本支持的实验与优化集成能力。它必须固定在发布代码中，不能在运行时查询 latest，未传或 `<= 0` / 非整数时 `GameAlgo.Init` 会抛出错误。
 
