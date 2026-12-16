@@ -347,12 +347,16 @@ GameAlgo.TrackCurrency("gold", 111, "gameplay", 111)
 local reqStuck = #eventRequests + 1
 eventSubscriptions.AppWillEnterBackground()
 assert(#currencySummariesSince(reqStuck) == 0, "fresh in-flight ad suppresses background flush")
--- After 5m ceiling passes, stuck in-flight counter auto-releases and advances generation
-now = now + 301000
+-- A subsequent ad request at +200s must NOT reset the 5m ceiling timer of the earlier stuck ad
+now = now + 200000
+assert(GameAlgo.ShowRewardVideoAd("gap_0123456789abcdef0123456789abcdef", function() end) == true)
+capturedCallbacks[#capturedCallbacks]({ success = true, trackId = "ok-mid" })
+-- Total elapsed since ad A started is now 301s (> 5m ceiling), so counter auto-releases despite intermediate ad
+now = now + 101000
 eventSubscriptions.AppWillEnterBackground()
 GameAlgo.Flush()
 local afterCeiling = currencySummariesSince(reqStuck)
-assert(#afterCeiling == 1 and afterCeiling[1].payload.sourceTotal == 111, "5m safety ceiling must release stuck rewardAdInFlightCount")
+assert(#afterCeiling == 1 and afterCeiling[1].payload.sourceTotal == 111, "5m safety ceiling must release stuck rewardAdInFlightCount even after intermediate ad")
 
 -- Start a new ad C; then ad A's late callback fires -> must NOT clear ad C's in-flight suppression!
 assert(GameAlgo.ShowRewardVideoAd("gap_0123456789abcdef0123456789abcdef", function() end) == true)

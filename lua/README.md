@@ -186,7 +186,7 @@ TapDB 身份关联默认关闭。仅在本次 `GameAlgo.Init` 取得新鲜、有
 
 如果配置成功且开关开启时宿主接口尚未就绪，SDK 保留该次 Context 和身份，在更新循环中每 500ms 检查接口，持续最多 10 秒，不阻塞初始化。后续成功且开启的配置响应也会再次检查接口，但不会覆盖待发的首次身份；关闭会清除该身份，之后重新开启使用新响应的身份。只有真正调用宿主前才设置“已尝试”；调用被拒绝或抛错后不再重试。重新 Init 会清除旧的待发关联。
 
-Lua SDK 会同时记录 UTC 时间和带 UTC offset 的客户端本地时间：通过内部自动存储持久化 `userCreatedAt` / `userCreatedLocalAt`，context 上报 `createdLocalAt`，事件上报 `timestamp` / `createdLocalAt`。这些字段由 SDK 自动维护；事件进入队列时即固定发生时间，延迟上传或重试不会改写。
+Lua SDK 会同时记录 UTC 时间和带 UTC offset 的客户端本地时间：通过内部自动存储持久化 `userCreatedAt` / `userCreatedLocalAt`，context 上报 `createdLocalAt`，事件上报 `timestamp` / `createdLocalAt`。自 `2.4.1-lua` 起，新用户的 `userCreatedAt` / `userCreatedLocalAt` 在首次 `/v1/config` 成功时以服务端 `serverTime` 校准并持久化，避免设备本地时钟偏差污染注册日期；在此之前（含完全离线首启），事件不含 `userCreatedAt`、`milestone` 的 `elapsedSinceRegistrationMs` 为 `nil`（服务端与数仓均兼容缺失并按接收时间兜底）。事件进入队列时即固定发生时间，延迟上传或重试不会改写。
 
 ## 读取前台耗时
 
