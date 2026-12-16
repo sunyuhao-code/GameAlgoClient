@@ -4,17 +4,19 @@ import { resolve } from "node:path";
 import { build } from "vite";
 
 const root = resolve(import.meta.dirname, "..");
-await build({
+// Build independent entries separately: miniapp hosts also load index.js as a
+// standalone script without require(), so shared helper chunks are not allowed.
+for (const entry of ["index", "performance", "performance-delivery"]) await build({
   configFile: false,
   publicDir: false,
   logLevel: "warn",
   build: {
-    outDir: resolve(root, "douyin/dist"), emptyOutDir: true, target: "es2019", sourcemap: true,
-    lib: { entry: resolve(root, "douyin/src/index.ts") },
+    outDir: resolve(root, "douyin/dist"), emptyOutDir: entry === "index", target: "es2019", sourcemap: true,
+    lib: { entry: resolve(root, `douyin/src/${entry}.ts`) },
     rollupOptions: {
       output: [
-        { format: "es", entryFileNames: "index.js", exports: "named" },
-        { format: "cjs", entryFileNames: "commonjs/index.js", exports: "named", intro: "(function(){", outro: "})();" },
+        { format: "es", entryFileNames: `${entry}.js`, exports: "named" },
+        { format: "cjs", entryFileNames: `commonjs/${entry}.js`, exports: "named", intro: "(function(){", outro: "})();" },
       ],
     },
   },

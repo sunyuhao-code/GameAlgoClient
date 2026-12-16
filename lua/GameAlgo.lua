@@ -44,7 +44,7 @@ local MakerAutoStorage = requireSdkModule("MakerAutoStorage")
 local GameAlgo = {}
 local unpackArgs = table.unpack or unpack
 
-local SDK_VERSION = "2.5.0-lua"
+local SDK_VERSION = "2.6.0-lua"
 local DEFAULT_BASE_URL = "https://game-algo-sdk.dictapis.cn"
 local DEFAULT_FLUSH_INTERVAL_MS = 5000
 local DEFAULT_FLUSH_TIMEOUT_MS = 15000
@@ -85,6 +85,7 @@ local TAPDB_CONTEXT_LINK_EVENT = "gamealgo_context_link"
 local TAPDB_CONTEXT_LINK_DISCOVERY_INTERVAL_MS = 500
 local TAPDB_CONTEXT_LINK_DISCOVERY_WINDOW_MS = 10000
 local STANDARD_EVENT_TYPES = {
+    _sdk_perf_environment=true, _sdk_perf_window=true, _sdk_perf_loading=true, _sdk_perf_fault=true,
     session_end = true, level_start = true, level_end = true,
     ad_view = true, ad_offer = true, ad_fail = true, purchase = true, milestone = true,
     currency_summary = true,

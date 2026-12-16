@@ -1,6 +1,8 @@
 # GameGrowth TapTap Maker / 小游戏 Lua SDK
 
-当前版本：`2.5.0-lua`。新增广告漏斗标准事件（`TrackAdOffer` 内置 1s 防抖与 120s 独立聚合窗口、`ShowRewardVideoAd` 自动上报 `ad_fail` 与 `ad_view.rewarded`）；延续标准化会话状态与退出页面上报接口（`SetPage` / `SetSessionState` / `ClearSessionState`）及 `experimentIntegrationVersion` 为必填正整数（`>= 1`）的规范。
+当前仓库源码版本：`2.6.0-lua`。新增可选性能监控模块（`Performance.lua`、`PerformanceDelivery.lua`、`PerformanceBudgetStore.lua`，复用既有事件上报通道并按单用户持久化日上限控量）与广告 `loadTimeoutMs` / 播放锁自愈；延续广告漏斗标准事件（`2.5.0-lua`+：`TrackAdOffer` 内置 1s 防抖与 120s 独立聚合窗口、`ShowRewardVideoAd` 自动上报 `ad_fail` 与 `ad_view.rewarded`）、会话增强（`2.4.0-lua`+：30 分钟空闲自动轮换与 `snapshotSeq` / `sessionSeq` / `previousPage`）、标准化会话状态与退出页面上报接口（`2.3.0-lua`+：`SetPage` / `SetSessionState` / `ClearSessionState`）及 `2.2.0-lua`+ `experimentIntegrationVersion` 为必填正整数（`>= 1`）的规范。
+
+> **Maker 内置版边界提醒：** 当前 TapTap Maker 线上内置的 `urhox-libs 1.0.115` 对应 **`2.2.0-lua`**，**暂未包含**上述 `2.3.0-lua`+ 新增接口与能力（`SetPage` / `SetSessionState` / `ClearSessionState`、`snapshotSeq` / `sessionSeq` / `previousPage`、`TrackAdOffer`、自动 `ad_fail` / `ad_view.rewarded`、`Performance.lua` 等）。使用 `require("urhox-libs.GameAlgo")` 时请先确认实际版本与导出函数，缺失的新接口直接跳过（严禁降级手调 `TrackEvent("ad_offer")` / `Track("ad_offer")` 或自造 `ad_fail`），或直接以 [Maker 内置 SDK 指南](https://game-algo-admin.dictapis.cn/dashboard/docs/index.html?topic=maker-builtin-sdk) 为准。
 
 GameGrowth 原名 GamePropel / GameAlgo，现有 `GameAlgo*` API、模块名和安装路径继续兼容。
 
@@ -15,11 +17,11 @@ local GameAlgo = require("urhox-libs.GameAlgo")
 ```
 
 - 已有项目从 `scripts/sdk/` 迁移到内置库时，请删除或移除旧 `scripts/sdk/` 副本，避免双实例或旧版模块混用。
-- 内置库版本由 Maker 侧按上游发布节点同步升级；若需要使用内置库尚未同步的新版特性（例如 `isOldUser` 需 `2.1.6-lua`+）或做新版 SDK 灰度/发版前测试，请使用下方方式二引入 `2.1.6-lua`+ 完整六模块。
+- 当前 Maker 线上内置库版本为 `urhox-libs 1.0.115`（`2.2.0-lua`），后续由 Maker 侧按上游发布节点同步升级；快速核对本地版本可执行 `rg 'local SDK_VERSION|function GameAlgo\.' .cache/packages/urhox-libs/current/urhox-libs/GameAlgo.lua`。若业务明确必须立即使用内置库尚未同步的上游新版特性（如 `2.3.0-lua`+ `SetPage` / `SetSessionState`、`2.5.0-lua`+ `TrackAdOffer` 与自动 `ad_fail` / `rewarded`、`2.6.0-lua`+ 可选性能监控）或做发版前测试，再使用下方方式二引入。
 
 ### 方式二：项目内引入 / 覆盖新版（`scripts/sdk/`）
 
-若旧项目不含 `sources.urhox-libs`、锁定了不含 `GameAlgo` 的旧 tag，或需要显式使用更新版本（如 `2.1.6-lua`+），把以下六个运行时文件放入客户端脚本：
+若旧项目不含 `sources.urhox-libs`、锁定了不含 `GameAlgo` 的旧 tag，或需要显式使用上游新版（如 `2.3.0-lua`+ / `2.5.0-lua`+ / `2.6.0-lua`+），把以下六个核心运行时文件放入客户端脚本（`gamegrowth sdk download --type maker --dest scripts/sdk --json` 默认下载这六个文件）：
 
 - `GameAlgo.lua`
 - `HttpTransport.lua`
@@ -27,6 +29,12 @@ local GameAlgo = require("urhox-libs.GameAlgo")
 - `Sha256.lua`
 - `DDA.lua`
 - `MakerAutoStorage.lua`
+
+如需显式启用 `2.6.0-lua`+ 可选性能监控模块，还需从本目录额外放入以下三个文件（默认不启用、不引入不影响核心 SDK 运行）：
+
+- `Performance.lua`
+- `PerformanceDelivery.lua`
+- `PerformanceBudgetStore.lua`
 
 `client_main.lua` 是可直接参考的初始化示例。
 
@@ -423,3 +431,8 @@ local client = httpManager:Create()
 ```
 
 官方 `HttpTransport.lua` 已包含这一兼容处理。接入游戏时应整体使用官方文件，不要额外添加基于 `rawget(_G, "http")` 的本地兜底补丁。
+
+## Optional performance monitoring
+
+The independent performance module is disabled by default and starts only when
+explicitly created. See [integration and lifecycle instructions](../performance/INTEGRATION.md).

@@ -14,7 +14,7 @@ final class GameAlgoLifecycleJournal {
     static final long DEFAULT_SESSION_IDLE_TIMEOUT_MS = 30L * 60L * 1000L;
 
     private final GameAlgoCacheStorage storage;
-    private final String key;
+    private String key;
     private final int queueLimit;
     private final Map<String, GameAlgoEvent> events = new LinkedHashMap<>();
     private final Map<String, String> configRequests = new LinkedHashMap<>();
@@ -74,6 +74,80 @@ final class GameAlgoLifecycleJournal {
             }
         }
         if (value.get("journalSequence") instanceof Number) sequence = ((Number)value.get("journalSequence")).longValue();
+    }
+
+    synchronized boolean rebindKey(String nextKey) {
+        if (storage == null || blank(nextKey) || nextKey.equals(key)) return durable || key == null;
+        String previousKey = key;
+        Map<String, GameAlgoEvent> currentEvents = new LinkedHashMap<>(events);
+        Map<String, String> currentConfigs = new LinkedHashMap<>(configRequests);
+        Map<String, Object> currentSession = session;
+        long previousSequence = sequence;
+
+        events.clear();
+        configRequests.clear();
+        session = null;
+        sequence = 0L;
+        operations = 0;
+        boolean loadedTarget = true;
+        try {
+            String raw = storage.getItem(nextKey);
+            if (raw != null) restore(GameAlgoJson.asObject(GameAlgoJson.parse(raw), "lifecycle journal"), false);
+            if (storage instanceof GameAlgoJournalStorage) {
+                for (String record : ((GameAlgoJournalStorage) storage).readJournalRecords(nextKey)) {
+                    Map<String, Object> value = GameAlgoJson.asObject(GameAlgoJson.parse(record), "journal record");
+                    if (((Number) value.get("journalSequence")).longValue() > sequence) {
+                        restore(value, true);
+                        operations++;
+                    }
+                }
+            }
+        } catch (GameAlgoException | RuntimeException ignored) {
+            loadedTarget = false;
+        }
+
+        if (!active && session != null && Boolean.TRUE.equals(session.get("open"))) {
+            GameAlgoEvent recovered = end("process_restart", number("lastSeenMs"), true);
+            if (recovered != null) events.put(recovered.getEventId(), recovered);
+        }
+        events.putAll(currentEvents);
+        configRequests.putAll(currentConfigs);
+        if (currentSession != null) {
+            session = currentSession;
+        }
+        sequence = Math.max(sequence, previousSequence) + 1L;
+        key = nextKey;
+        journalReady = loadedTarget;
+        dirtyEvents.clear();
+        dirtyEvents.addAll(events.keySet());
+        removedEvents.clear();
+        configsDirty = true;
+
+        durable = false;
+        if (journalReady) {
+            try {
+                if (storage instanceof GameAlgoJournalStorage) {
+                    ((GameAlgoJournalStorage) storage).compactJournal(nextKey, GameAlgoJson.stringify(snapshot()));
+                } else {
+                    storage.setItem(nextKey, GameAlgoJson.stringify(snapshot()));
+                }
+                operations = 0;
+                dirtyEvents.clear();
+                removedEvents.clear();
+                configsDirty = false;
+                durable = true;
+            } catch (GameAlgoException ignored) {
+                // Keep previousKey intact until nextKey commits durably.
+            }
+        }
+        if (durable && !blank(previousKey)) {
+            try {
+                storage.removeItem(previousKey);
+            } catch (GameAlgoException ignored) {
+                // Retrying legacy rows is idempotent.
+            }
+        }
+        return durable;
     }
 
     synchronized void setIdleTimeoutMs(long timeoutMs) {

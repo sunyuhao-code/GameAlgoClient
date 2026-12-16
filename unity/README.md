@@ -1,7 +1,7 @@
 # GameGrowth Unity SDK
 
 Unity 2022.3 or later; Android API 24+ and iOS 15+. Install the prepared
-`com.gamepropel.sdk-1.3.2.tgz` with **Package Manager → Add package from tarball**.
+`com.gamepropel.sdk-1.4.0.tgz` with **Package Manager → Add package from tarball**.
 A source checkout can also be added as a local package after building its native
 artifacts. JSON uses the SDK's small, dependency-free data parser; no Newtonsoft
 or System.Text.Json assembly is required. The SDK initializes only in Android/iOS players;
@@ -231,3 +231,8 @@ apps and compares ZIP-compressed IPA payloads; it does not execute on a device.
 Simulator app directory sizes are not used for this budget. Apple signing,
 encryption and App Store processing can change delivered sizes; repeat the
 comparison with the game's actual release pipeline before publishing.
+
+## Optional performance monitoring
+
+The independent performance module is disabled by default and starts only when
+explicitly created. See [integration and lifecycle instructions](../performance/INTEGRATION.md).

@@ -1,6 +1,6 @@
 {
   "name": "@gamepropel/sdk-wechat",
-  "version": "1.4.2",
+  "version": "1.5.0",
   "description": "GameGrowth SDK for WeChat minigames",
   "repository": {
     "type": "git",
@@ -20,12 +20,23 @@
       "types": "./dist/types/wechat/src/index.d.ts",
       "import": "./dist/index.js",
       "require": "./dist/commonjs/index.js"
+    },
+    "./performance": {
+      "types": "./dist/types/wechat/src/performance.d.ts",
+      "import": "./dist/performance.js",
+      "require": "./dist/commonjs/performance.js"
+    },
+    "./performance-delivery": {
+      "types": "./dist/types/wechat/src/performance-delivery.d.ts",
+      "import": "./dist/performance-delivery.js",
+      "require": "./dist/commonjs/performance-delivery.js"
     }
   },
   "files": [
     "dist/",
     "README.md",
-    "SERVER_HANDOFF.md"
+    "SERVER_HANDOFF.md",
+    "PERFORMANCE.md"
   ],
   "scripts": {
     "build": "node ../scripts/build-wechat.mjs",

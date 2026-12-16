@@ -198,3 +198,8 @@ Android CI 执行 SDK JVM 核心测试与上述构建／产物校验，上传 AA
 ./gradlew --no-daemon :demo:connectedDebugAndroidTest \
   -PgameAlgoAar="$PWD/build/outputs/aar/gamealgo-android-release.aar"
 ```
+
+## Optional performance monitoring
+
+The independent performance module is disabled by default and starts only when
+explicitly created. See [integration and lifecycle instructions](../performance/INTEGRATION.md).

@@ -10,6 +10,7 @@ const DEFAULT_FLUSH_TIMEOUT_MS := 10000
 
 ## Standard semantic events are never charged against the custom-event quota.
 const STANDARD_EVENT_TYPES := [
+	"_sdk_perf_environment", "_sdk_perf_window", "_sdk_perf_loading", "_sdk_perf_fault",
 	"session_end", "level_start", "level_end", "ad_view", "ad_offer", "ad_fail", "purchase", "milestone",
 	"currency_summary",
 ]
@@ -45,7 +46,7 @@ var _user_id := ""
 var _session_id := ""
 var _context_id := ""
 var _platform := "rest"
-var _sdk_version := "2.4.4"
+var _sdk_version := "2.5.0"
 var _app_version := ""
 var _timezone := "UTC"
 var _user_created_at := ""
@@ -116,7 +117,7 @@ func configure(client: Object, storage: Variant, options: Dictionary) -> bool:
 	if _session_id.is_empty():
 		_session_id = GameAlgoUtil.uuid()
 	_platform = String(options.get("platform", "rest"))
-	_sdk_version = String(options.get("sdk_version", "2.4.4"))
+	_sdk_version = String(options.get("sdk_version", "2.5.0"))
 	_app_version = String(options.get("app_version", ""))
 	_timezone = String(options.get("timezone", GameAlgoUtil.timezone_name()))
 	_user_created_at = String(options.get("user_created_at", ""))

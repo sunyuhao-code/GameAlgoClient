@@ -4,7 +4,7 @@ import UIKit
 #endif
 
 public actor GameAlgoSDK {
-    public static let defaultSDKVersion = "2.4.4"
+    public static let defaultSDKVersion = "2.5.0"
 
     private let gameKey: String
     private let baseURL: URL
@@ -227,6 +227,7 @@ public actor GameAlgoSDK {
             initialAppVersion: appVersion,
             storage: cacheStorage,
             persistenceKey: "gamealgo:v1:event-queue:\(namespace)",
+            persistenceKeyPrefix: "gamealgo:v1:event-queue:\(baseURL.absoluteString):\(gameKeyHash):",
             sessionSeqAllocator: { uid in
                 userIdentityStore.nextSessionSeq(forKey: seqPrefix + uid)
             },

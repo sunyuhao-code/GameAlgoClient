@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "histogramVersion": 1,
+  "bucketUpperMs": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 25, 34, 50, 75, 100, 150, 250, 500, 1000, 2000, 5000, null],
+  "cases": [
+    { "name": "steady-50", "timestamps": [0, 20, 40, 60, 80, 100], "count": 5, "sumMs": 100, "maxMs": 20, "fps": 50, "over50": 0, "over100": 0, "over250": 0, "nonzeroBuckets": { "hist_19": 5 } },
+    { "name": "strict-thresholds", "timestamps": [0, 50, 150, 400, 1400, 7400], "count": 5, "sumMs": 7400, "maxMs": 6000, "fps": 0.6756756756756757, "over50": 4, "over100": 3, "over250": 2, "nonzeroBuckets": { "hist_22": 1, "hist_24": 1, "hist_26": 1, "hist_28": 1, "hist_31": 1 } }
+  ]
+}

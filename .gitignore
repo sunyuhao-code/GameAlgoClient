@@ -1,6 +1,8 @@
 node_modules/
 dist/
 .build/
+performance/tests/bin/
+performance/tests/obj/
 runtime/rust/target/
 android/.gradle/
 android/build/
