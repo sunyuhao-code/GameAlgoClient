@@ -691,4 +691,17 @@ makerScheduler:Shutdown()
 assert(schedulerUnsubscribed == true)
 
 
+-- Ensure GameAlgo.lua keeps top-level local variable headroom well below Lua's 200-local limit
+-- so Maker/UrhoX module loaders or future hotfixes never hit "too many local variables".
+do
+    local sourceHandle = assert(io.open("lua/GameAlgo.lua", "rb"))
+    local source = sourceHandle:read("*a")
+    sourceHandle:close()
+    local pad = {}
+    for i = 1, 15 do pad[i] = "local _loader_pad_" .. tostring(i) .. " = " .. tostring(i) end
+    local loader = loadstring or load
+    local compiled, compileErr = loader(table.concat(pad, "\n") .. "\n" .. source, "@wrapped_GameAlgo.lua")
+    assert(compiled ~= nil, "GameAlgo.lua must retain >= 15 top-level local slots of headroom: " .. tostring(compileErr))
+end
+
 print("Lua SDK contract tests passed")

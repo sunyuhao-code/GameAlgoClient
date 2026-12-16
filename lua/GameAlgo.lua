@@ -45,45 +45,47 @@ local GameAlgo = {}
 local unpackArgs = table.unpack or unpack
 
 local SDK_VERSION = "2.6.0-lua"
-local DEFAULT_BASE_URL = "https://game-algo-sdk.dictapis.cn"
-local DEFAULT_FLUSH_INTERVAL_MS = 5000
-local DEFAULT_FLUSH_TIMEOUT_MS = 15000
-local MAX_HTTP_BATCH_SIZE = 100
-local DEFAULT_MAX_QUEUE_SIZE = 500
-local MAX_CRITICAL_QUEUE_RESERVE = 8
-local MAX_AD_PRIORITY_BATCH_SIZE = 20
-local DEFAULT_MAX_PENDING_FLUSH_CALLBACKS = 1000
-local QUEUE_PERSIST_INTERVAL_MS = DEFAULT_FLUSH_INTERVAL_MS
-local QUEUE_PERSIST_EVENT_COUNT = 100
-local CONFIG_FETCH_RETRY_BASE_MS = 1000
-local CONFIG_FETCH_RETRY_MAX_MS = 30000
-local CONFIG_FETCH_TIMEOUT_MS = 12000
-local INIT_WATCHDOG_MS = 10000
-local SESSION_CHECKPOINT_MIN_FOREGROUND_MS = 5000
-local SESSION_CHECKPOINT_INTERVAL_MS = 15000
-local SESSION_STATE_CHECKPOINT_THROTTLE_MS = 1500
-local SESSION_CHECKPOINT_RETRY_BASE_MS = 2000
-local SESSION_CHECKPOINT_RETRY_MAX_MS = 30000
-local SESSION_HEARTBEAT_INITIAL_MS = 30000
-local SESSION_HEARTBEAT_INTERVAL_MS = 120000
-local DEFAULT_SESSION_IDLE_TIMEOUT_MS = 30 * 60 * 1000
-local MAX_PAGE_ID_LENGTH = 64
-local MAX_PAGE_TRAIL_LENGTH = 5
-local MAX_CUSTOM_STATE_KEYS = 16
-local MAX_CUSTOM_STATE_STRING_LENGTH = 64
-local MAX_CUSTOM_STATE_BYTES = 1024
-local PLAYER_PHASES = {
-    loading = true,
-    onboarding = true,
-    lobby = true,
-    gameplay = true,
-    settlement = true,
-    monetization = true,
-    paused = true,
+local CONST = {
+    DEFAULT_BASE_URL = "https://game-algo-sdk.dictapis.cn",
+    DEFAULT_FLUSH_INTERVAL_MS = 5000,
+    DEFAULT_FLUSH_TIMEOUT_MS = 15000,
+    MAX_HTTP_BATCH_SIZE = 100,
+    DEFAULT_MAX_QUEUE_SIZE = 500,
+    MAX_CRITICAL_QUEUE_RESERVE = 8,
+    MAX_AD_PRIORITY_BATCH_SIZE = 20,
+    DEFAULT_MAX_PENDING_FLUSH_CALLBACKS = 1000,
+    QUEUE_PERSIST_INTERVAL_MS = 5000,
+    QUEUE_PERSIST_EVENT_COUNT = 100,
+    CONFIG_FETCH_RETRY_BASE_MS = 1000,
+    CONFIG_FETCH_RETRY_MAX_MS = 30000,
+    CONFIG_FETCH_TIMEOUT_MS = 12000,
+    INIT_WATCHDOG_MS = 10000,
+    SESSION_CHECKPOINT_MIN_FOREGROUND_MS = 5000,
+    SESSION_CHECKPOINT_INTERVAL_MS = 15000,
+    SESSION_STATE_CHECKPOINT_THROTTLE_MS = 1500,
+    SESSION_CHECKPOINT_RETRY_BASE_MS = 2000,
+    SESSION_CHECKPOINT_RETRY_MAX_MS = 30000,
+    SESSION_HEARTBEAT_INITIAL_MS = 30000,
+    SESSION_HEARTBEAT_INTERVAL_MS = 120000,
+    DEFAULT_SESSION_IDLE_TIMEOUT_MS = 30 * 60 * 1000,
+    MAX_PAGE_ID_LENGTH = 64,
+    MAX_PAGE_TRAIL_LENGTH = 5,
+    MAX_CUSTOM_STATE_KEYS = 16,
+    MAX_CUSTOM_STATE_STRING_LENGTH = 64,
+    MAX_CUSTOM_STATE_BYTES = 1024,
+    PLAYER_PHASES = {
+        loading = true,
+        onboarding = true,
+        lobby = true,
+        gameplay = true,
+        settlement = true,
+        monetization = true,
+        paused = true,
+    },
+    TAPDB_CONTEXT_LINK_EVENT = "gamealgo_context_link",
+    TAPDB_CONTEXT_LINK_DISCOVERY_INTERVAL_MS = 500,
+    TAPDB_CONTEXT_LINK_DISCOVERY_WINDOW_MS = 10000,
 }
-local TAPDB_CONTEXT_LINK_EVENT = "gamealgo_context_link"
-local TAPDB_CONTEXT_LINK_DISCOVERY_INTERVAL_MS = 500
-local TAPDB_CONTEXT_LINK_DISCOVERY_WINDOW_MS = 10000
 local STANDARD_EVENT_TYPES = {
     _sdk_perf_environment=true, _sdk_perf_window=true, _sdk_perf_loading=true, _sdk_perf_fault=true,
     session_end = true, level_start = true, level_end = true,
@@ -112,7 +114,7 @@ local adFunnel_ = {
 }
 
 local state_ = {
-    baseUrl = DEFAULT_BASE_URL,
+    baseUrl = CONST.DEFAULT_BASE_URL,
     gameKey = nil,
     appVersion = nil,
     experimentIntegrationVersion = 0,
@@ -149,7 +151,7 @@ local state_ = {
     sessionHeartbeatEnabled = true,
     sessionHeartbeatEmitted = false,
     sessionHeartbeatLastForegroundMs = 0,
-    sessionIdleTimeoutMs = DEFAULT_SESSION_IDLE_TIMEOUT_MS,
+    sessionIdleTimeoutMs = CONST.DEFAULT_SESSION_IDLE_TIMEOUT_MS,
     sessionSnapshotSeq = 0,
     sessionSeq = 1,
     backgroundEnteredAtMs = nil,
@@ -196,11 +198,11 @@ local state_ = {
     pendingFlushCallbacks = {},
     pendingFlushAccepted = 0,
     pendingFlushRejected = 0,
-    maxBatchSize = MAX_HTTP_BATCH_SIZE,
-    maxQueueSize = DEFAULT_MAX_QUEUE_SIZE,
-    maxPendingFlushCallbacks = DEFAULT_MAX_PENDING_FLUSH_CALLBACKS,
-    flushIntervalMs = DEFAULT_FLUSH_INTERVAL_MS,
-    flushTimeoutMs = DEFAULT_FLUSH_TIMEOUT_MS,
+    maxBatchSize = CONST.MAX_HTTP_BATCH_SIZE,
+    maxQueueSize = CONST.DEFAULT_MAX_QUEUE_SIZE,
+    maxPendingFlushCallbacks = CONST.DEFAULT_MAX_PENDING_FLUSH_CALLBACKS,
+    flushIntervalMs = CONST.DEFAULT_FLUSH_INTERVAL_MS,
+    flushTimeoutMs = CONST.DEFAULT_FLUSH_TIMEOUT_MS,
     nextAutoFlushAtMs = nil,
     retryFlushAtMs = nil,
     clock = nil,
@@ -854,7 +856,7 @@ end
 local function tryTapDbContextLink()
     local properties = state_.tapDbContextLinkProperties
     if state_.tapDbContextLinkAttempted or properties == nil then return end
-    state_.tapDbContextLinkNextCheckAtMs = clockMs() + TAPDB_CONTEXT_LINK_DISCOVERY_INTERVAL_MS
+    state_.tapDbContextLinkNextCheckAtMs = clockMs() + CONST.TAPDB_CONTEXT_LINK_DISCOVERY_INTERVAL_MS
     local found, host, logEvent = pcall(function()
         -- Maker can expose sdk through the environment metatable.
         local value = sdk
@@ -867,7 +869,7 @@ local function tryTapDbContextLink()
     state_.tapDbContextLinkAttempted = true
     state_.tapDbContextLinkProperties = nil
     -- Keep the tested two-argument signature: older hosts reject callbacks.
-    local ok, accepted = pcall(logEvent, host, TAPDB_CONTEXT_LINK_EVENT, properties)
+    local ok, accepted = pcall(logEvent, host, CONST.TAPDB_CONTEXT_LINK_EVENT, properties)
     if not ok then
         log("TapDB context link failed: " .. tostring(accepted))
     elseif accepted == false then
@@ -891,7 +893,7 @@ local function reportTapDbContextLink(config, requestBody)
             gamealgo_is_debug = requestBody.isDebug == true,
         }
     end
-    state_.tapDbContextLinkDiscoveryUntilMs = clockMs() + TAPDB_CONTEXT_LINK_DISCOVERY_WINDOW_MS
+    state_.tapDbContextLinkDiscoveryUntilMs = clockMs() + CONST.TAPDB_CONTEXT_LINK_DISCOVERY_WINDOW_MS
     tryTapDbContextLink()
 end
 
@@ -1380,7 +1382,7 @@ local function queueAdmissionError(eventType, count, isHeartbeat)
     if count >= maximum then return "event queue is full (max=" .. tostring(maximum) .. ")" end
     -- Preserve a small exit slot even when ads fill the shared critical reserve.
     -- Tiny custom queues keep their existing capacity; default 500 reserves 8.
-    local reserve = math.min(MAX_CRITICAL_QUEUE_RESERVE, math.floor(maximum / 10))
+    local reserve = math.min(CONST.MAX_CRITICAL_QUEUE_RESERVE, math.floor(maximum / 10))
     local limit = maximum
     if eventType == "ad_view" and reserve > 0 then limit = maximum - 1
     elseif eventType ~= "session_end" then limit = maximum - reserve end
@@ -1511,13 +1513,13 @@ end
 
 local function scheduleEventQueuePersistence()
     local now = clockMs()
-    if not state_.queuePersistenceDirty and now - state_.lastQueuePersistAtMs >= QUEUE_PERSIST_INTERVAL_MS then
+    if not state_.queuePersistenceDirty and now - state_.lastQueuePersistAtMs >= CONST.QUEUE_PERSIST_INTERVAL_MS then
         state_.lastQueuePersistAtMs = now
     end
     state_.queuePersistenceDirty = true
     state_.queueEventsSincePersist = state_.queueEventsSincePersist + 1
-    if state_.queueEventsSincePersist >= QUEUE_PERSIST_EVENT_COUNT
-        or now - state_.lastQueuePersistAtMs >= QUEUE_PERSIST_INTERVAL_MS then
+    if state_.queueEventsSincePersist >= CONST.QUEUE_PERSIST_EVENT_COUNT
+        or now - state_.lastQueuePersistAtMs >= CONST.QUEUE_PERSIST_INTERVAL_MS then
         persistEventQueue()
     end
 end
@@ -1790,13 +1792,13 @@ local function normalizePageName(pageName)
     if type(pageName) ~= "string" then return nil end
     local trimmed = pageName:match("^%s*(.-)%s*$")
     if not trimmed or trimmed == "" then return nil end
-    return truncateUtf8(trimmed, MAX_PAGE_ID_LENGTH)
+    return truncateUtf8(trimmed, CONST.MAX_PAGE_ID_LENGTH)
 end
 
 local function normalizePlayerPhase(phase)
     if type(phase) ~= "string" then return nil end
     local trimmed = phase:match("^%s*(.-)%s*$")
-    if trimmed and PLAYER_PHASES[trimmed] then return trimmed end
+    if trimmed and CONST.PLAYER_PHASES[trimmed] then return trimmed end
     return nil
 end
 
@@ -1940,7 +1942,7 @@ local function sanitizeRestoredSessionState(raw)
                 trail[#trail + 1] = item
             end
         end
-        while #trail > MAX_PAGE_TRAIL_LENGTH do table.remove(trail, 1) end
+        while #trail > CONST.MAX_PAGE_TRAIL_LENGTH do table.remove(trail, 1) end
         if #trail > 0 then out.pageTrail = trail end
     end
     if out.previousPage == nil and out.pageTrail ~= nil and #out.pageTrail >= 2 then
@@ -1963,17 +1965,17 @@ local function sanitizeRestoredSessionState(raw)
         local custom = {}
         local keysCount = 0
         for k, v in pairs(raw.customState) do
-            if isValidCustomStateKey(k) and keysCount < MAX_CUSTOM_STATE_KEYS then
+            if isValidCustomStateKey(k) and keysCount < CONST.MAX_CUSTOM_STATE_KEYS then
                 local candidate
                 if type(v) == "string" then
-                    candidate = truncateUtf8(v, MAX_CUSTOM_STATE_STRING_LENGTH)
+                    candidate = truncateUtf8(v, CONST.MAX_CUSTOM_STATE_STRING_LENGTH)
                 elseif type(v) == "boolean" or isFiniteNumber(v) then
                     candidate = v
                 end
                 if candidate ~= nil then
                     custom[k] = candidate
                     local ok, encoded = pcall(cjson.encode, custom)
-                    if ok and type(encoded) == "string" and #encoded <= MAX_CUSTOM_STATE_BYTES then
+                    if ok and type(encoded) == "string" and #encoded <= CONST.MAX_CUSTOM_STATE_BYTES then
                         keysCount = keysCount + 1
                     else
                         custom[k] = nil
@@ -2019,7 +2021,7 @@ local function persistSessionCheckpoint(ended, options)
         end
     else
         local allowBeforeMin = options and options.allowBeforeMinDuration == true
-        if not allowBeforeMin and durationMs < SESSION_CHECKPOINT_MIN_FOREGROUND_MS then return false end
+        if not allowBeforeMin and durationMs < CONST.SESSION_CHECKPOINT_MIN_FOREGROUND_MS then return false end
         if state_.sessionHasEnd or state_.sessionAckedTerminalEnd then return false end
         if not allowBeforeMin and durationMs <= coveredMs then return false end
         if not state_.sessionCheckpointWritten then
@@ -2066,8 +2068,8 @@ local function persistSessionCheckpoint(ended, options)
     else
         state_.sessionCheckpointFailures = state_.sessionCheckpointFailures + 1
         local retryDelay = math.min(
-            SESSION_CHECKPOINT_RETRY_MAX_MS,
-            SESSION_CHECKPOINT_RETRY_BASE_MS * (2 ^ math.min(4, state_.sessionCheckpointFailures - 1))
+            CONST.SESSION_CHECKPOINT_RETRY_MAX_MS,
+            CONST.SESSION_CHECKPOINT_RETRY_BASE_MS * (2 ^ math.min(4, state_.sessionCheckpointFailures - 1))
         )
         state_.sessionCheckpointNextRetryAtMs = clockMs() + retryDelay
     end
@@ -2296,10 +2298,10 @@ local function updateSessionCheckpointAndHeartbeat()
         and state_.persistentStorageAvailable
         and state_.pendingRecoveryCheckpoint == nil
         and (state_.sessionStateLastCheckpointAtMs == 0
-            or clockMs() - state_.sessionStateLastCheckpointAtMs >= SESSION_STATE_CHECKPOINT_THROTTLE_MS) then
+            or clockMs() - state_.sessionStateLastCheckpointAtMs >= CONST.SESSION_STATE_CHECKPOINT_THROTTLE_MS) then
         persistSessionCheckpoint(false, { allowBeforeMinDuration = true })
     end
-    if durationMs < SESSION_CHECKPOINT_MIN_FOREGROUND_MS then return end
+    if durationMs < CONST.SESSION_CHECKPOINT_MIN_FOREGROUND_MS then return end
 
     if durationMs >= (state_.currencyNextScheduledFgMs or adFunnel_.economy.FIRST_THRESHOLD_MS) then
         state_.currencyNextScheduledFgMs = adFunnel_.economy.nextThresholdMs(durationMs)
@@ -2307,8 +2309,8 @@ local function updateSessionCheckpointAndHeartbeat()
     end
 
     if state_.sessionHeartbeatEnabled then
-        local heartbeatDue = (not state_.sessionHeartbeatEmitted and durationMs >= SESSION_HEARTBEAT_INITIAL_MS)
-            or (state_.sessionHeartbeatEmitted and durationMs - state_.sessionHeartbeatLastForegroundMs >= SESSION_HEARTBEAT_INTERVAL_MS)
+        local heartbeatDue = (not state_.sessionHeartbeatEmitted and durationMs >= CONST.SESSION_HEARTBEAT_INITIAL_MS)
+            or (state_.sessionHeartbeatEmitted and durationMs - state_.sessionHeartbeatLastForegroundMs >= CONST.SESSION_HEARTBEAT_INTERVAL_MS)
         if heartbeatDue then
             local tracked, _, event = enqueueTrack("session_end", mergeSessionStateIntoPayload({
                 reason = "heartbeat",
@@ -2331,7 +2333,7 @@ local function updateSessionCheckpointAndHeartbeat()
         and durationMs > state_.sessionCoveredDurationMs
         and (not state_.sessionCheckpointNextRetryAtMs or clockMs() >= state_.sessionCheckpointNextRetryAtMs)
         and (state_.sessionCheckpointForegroundMs == 0
-            or durationMs - state_.sessionCheckpointForegroundMs >= SESSION_CHECKPOINT_INTERVAL_MS) then
+            or durationMs - state_.sessionCheckpointForegroundMs >= CONST.SESSION_CHECKPOINT_INTERVAL_MS) then
         persistSessionCheckpoint(false)
     end
 end
@@ -2358,7 +2360,7 @@ local rotateSessionInternal
 local function handleLifecycleForeground()
     local enteredAt = state_.backgroundEnteredAtMs
     if enteredAt == nil then return end
-    local timeoutMs = state_.sessionIdleTimeoutMs or DEFAULT_SESSION_IDLE_TIMEOUT_MS
+    local timeoutMs = state_.sessionIdleTimeoutMs or CONST.DEFAULT_SESSION_IDLE_TIMEOUT_MS
     local elapsed = clockMs() - enteredAt
     if timeoutMs <= 0 or elapsed < timeoutMs then
         state_.backgroundEnteredAtMs = nil
@@ -2595,11 +2597,11 @@ function GameAlgo.Init(options)
         or integrationVersion % 1 ~= 0 then
         error("experimentIntegrationVersion must be a positive integer")
     end
-    local maxBatch = math.min(MAX_HTTP_BATCH_SIZE, math.max(1, math.floor(numericOption(options, "maxBatchSize", MAX_HTTP_BATCH_SIZE))))
-    local maxQueue = math.max(maxBatch, math.floor(numericOption(options, "maxQueueSize", DEFAULT_MAX_QUEUE_SIZE)))
-    local maxCallbacks = math.max(1, math.floor(numericOption(options, "maxPendingFlushCallbacks", DEFAULT_MAX_PENDING_FLUSH_CALLBACKS)))
-    local interval = math.max(0, numericOption(options, "flushIntervalMs", DEFAULT_FLUSH_INTERVAL_MS))
-    local timeout = math.max(1000, numericOption(options, "flushTimeoutMs", DEFAULT_FLUSH_TIMEOUT_MS))
+    local maxBatch = math.min(CONST.MAX_HTTP_BATCH_SIZE, math.max(1, math.floor(numericOption(options, "maxBatchSize", CONST.MAX_HTTP_BATCH_SIZE))))
+    local maxQueue = math.max(maxBatch, math.floor(numericOption(options, "maxQueueSize", CONST.DEFAULT_MAX_QUEUE_SIZE)))
+    local maxCallbacks = math.max(1, math.floor(numericOption(options, "maxPendingFlushCallbacks", CONST.DEFAULT_MAX_PENDING_FLUSH_CALLBACKS)))
+    local interval = math.max(0, numericOption(options, "flushIntervalMs", CONST.DEFAULT_FLUSH_INTERVAL_MS))
+    local timeout = math.max(1000, numericOption(options, "flushTimeoutMs", CONST.DEFAULT_FLUSH_TIMEOUT_MS))
     local transport = options.transport or HttpTransport
     if type(transport) ~= "table" or type(transport.Request) ~= "function" then error("transport.Request must be a function") end
     if options.device ~= nil and type(options.device) ~= "table" then error("device must be a table") end
@@ -2681,7 +2683,7 @@ function GameAlgo.Init(options)
     if state_.storage and state_.storage ~= storage then
         state_.storage:Shutdown()
     end
-    state_.baseUrl = options.baseUrl or DEFAULT_BASE_URL
+    state_.baseUrl = options.baseUrl or CONST.DEFAULT_BASE_URL
     state_.gameKey = options.gameKey
     state_.appVersion = options.appVersion
     state_.experimentIntegrationVersion = integrationVersion
@@ -2721,7 +2723,7 @@ function GameAlgo.Init(options)
     state_.sessionHeartbeatEnabled = options.autoSessionHeartbeat ~= false
     state_.sessionHeartbeatEmitted = false
     local idleTimeout = tonumber(options.sessionIdleTimeoutMs)
-    state_.sessionIdleTimeoutMs = (idleTimeout and idleTimeout > 0) and math.floor(idleTimeout) or DEFAULT_SESSION_IDLE_TIMEOUT_MS
+    state_.sessionIdleTimeoutMs = (idleTimeout and idleTimeout > 0) and math.floor(idleTimeout) or CONST.DEFAULT_SESSION_IDLE_TIMEOUT_MS
     state_.sessionSnapshotSeq = 0
     state_.sessionSeq = 1
     state_.backgroundEnteredAtMs = nil
@@ -2827,7 +2829,7 @@ function GameAlgo.Init(options)
     state_.persistentStorageAvailable = storage:Diagnostics().persistentStorageAvailable == true
     local initGeneration = state_.lifecycleGeneration
     if state_.fetchConfigRequested and state_.scheduler and type(state_.scheduler.Schedule) == "function" then
-        state_.initWatchdogHandle = state_.scheduler:Schedule(INIT_WATCHDOG_MS, function()
+        state_.initWatchdogHandle = state_.scheduler:Schedule(CONST.INIT_WATCHDOG_MS, function()
             if initGeneration == state_.lifecycleGeneration then reportInitTimeout() end
         end)
     end
@@ -2959,8 +2961,8 @@ performConfigFetchAttempt = function()
     local settled = false
 
     local function scheduleRetry(error)
-        local delayMs = math.min(CONFIG_FETCH_RETRY_MAX_MS,
-            CONFIG_FETCH_RETRY_BASE_MS * (2 ^ math.min(attempt - 1, 5)))
+        local delayMs = math.min(CONST.CONFIG_FETCH_RETRY_MAX_MS,
+            CONST.CONFIG_FETCH_RETRY_BASE_MS * (2 ^ math.min(attempt - 1, 5)))
         local handle = scheduler ~= nil and type(scheduler.Schedule) == "function"
             and scheduler:Schedule(delayMs, function()
                 if generation ~= state_.lifecycleGeneration or not state_.configFetchInFlight then return end
@@ -3109,13 +3111,13 @@ performConfigFetchAttempt = function()
     if not settled and generation == state_.lifecycleGeneration and state_.configFetchInFlight then
         state_.configFetchRequestHandle = requestHandle
         if scheduler and type(scheduler.Schedule) == "function" then
-            requestTimeoutHandle = scheduler:Schedule(CONFIG_FETCH_TIMEOUT_MS, function()
+            requestTimeoutHandle = scheduler:Schedule(CONST.CONFIG_FETCH_TIMEOUT_MS, function()
                 if settled or generation ~= state_.lifecycleGeneration or not state_.configFetchInFlight then return end
                 settled = true
                 state_.configFetchRequestHandle = nil
                 state_.configFetchTimeoutHandle = nil
                 cancelTransportRequest(state_.transport, requestHandle)
-                completeAttempt("config request timed out after " .. tostring(CONFIG_FETCH_TIMEOUT_MS) .. "ms", nil, {
+                completeAttempt("config request timed out after " .. tostring(CONST.CONFIG_FETCH_TIMEOUT_MS) .. "ms", nil, {
                     status = 0,
                 })
             end)
@@ -3999,7 +4001,7 @@ local function markSessionStateDirty()
     if not state_.contextId or state_.contextId == "" or state_.pendingRecoveryCheckpoint ~= nil then return end
     local now = clockMs()
     if state_.sessionStateLastCheckpointAtMs == 0
-        or now - state_.sessionStateLastCheckpointAtMs >= SESSION_STATE_CHECKPOINT_THROTTLE_MS then
+        or now - state_.sessionStateLastCheckpointAtMs >= CONST.SESSION_STATE_CHECKPOINT_THROTTLE_MS then
         persistSessionCheckpoint(false, { allowBeforeMinDuration = true })
     end
 end
@@ -4034,7 +4036,7 @@ function GameAlgo.SetPage(pageName, options)
         state_.pageEnteredForegroundMs = GameAlgo.GetForegroundTimeMs()
         if state_.pageTrail[#state_.pageTrail] ~= normalizedPage then
             state_.pageTrail[#state_.pageTrail + 1] = normalizedPage
-            while #state_.pageTrail > MAX_PAGE_TRAIL_LENGTH do
+            while #state_.pageTrail > CONST.MAX_PAGE_TRAIL_LENGTH do
                 table.remove(state_.pageTrail, 1)
             end
         end
@@ -4098,7 +4100,7 @@ function GameAlgo.SetSessionState(patch)
             else
                 local normalized
                 if type(v) == "string" then
-                    normalized = truncateUtf8(v, MAX_CUSTOM_STATE_STRING_LENGTH)
+                    normalized = truncateUtf8(v, CONST.MAX_CUSTOM_STATE_STRING_LENGTH)
                 elseif type(v) == "boolean" or isFiniteNumber(v) then
                     normalized = v
                 else
@@ -4107,13 +4109,13 @@ function GameAlgo.SetSessionState(patch)
 
                 if normalized ~= nil then
                     local exists = state_.customState[k] ~= nil
-                    if not exists and countTableKeys(state_.customState) >= MAX_CUSTOM_STATE_KEYS then
+                    if not exists and countTableKeys(state_.customState) >= CONST.MAX_CUSTOM_STATE_KEYS then
                         log("SetSessionState ignored key " .. tostring(k) .. ": max keys exceeded")
                     elseif not exists or state_.customState[k] ~= normalized then
                         local previous = state_.customState[k]
                         state_.customState[k] = normalized
                         local ok, encoded = pcall(cjson.encode, state_.customState)
-                        if not ok or type(encoded) ~= "string" or #encoded > MAX_CUSTOM_STATE_BYTES then
+                        if not ok or type(encoded) ~= "string" or #encoded > CONST.MAX_CUSTOM_STATE_BYTES then
                             state_.customState[k] = previous
                             log("SetSessionState ignored key " .. tostring(k) .. ": customState byte limit exceeded")
                         else
@@ -4384,7 +4386,7 @@ sendAdBatch = function()
             and not state_.directCompleted[directEventKey(event)] then
             table.insert(batch, event)
             ids[event.eventId] = true
-            if #batch >= math.min(MAX_AD_PRIORITY_BATCH_SIZE, state_.maxBatchSize) then break end
+            if #batch >= math.min(CONST.MAX_AD_PRIORITY_BATCH_SIZE, state_.maxBatchSize) then break end
         end
     end
     if #batch == 0 then return end
@@ -4573,7 +4575,7 @@ function GameAlgo.Update()
     end
     updateSessionCheckpointAndHeartbeat()
     if state_.queuePersistenceDirty
-        and currentTime - state_.lastQueuePersistAtMs >= QUEUE_PERSIST_INTERVAL_MS then
+        and currentTime - state_.lastQueuePersistAtMs >= CONST.QUEUE_PERSIST_INTERVAL_MS then
         persistEventQueue()
         flushAutomaticStorage()
     end
