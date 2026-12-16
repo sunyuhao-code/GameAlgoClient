@@ -103,6 +103,7 @@ local adFunnel_ = {
         MAX_PERSISTED_CURRENCIES = 64,
         MAX_CURRENCY_KEY_LENGTH = 64,
         BACKGROUND_COOLDOWN_MS = 30000,
+        REWARD_AD_IN_FLIGHT_CEILING_MS = 300000,
         FIRST_THRESHOLD_MS = 60000,
         SECOND_THRESHOLD_MS = 180000,
         THIRD_THRESHOLD_MS = 300000,
@@ -257,6 +258,7 @@ local state_ = {
     currencySessionFlushCount = 0,
     currencyLastBackgroundFlushAtMs = nil,
     rewardAdInFlightCount = 0,
+    rewardAdInFlightSinceMs = nil,
     pendingTracks = {},
     consecutiveFlushFailures = 0,
     queuePersistenceDirty = false,
@@ -1580,7 +1582,7 @@ local function enqueueTrack(eventType, payload, timestamp, createdLocalAt, sessi
     local targetOwner = owner or state_.sessionAttribution
     local admissionError = queueAdmissionError(eventType, outstandingEventCount(), isHeartbeat)
     if admissionError and eventType == "session_end" and not isHeartbeat and allowEvictHeartbeat
-        and evictableHeartbeatCount(targetOwner.sessionId) > 0 then
+        and targetOwner and evictableHeartbeatCount(targetOwner.sessionId) > 0 then
         dropQueuedHeartbeats(targetOwner.sessionId)
         admissionError = queueAdmissionError(eventType, outstandingEventCount(), false)
     end
@@ -1616,9 +1618,16 @@ function adFunnel_.economy.flushBucketsToQueue(reason, force)
     local buckets = state_.currencyWindowBuckets
     if type(buckets) ~= "table" or next(buckets) == nil then return 0 end
     if reason == "background" and force ~= true then
-        if (state_.rewardAdInFlightCount or 0) > 0 then return 0 end
+        local now = clockMs()
+        if (state_.rewardAdInFlightCount or 0) > 0 then
+            local sinceMs = state_.rewardAdInFlightSinceMs
+            if sinceMs == nil or now < sinceMs or (now - sinceMs) < adFunnel_.economy.REWARD_AD_IN_FLIGHT_CEILING_MS then
+                return 0
+            end
+            state_.rewardAdInFlightCount = 0
+            state_.rewardAdInFlightSinceMs = nil
+        end
         if (state_.currencySessionFlushCount or 0) > 0 and state_.currencyLastBackgroundFlushAtMs ~= nil then
-            local now = clockMs()
             if now >= state_.currencyLastBackgroundFlushAtMs
                 and (now - state_.currencyLastBackgroundFlushAtMs) < adFunnel_.economy.BACKGROUND_COOLDOWN_MS then
                 return 0
@@ -1631,12 +1640,15 @@ function adFunnel_.economy.flushBucketsToQueue(reason, force)
             table.insert(entries, bucket)
         end
     end
-    state_.currencyWindowBuckets = {}
-    if #entries == 0 then return 0 end
+    if #entries == 0 then
+        state_.currencyWindowBuckets = {}
+        return 0
+    end
     table.sort(entries, function(a, b) return (a.order or 0) < (b.order or 0) end)
 
     local totalFgMs = math.max(0, math.floor((state_.foregroundTimeMs or 0) + 0.5))
     local emitted = 0
+    local remainingBuckets = {}
     for _, bucket in ipairs(entries) do
         local totals = state_.currencyLifetimeTotals[bucket.currency]
         local payload = {
@@ -1656,9 +1668,9 @@ function adFunnel_.economy.flushBucketsToQueue(reason, force)
             payload.balanceBefore = (bucket.balanceBefore or 0.0) + 0.0
             payload.balanceAfter = (bucket.balanceAfter or 0.0) + 0.0
         end
+        local accepted = false
         if state_.storageReady then
-            local tracked = enqueueTrack("currency_summary", payload)
-            if tracked then emitted = emitted + 1 end
+            accepted = enqueueTrack("currency_summary", payload) == true
         else
             if not queueAdmissionError("currency_summary", #state_.pendingTracks) then
                 table.insert(state_.pendingTracks, {
@@ -1669,10 +1681,16 @@ function adFunnel_.economy.flushBucketsToQueue(reason, force)
                     occurredAtMs = clockMs(),
                     sessionId = state_.sessionId,
                 })
-                emitted = emitted + 1
+                accepted = true
             end
         end
+        if accepted then
+            emitted = emitted + 1
+        else
+            remainingBuckets[bucket.currency] = bucket
+        end
     end
+    state_.currencyWindowBuckets = remainingBuckets
     if emitted > 0 then
         state_.currencySessionFlushCount = (state_.currencySessionFlushCount or 0) + 1
         if reason == "background" then
@@ -2350,7 +2368,10 @@ local function handleLifecycleForeground()
     if not state_.storageReady then return end
     state_.backgroundEnteredAtMs = nil
     state_.backgroundWillSnapshotPending = false
-    rotateSessionInternal(nil, nil, state_.sessionHasBackgroundSnapshot == true)
+    local rotated, rotateErr = rotateSessionInternal(nil, nil, state_.sessionHasBackgroundSnapshot == true)
+    if not rotated then
+        log("idle session rotation failed: " .. tostring(rotateErr))
+    end
 end
 
 local function handleLifecycleSessionEnd(eventName, reason)
@@ -2408,7 +2429,7 @@ local function handleLifecycleSessionEnd(eventName, reason)
         persistEventQueue()
     end
     pcall(adFunnel_.economy.flushBucketsToQueue, "background", false)
-    adFunnel_.flushPendingOffers(true)
+    pcall(adFunnel_.flushPendingOffers, true)
     persistEventQueue()
     flushAutomaticStorage()
     GameAlgo.Flush(nil)
@@ -2747,6 +2768,7 @@ function GameAlgo.Init(options)
     state_.currencyLifetimeTotals = {}
     state_.currencyTotalsDirty = false
     state_.rewardAdInFlightCount = 0
+    state_.rewardAdInFlightSinceMs = nil
     state_.consecutiveFlushFailures = 0
     state_.queuePersistenceDirty = false
     state_.milestoneMarkersDirty = false
@@ -3761,6 +3783,9 @@ function GameAlgo.ShowRewardVideoAd(adPlacementId, callback, payload, extra)
         if adFlightReleased then return end
         adFlightReleased = true
         state_.rewardAdInFlightCount = math.max(0, (state_.rewardAdInFlightCount or 0) - 1)
+        if state_.rewardAdInFlightCount == 0 then
+            state_.rewardAdInFlightSinceMs = nil
+        end
     end
     local firstResult
     local requestedAt, resultAt
@@ -3803,6 +3828,7 @@ function GameAlgo.ShowRewardVideoAd(adPlacementId, callback, payload, extra)
 
     local hostUnavailable = false
     state_.rewardAdInFlightCount = (state_.rewardAdInFlightCount or 0) + 1
+    state_.rewardAdInFlightSinceMs = clockMs()
     local ok, value, returnErr = pcall(function()
         local host = sdk -- Maker globals may be exposed through a metatable.
         if not host or type(host.ShowRewardVideoAd) ~= "function" then
@@ -4640,7 +4666,7 @@ rotateSessionInternal = function(sessionId, callback, skipEndIfSnapshot)
         return nil, "storage not ready"
     end
     local endedAt = clockMs()
-    adFunnel_.flushPendingOffers(true)
+    pcall(adFunnel_.flushPendingOffers, true)
     local previousDurationMs = GameAlgo.GetForegroundTimeMs() - state_.sessionForegroundStartMs
     local skipEnd = skipEndIfSnapshot == true and state_.sessionHasBackgroundSnapshot == true
     if not state_.sessionHasEnd and not skipEnd then
@@ -4673,6 +4699,8 @@ rotateSessionInternal = function(sessionId, callback, skipEndIfSnapshot)
     end
     pcall(adFunnel_.economy.flushBucketsToQueue, "new_session", true)
     adFunnel_.economy.resetSessionState()
+    state_.rewardAdInFlightCount = 0
+    state_.rewardAdInFlightSinceMs = nil
     state_.ordinaryEventCounts["pending:" .. tostring(previousSessionId)] = nil
     state_.adOfferLastSeenAtMs = {}
     state_.sessionId = nextSessionId

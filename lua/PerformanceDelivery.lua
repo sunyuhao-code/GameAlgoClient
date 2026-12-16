@@ -4,14 +4,38 @@ Delivery.__index = Delivery
 
 local locks = {}
 
+local function formatUtcDay(wholeSec)
+    if type(os) == "table" and type(os.date) == "function" then
+        return os.date("!%Y-%m-%d", wholeSec)
+    end
+    local days = math.floor(wholeSec / 86400)
+    local z = days + 719468
+    local era = math.floor(z / 146097)
+    local doe = z - era * 146097
+    local yoe = math.floor((doe - math.floor(doe / 1460) + math.floor(doe / 36524) - math.floor(doe / 146096)) / 365)
+    local y = yoe + era * 400
+    local doy = doe - (365 * yoe + math.floor(yoe / 4) - math.floor(yoe / 100))
+    local mp = math.floor((5 * doy + 2) / 153)
+    local d = doy - math.floor((153 * mp + 2) / 5) + 1
+    local m = mp < 10 and (mp + 3) or (mp - 9)
+    if m <= 2 then y = y + 1 end
+    return string.format("%04d-%02d-%02d", y, m, d)
+end
+
 -- storage.transaction(key, update) must atomically persist the returned JSON and return true on commit.
 -- A failed commit must throw or return false; never acknowledge before durable storage.
 -- The existing SDK tracker (injected below) remains the sole network sender.
 function Delivery.new(options)
+    assert(type(options) == "table", "Delivery.new requires an options table")
     assert(type(options.scope) == "string" and #options.scope > 0 and #options.scope <= 256, "stable game/user scope required")
     assert(type(options.sessionId) == "string" and #options.sessionId > 0, "session required")
     assert(type(options.track) == "function" and type(options.isCurrentIdentity) == "function", "public tracker and identity callback required")
     assert(type(options.storage) == "table" and type(options.storage.transaction) == "function", "atomic persistent budget store required")
+    if options.now ~= nil then
+        assert(type(options.now) == "function", "Delivery now must be a function")
+    else
+        assert(type(os) == "table" and type(os.time) == "function", "Delivery requires now() when os.time is unavailable")
+    end
     return setmetatable({
         o = options,
         queue = {},
@@ -58,7 +82,7 @@ end
 
 function Delivery:reserve(event)
     local now = self.o.now and self.o.now() or os.time() * 1000
-    local day = os.date("!%Y-%m-%d", math.floor(now / 1000))
+    local day = formatUtcDay(math.floor(now / 1000))
     local allowed = false
     local committed = self.o.storage.transaction("gamepropel-perf-v1:" .. self.o.scope, function(raw)
         local state = raw and json.decode(raw) or emptyBudget(day)

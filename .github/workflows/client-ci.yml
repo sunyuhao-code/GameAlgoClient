@@ -106,5 +106,8 @@ jobs:
       - run: lua lua/tests/MakerAutoStorageFirstRunTest.lua
       - run: lua lua/tests/GameAlgoConfigTest.lua
       - run: lua lua/tests/GameAlgoScriptRuntimeTest.lua
+      - run: lua lua/tests/GameAlgoSessionStateTest.lua
+      - run: lua lua/tests/GameAlgoCurrencyTest.lua
+      - run: lua lua/tests/GameAlgoPerformanceTest.lua
       - name: Performance contracts (Swift and Lua)
         run: npm run check:performance:native -- swift lua

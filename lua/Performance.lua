@@ -42,18 +42,56 @@ function Performance.hash(value)
     end
     return h
 end
+local function formatUtcIso(wholeSec, millis)
+    if type(os) == "table" and type(os.date) == "function" then
+        return os.date("!%Y-%m-%dT%H:%M:%S", wholeSec) .. string.format(".%03dZ", millis)
+    end
+    local days = math.floor(wholeSec / 86400)
+    local secOfDay = wholeSec - days * 86400
+    local hour = math.floor(secOfDay / 3600)
+    local minute = math.floor((secOfDay % 3600) / 60)
+    local second = secOfDay % 60
+    local z = days + 719468
+    local era = math.floor(z / 146097)
+    local doe = z - era * 146097
+    local yoe = math.floor((doe - math.floor(doe / 1460) + math.floor(doe / 36524) - math.floor(doe / 146096)) / 365)
+    local y = yoe + era * 400
+    local doy = doe - (365 * yoe + math.floor(yoe / 4) - math.floor(yoe / 100))
+    local mp = math.floor((5 * doy + 2) / 153)
+    local d = doy - math.floor((153 * mp + 2) / 5) + 1
+    local m = mp < 10 and (mp + 3) or (mp - 9)
+    if m <= 2 then y = y + 1 end
+    return string.format("%04d-%02d-%02dT%02d:%02d:%02d.%03dZ", y, m, d, hour, minute, second, millis)
+end
+local function resolveWallNowMs(o)
+    if type(o.wallNow) == "function" then return o.wallNow() end
+    assert(type(os) == "table" and type(os.time) == "function", "Performance requires wallNow() when os.time is unavailable")
+    return os.time() * 1000
+end
 local function scrub(value, size)
     local clean = text(value, 4096):gsub("[hH][tT][tT][pP][sS]?://[^%s)]+", function(url) return (url:gsub("[?#].*", "")) end)
-    clean = clean:gsub("[gG][aA]_[lL][iI][vV][eE]_[%w_-]+", "[redacted]"):gsub("[gG][aA]_[aA][dD][mM][iI][nN]_[%w_-]+", "[redacted]")
+    clean = clean
+        :gsub("[gG][aA]_[lL][iI][vV][eE]_[%w_-]+", "[redacted]")
+        :gsub("[gG][aA]_[tT][eE][sS][tT]_[%w_-]+", "[redacted]")
+        :gsub("[gG][aA]_[aA][dD][mM][iI][nN]_[%w_-]+", "[redacted]")
+        :gsub("[gG][aA]_[oO][rR][gG]_[%w_-]+", "[redacted]")
+        :gsub("[gG][aA]_[sS][eE][tT][uU][pP]_[%w_-]+", "[redacted]")
+        :gsub("[gG][aA]_[gG][aA][mM][eE]_[%w_-]+", "[redacted]")
     return text(clean:gsub("[bB][eE][aA][rR][eE][rR]%s+[^%s,;]+", "Bearer [redacted]"), size)
 end
 local function bounded(n, fallback, low, high) return finite(n) and math.max(low, math.min(high, n)) or fallback end
 local function required(s) assert(type(s) == "string" and #s > 0 and #s <= 128, "Performance IDs must contain 1–128 bytes"); return s end
 
 function Performance.new(input)
+    assert(type(input) == "table", "Performance.new requires an options table")
     local o = {}; for key, value in pairs(input) do o[key] = value end
     o.sessionId, o.monitoringId, o.buildId = required(o.sessionId), required(o.monitoringId), required(o.buildId)
     assert(type(o.now) == "function", "Performance requires now() in monotonic milliseconds; do not use os.clock CPU time")
+    if o.wallNow ~= nil then
+        assert(type(o.wallNow) == "function", "Performance wallNow must be a function")
+    else
+        assert(type(os) == "table" and type(os.time) == "function", "Performance requires wallNow() when os.time is unavailable")
+    end
     o.sampleRate = o.sampleRate == nil and 0.1 or bounded(o.sampleRate, 0, 0, 1)
     o.faultSampleRate = o.faultSampleRate == nil and 1 or bounded(o.faultSampleRate,0,0,1)
     o.targetFps = bounded(o.targetFps, 0, 0, 1000)
@@ -135,7 +173,7 @@ function Monitor:reportError(name, message, stack)
 end
 function Monitor:_emitFault(f)
     if f.pending == 0 then return end
-    local minute=math.floor((self.o.wallNow and self.o.wallNow() or os.time()*1000)/60000)
+    local minute = math.floor(resolveWallNowMs(self.o) / 60000)
     if minute~=self.faultMinute then self.faultMinute=minute;self.minuteFaults=0 end
     if self.minuteFaults>=3 then return end
     if self.faultEvents >= self.o.maxFaults then self.suppressed=self.suppressed+f.pending; f.pending=0; return end
@@ -191,10 +229,10 @@ function Monitor:_emit(kind,p)
     for k,v in pairs(p) do extra[k]=v end;p=extra
     p.schema_version=1; p.policy_version=text(self.o.policyVersion or "local-v2",64); p.monitoring_id=self.o.monitoringId; p.sequence=self.sequence
     p.build_id=self.o.buildId; p.sample_rate=kind=="_sdk_perf_fault" and self.o.faultSampleRate or self.o.sampleRate;p.fault_sample_rate=self.o.faultSampleRate;p.uptime_seconds=math.max(0,math.floor((self.o.now()-self.startedAt)/1000)); p.frame_source=self.frameSource; p.scene=self.scene; p.target_fps=self.o.targetFps > 0 and self.o.targetFps or json.null
-    local wallMs = self.o.wallNow and self.o.wallNow() or os.time() * 1000
+    local wallMs = resolveWallNowMs(self.o)
     local wholeSec = math.floor(wallMs / 1000)
     local millis = math.floor(wallMs - wholeSec * 1000)
-    local occurredAt = os.date("!%Y-%m-%dT%H:%M:%S", wholeSec) .. string.format(".%03dZ", millis)
+    local occurredAt = formatUtcIso(wholeSec, millis)
     local event = { id = self.o.monitoringId .. ":" .. self.sequence, type = kind, sessionId = self.o.sessionId, occurredAt = occurredAt, payload = p }
     local ok, encoded = pcall(json.encode, event)
     local protected = {

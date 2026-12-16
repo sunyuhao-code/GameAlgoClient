@@ -1,6 +1,8 @@
 # GameGrowth TapTap Maker / 小游戏 Lua SDK
 
-当前仓库源码版本：`2.6.0-lua`。新增可选性能监控模块（`Performance.lua`、`PerformanceDelivery.lua`、`PerformanceBudgetStore.lua`，复用既有事件上报通道并按单用户持久化日上限控量）与广告 `loadTimeoutMs` / 播放锁自愈；延续广告漏斗标准事件（`2.5.0-lua`+：`TrackAdOffer` 内置 1s 防抖与 120s 独立聚合窗口、`ShowRewardVideoAd` 自动上报 `ad_fail` 与 `ad_view.rewarded`）、会话增强（`2.4.0-lua`+：30 分钟空闲自动轮换与 `snapshotSeq` / `sessionSeq` / `previousPage`）、标准化会话状态与退出页面上报接口（`2.3.0-lua`+：`SetPage` / `SetSessionState` / `ClearSessionState`）及 `2.2.0-lua`+ `experimentIntegrationVersion` 为必填正整数（`>= 1`）的规范。
+当前仓库源码版本：`2.6.0-lua`。新增经济监控窗口聚合接口（`TrackCurrency` / `currency_summary`，前台阶梯定时 + 生命周期聚合）与可选性能监控模块（`Performance.lua`、`PerformanceDelivery.lua`、`PerformanceBudgetStore.lua`，复用既有事件上报通道并按单用户持久化日上限控量）；延续广告漏斗标准事件（`2.5.0-lua`+：`TrackAdOffer` 内置 1s 防抖与 120s 独立聚合窗口、`ShowRewardVideoAd` 重复回调防护与自动上报 `ad_fail` / `ad_view.rewarded`）、广告位容错上报（`2.4.2-lua`+）、会话增强（`2.4.0-lua`+：30 分钟空闲自动轮换与 `snapshotSeq` / `sessionSeq` / `previousPage`）、标准化会话状态与退出页面上报接口（`2.3.0-lua`+：`SetPage` / `SetSessionState` / `ClearSessionState`）及 `2.2.0-lua`+ `experimentIntegrationVersion` 为必填正整数（`>= 1`）的规范。
+
+> **行为变更提示（`2.4.2-lua`+）：** `TrackAdPlacement` 与 `ShowRewardVideoAd` 在传入非法或未登记格式的 `adPlacementId` 时，不再直接返回 `false` 阻断展示或上报，而是照常执行并携带兜底诊断字段（`adPlacementUnregistered = true`、`invalidAdPlacementId`、`placement = "未登记广告位"`），由服务端保留归因并提示修复；依赖返回值拦截非法广告位 ID 的调用方请改为在接入校验阶段核对。
 
 > **Maker 内置版边界提醒：** 当前 TapTap Maker 线上内置的 `urhox-libs 1.0.115` 对应 **`2.2.0-lua`**，**暂未包含**上述 `2.3.0-lua`+ 新增接口与能力（`SetPage` / `SetSessionState` / `ClearSessionState`、`snapshotSeq` / `sessionSeq` / `previousPage`、`TrackAdOffer`、自动 `ad_fail` / `ad_view.rewarded`、`Performance.lua` 等）。使用 `require("urhox-libs.GameAlgo")` 时请先确认实际版本与导出函数，缺失的新接口直接跳过（严禁降级手调 `TrackEvent("ad_offer")` / `Track("ad_offer")` 或自造 `ad_fail`），或直接以 [Maker 内置 SDK 指南](https://game-algo-admin.dictapis.cn/dashboard/docs/index.html?topic=maker-builtin-sdk) 为准。
 
@@ -434,5 +436,8 @@ local client = httpManager:Create()
 
 ## Optional performance monitoring
 
-The independent performance module is disabled by default and starts only when
-explicitly created. See [integration and lifecycle instructions](../performance/INTEGRATION.md).
+The independent performance modules (`Performance.lua`, `PerformanceDelivery.lua`, `PerformanceBudgetStore.lua`) are disabled by default and start only when explicitly created.
+
+- **Data scope & redaction:** `_sdk_perf_fault` may include `error_name` (≤ 80B), `error_message` (≤ 300B), `error_stack` (≤ 1200B), and up to 8 `breadcrumbs` (≤ 64B each). Built-in scrubbing strips URL query/fragment strings, `Bearer` tokens, and GameGrowth API keys (`ga_live_*`, `ga_test_*`, `ga_admin_*`, `ga_org_*`, `ga_setup_*`, `ga_game_*`); avoid placing player PII into custom error messages, breadcrumbs, or snapshot/context providers.
+- **Sandboxed Lua hosts:** Pass `wallNow` (and `now` on `PerformanceDelivery`) if the host removes Lua's `os` library.
+- Full cross-SDK lifecycle guide lives in `performance/INTEGRATION.md` in the upstream `GameAlgoClient` repository.
