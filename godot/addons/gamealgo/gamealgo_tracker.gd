@@ -12,6 +12,7 @@ const DEFAULT_FLUSH_TIMEOUT_MS := 10000
 const STANDARD_EVENT_TYPES := [
 	"_sdk_perf_environment", "_sdk_perf_window", "_sdk_perf_loading", "_sdk_perf_fault",
 	"session_end", "level_start", "level_end", "ad_view", "ad_offer", "ad_fail", "purchase", "milestone",
+	"currency_summary",
 ]
 
 ## Per-context custom-event quota, matching the other SDKs.

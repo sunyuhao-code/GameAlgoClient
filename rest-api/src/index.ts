@@ -14,6 +14,8 @@ export type {
   ConfigResponse,
   ContextIdentifierResponse,
   ContextIdentifierType,
+  CurrencySource,
+  CurrencySummaryPayload,
   EventBatchResponse,
   ExperimentAssignment,
   FetchConfigOptions,

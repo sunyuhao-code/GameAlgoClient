@@ -391,6 +391,10 @@ export class RewardVideoManager {
   }
 
 
+  isAdInFlight(): boolean {
+    return this.rewardVideoCleanups.size > 0;
+  }
+
   close(): void {
     if (this.closed) return;
     this.closed = true;

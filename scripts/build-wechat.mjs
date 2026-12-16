@@ -12,8 +12,13 @@ for (const entry of ["index", "performance", "performance-delivery"]) await buil
   logLevel: "warn",
   build: {
     outDir: resolve(root, "wechat/dist"), emptyOutDir: entry === "index", target: "es2019", sourcemap: true,
-    lib: { entry: resolve(root, `wechat/src/${entry}.ts`), formats: ["es", "cjs"], fileName: (format) => format === "cjs" ? `commonjs/${entry}.js` : `${entry}.js` },
-    rollupOptions: { output: { exports: "named" } },
+    lib: { entry: resolve(root, `wechat/src/${entry}.ts`) },
+    rollupOptions: {
+      output: [
+        { format: "es", entryFileNames: `${entry}.js`, exports: "named" },
+        { format: "cjs", entryFileNames: `commonjs/${entry}.js`, exports: "named", intro: "(function(){", outro: "})();" },
+      ],
+    },
   },
 });
 execFileSync(process.execPath, [resolve(root, "node_modules/typescript/bin/tsc"), "-p", resolve(root, "wechat/tsconfig.json")], { stdio: "inherit" });

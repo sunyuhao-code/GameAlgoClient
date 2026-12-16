@@ -118,6 +118,24 @@ export type GameAlgoSetPageOptions = {
 export type GameAlgoSessionStateValue = string | number | boolean;
 export type GameAlgoSessionStatePatch = Record<string, GameAlgoSessionStateValue | null | undefined>;
 
+export type CurrencySource = "gameplay" | "ad" | "iap";
+
+export type CurrencySummaryPayload = {
+  currency: string;
+  windowDurationMs: number;
+  foregroundTimeMs: number;
+  sourceTotal: number;
+  sourceAd: number;
+  sourceIap: number;
+  sinkTotal: number;
+  txCount: number;
+  cumulativeSource: number;
+  cumulativeSourceAd: number;
+  cumulativeSpent: number;
+  balanceBefore?: number;
+  balanceAfter?: number;
+};
+
 export type GameAlgoSessionCounters = {
   levelsStarted: number;
   levelsCompleted: number;
