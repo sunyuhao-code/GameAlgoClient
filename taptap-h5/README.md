@@ -702,3 +702,31 @@ Performance monitoring is available through the explicit
 `@gamepropel/sdk-taptap-h5/performance` subpath and is disabled by default.
 See [PERFORMANCE.md](./PERFORMANCE.md) for local validation, game-loop integration,
 sink semantics and the current experimental scope.
+
+## Leaderboards (Pro / Enterprise)
+
+Submit and query multi-period server-hosted leaderboards (`all_time`, `daily`, `weekly`, `monthly`, `season`) without operating your own backend:
+
+```ts
+// Submit once; the server atomically updates all enabled periods on this boardKey.
+// For `best` boards, unchanged/lower scores within the same period are deduplicated locally.
+const submitted = await gameAlgo.submitScore("endless_score", 3200, {
+  displayName: "PlayerA",
+  metadata: { stage: 15 },
+  returnPeriod: "weekly",
+});
+
+// Fetch Top N + real-time `me` + optional neighbors around the player.
+const board = await gameAlgo.getLeaderboard("endless_score", {
+  period: "weekly",
+  periodKey: "current", // or "previous" for last period's results
+  limit: 50,
+  aroundMe: 3,
+});
+
+// Lightweight self-rank lookup (e.g. previous-period reward settlement on launch).
+const myLastWeek = await gameAlgo.getMyRank("endless_score", {
+  period: "weekly",
+  periodKey: "previous",
+});
+```

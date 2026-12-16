@@ -28,6 +28,14 @@ import type {
   GameAlgoUserIdentity,
   GameEvent,
   JsonValue,
+  LeaderboardMyRankOptions,
+  LeaderboardMyRankResponse,
+  LeaderboardQueryOptions,
+  LeaderboardResponse,
+  LeaderboardSortOrder,
+  LeaderboardSubmitOptions,
+  LeaderboardSubmitPeriodResult,
+  LeaderboardSubmitResponse,
   Platform,
   TrackEventOptions,
   UserAttributionInput,
@@ -143,6 +151,14 @@ export class GameAlgoRestClient {
   private didLogUserId = false;
   private legacyMigrationPromise: Promise<void> | null = null;
   private readonly ddaControllers = new Map<string, GameAlgoDDAController>();
+  private readonly leaderboardBestCache = new Map<string, {
+    score: number;
+    sortOrder: LeaderboardSortOrder;
+    playerId: string;
+    primaryPeriod: LeaderboardSubmitResponse["primaryPeriod"];
+    periods: LeaderboardSubmitPeriodResult[];
+    expiresAtMs: number | null;
+  }>();
   readonly config: GameAlgoConfigReader;
   readonly tracker: GameAlgoEventTracker;
 
@@ -1033,6 +1049,146 @@ export class GameAlgoRestClient {
       });
     }
     return this.legacyMigrationPromise;
+  }
+
+  async submitScore(
+    boardKey: string,
+    score: number,
+    options: LeaderboardSubmitOptions = {},
+  ): Promise<LeaderboardSubmitResponse> {
+    const key = clean(boardKey);
+    if (!key) throw new Error("boardKey is required");
+    if (typeof score !== "number" || !Number.isFinite(score)) {
+      throw new Error("score must be a finite number");
+    }
+    const identity = await this.userIdentity(options.userId);
+    const accountUserId = options.accountUserId !== undefined ? clean(options.accountUserId) : this.accountUserId;
+    const isDebug = options.isDebug ?? this.isDebug;
+    const env: "live" | "test" = isDebug ? "test" : "live";
+    const cacheKey = `${key}\0${env}\0${accountUserId ?? identity.userId}`;
+
+    if (options.force !== true && options.displayName === undefined && options.metadata === undefined) {
+      const cached = this.leaderboardBestCache.get(cacheKey);
+      if (cached) {
+        const now = this.now();
+        const validWindow = cached.expiresAtMs === null || now < cached.expiresAtMs;
+        const improved = cached.sortOrder === "asc" ? score < cached.score : score > cached.score;
+        if (validWindow && !improved) {
+          return {
+            ok: true,
+            boardKey: key,
+            env,
+            playerId: cached.playerId,
+            sortOrder: cached.sortOrder,
+            updateStrategy: "best",
+            accepted: true,
+            updated: false,
+            deduped: true,
+            primaryPeriod: cached.primaryPeriod,
+            periods: cached.periods,
+          };
+        }
+      }
+    }
+
+    const body: Record<string, unknown> = {
+      userId: identity.userId,
+      isDebug,
+      score,
+    };
+    if (accountUserId) body.accountUserId = accountUserId;
+    if (options.displayName !== undefined) body.displayName = options.displayName;
+    if (options.metadata !== undefined) body.metadata = options.metadata;
+    if (options.returnPeriod) body.returnPeriod = options.returnPeriod;
+
+    const result = await this.requestJson<LeaderboardSubmitResponse>(
+      this.url(`/v1/leaderboards/${encodeURIComponent(key)}/submit`),
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      },
+    );
+
+    if (result.updateStrategy === "best" && result.primaryPeriod && Number.isFinite(result.primaryPeriod.score)) {
+      const now = this.now();
+      let hasTimed = false;
+      let minEndsAtMs: number | null = null;
+      for (const item of result.periods ?? []) {
+        if (item.endsAt) {
+          hasTimed = true;
+          const parsed = Date.parse(item.endsAt);
+          if (Number.isFinite(parsed) && (minEndsAtMs === null || parsed < minEndsAtMs)) {
+            minEndsAtMs = parsed;
+          }
+        }
+      }
+      let expiresAtMs: number | null = null;
+      if (hasTimed) {
+        expiresAtMs = now >= 1_577_836_800_000 && minEndsAtMs !== null ? minEndsAtMs : now + 60_000;
+      }
+      this.leaderboardBestCache.set(cacheKey, {
+        score: result.primaryPeriod.score,
+        sortOrder: result.sortOrder,
+        playerId: result.playerId,
+        primaryPeriod: result.primaryPeriod,
+        periods: result.periods,
+        expiresAtMs,
+      });
+    } else {
+      this.leaderboardBestCache.delete(cacheKey);
+    }
+
+    return result;
+  }
+
+  async getLeaderboard(
+    boardKey: string,
+    options: LeaderboardQueryOptions = {},
+  ): Promise<LeaderboardResponse> {
+    const key = clean(boardKey);
+    if (!key) throw new Error("boardKey is required");
+    const includeMe = options.includeMe !== false;
+    const isDebug = options.isDebug ?? this.isDebug;
+    const params = new URLSearchParams();
+    if (options.period) params.set("period", options.period);
+    if (options.periodKey) params.set("periodKey", options.periodKey);
+    if (options.limit !== undefined) params.set("limit", String(options.limit));
+    if (options.offset !== undefined) params.set("offset", String(options.offset));
+    if (options.aroundMe !== undefined) params.set("aroundMe", String(options.aroundMe));
+    if (includeMe) {
+      const identity = await this.userIdentity(options.userId);
+      params.set("userId", identity.userId);
+      const accountUserId = options.accountUserId !== undefined ? clean(options.accountUserId) : this.accountUserId;
+      if (accountUserId) params.set("accountUserId", accountUserId);
+    }
+    params.set("isDebug", isDebug ? "true" : "false");
+    const qs = params.toString();
+    return this.requestJson<LeaderboardResponse>(
+      this.url(`/v1/leaderboards/${encodeURIComponent(key)}${qs ? `?${qs}` : ""}`),
+      { method: "GET" },
+    );
+  }
+
+  async getMyRank(
+    boardKey: string,
+    options: LeaderboardMyRankOptions = {},
+  ): Promise<LeaderboardMyRankResponse> {
+    const key = clean(boardKey);
+    if (!key) throw new Error("boardKey is required");
+    const identity = await this.userIdentity(options.userId);
+    const accountUserId = options.accountUserId !== undefined ? clean(options.accountUserId) : this.accountUserId;
+    const isDebug = options.isDebug ?? this.isDebug;
+    const params = new URLSearchParams();
+    if (options.period) params.set("period", options.period);
+    if (options.periodKey) params.set("periodKey", options.periodKey);
+    params.set("userId", identity.userId);
+    if (accountUserId) params.set("accountUserId", accountUserId);
+    params.set("isDebug", isDebug ? "true" : "false");
+    return this.requestJson<LeaderboardMyRankResponse>(
+      this.url(`/v1/leaderboards/${encodeURIComponent(key)}/me?${params.toString()}`),
+      { method: "GET" },
+    );
   }
 
   private url(path: string): string {

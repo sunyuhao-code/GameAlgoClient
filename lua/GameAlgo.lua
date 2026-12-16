@@ -200,6 +200,7 @@ local state_ = {
     adOfferPending = {},
     adOfferLastSeenAtMs = {},
     adOfferOrder = 0,
+    leaderboardBestCache = {},
     backgroundWillSnapshotPending = false,
     flushSequence = 0,
     lifecycleGeneration = 0,
@@ -2772,6 +2773,7 @@ function GameAlgo.Init(options)
     state_.adOfferPending = {}
     state_.adOfferLastSeenAtMs = {}
     state_.adOfferOrder = 0
+    state_.leaderboardBestCache = {}
     state_.backgroundWillSnapshotPending = false
     state_.customEventCounts = {}
     state_.ordinaryEventCounts = {}
@@ -5007,6 +5009,244 @@ function GameAlgo.ConfigValue(path, defaultValue, fileName)
     local value = tablePath(decoded, path)
     if value == nil then return defaultValue end
     return value
+end
+
+adFunnel_.leaderboard = {}
+
+function adFunnel_.leaderboard.parseIsoUtcMs(iso)
+    if type(iso) ~= "string" then return nil end
+    local y, mo, d, h, mi, s = iso:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)[T ](%d%d):(%d%d):(%d%d)")
+    if not y then return nil end
+    y, mo, d, h, mi, s = tonumber(y), tonumber(mo), tonumber(d), tonumber(h), tonumber(mi), tonumber(s)
+    local tzSign, tzH, tzM = iso:match("([%+%-])(%d%d):?(%d%d)$")
+    local offsetSec = 0
+    if tzSign then
+        offsetSec = (tonumber(tzH) * 3600 + tonumber(tzM) * 60) * (tzSign == "+" and 1 or -1)
+    end
+    local yr = mo <= 2 and (y - 1) or y
+    local era = math.floor(yr / 400)
+    local yoe = yr - era * 400
+    local doy = math.floor((153 * (mo + (mo > 2 and -3 or 9)) + 2) / 5) + d - 1
+    local doe = yoe * 365 + math.floor(yoe / 4) - math.floor(yoe / 100) + doy
+    local days = era * 146097 + doe - 719468
+    return (days * 86400 + h * 3600 + mi * 60 + s - offsetSec) * 1000
+end
+
+function adFunnel_.leaderboard.buildQuery(params)
+    local parts = {}
+    for _, pair in ipairs(params) do
+        if pair[2] ~= nil and pair[2] ~= "" then
+            table.insert(parts, urlEncode(pair[1]) .. "=" .. urlEncode(tostring(pair[2])))
+        end
+    end
+    if #parts == 0 then return "" end
+    return "?" .. table.concat(parts, "&")
+end
+
+function adFunnel_.leaderboard.isFiniteNumber(v)
+    return type(v) == "number" and v == v and v ~= math.huge and v ~= -math.huge
+end
+
+function adFunnel_.leaderboard.dispatchHttp(method, path, bodyTable, callback, onSuccess)
+    return httpRequest(method, path, bodyTable, function(err, decoded, response)
+        if err then
+            safeCallback(callback, tostring(err), decoded, response)
+            return
+        end
+        local status = response and tonumber(response.status) or 0
+        if status >= 200 and status < 300 and type(decoded) == "table" then
+            if onSuccess then pcall(onSuccess, decoded) end
+            safeCallback(callback, nil, decoded, response)
+            return
+        end
+        local errMsg = (type(decoded) == "table" and (decoded.message or decoded.error))
+            or ("leaderboard request failed (status=" .. tostring(status) .. ")")
+        safeCallback(callback, tostring(errMsg), decoded, response)
+    end)
+end
+
+--- Submits a score to a configured GameGrowth Pro leaderboard.
+--- A single submission atomically updates every period enabled on the board.
+---@param boardKey string Configured leaderboard key.
+---@param score number Numeric score value.
+---@param options table|function|nil Optional `{ displayName, metadata, returnPeriod, force, isDebug, userId, accountUserId }` or callback.
+---@param callback function|nil Callback `(err, result, response)`.
+function GameAlgo.SubmitScore(boardKey, score, options, callback)
+    if type(options) == "function" and callback == nil then
+        callback = options
+        options = nil
+    end
+    options = type(options) == "table" and options or {}
+    if not state_.gameKey or state_.gameKey == "" or not state_.transport then
+        safeCallback(callback, "GameAlgo.Init must be called before SubmitScore", nil, nil)
+        return false
+    end
+    local key = adFunnel_.trimText(boardKey)
+    if key == "" then
+        safeCallback(callback, "boardKey is required", nil, nil)
+        return false
+    end
+    if not adFunnel_.leaderboard.isFiniteNumber(score) then
+        safeCallback(callback, "score must be a finite number", nil, nil)
+        return false
+    end
+
+    local userId = options.userId or state_.userId
+    local accountUserId = options.accountUserId
+    if accountUserId == nil then accountUserId = state_.accountUserId end
+    local isDebug = options.isDebug
+    if isDebug == nil then isDebug = state_.isDebug == true end
+    local env = isDebug and "test" or "live"
+    local playerKey = tostring(accountUserId or userId or "")
+    local cacheKey = key .. "\0" .. env .. "\0" .. playerKey
+
+    -- Local best-score deduplication avoids redundant HTTP traffic when score does not improve.
+    if options.force ~= true and options.displayName == nil and options.metadata == nil then
+        local cached = state_.leaderboardBestCache[cacheKey]
+        if cached and cached.updateStrategy == "best" then
+            local now = clockMs()
+            local validWindow = cached.expiresAtMs == nil or now < cached.expiresAtMs
+            local improved = (cached.sortOrder == "asc" and score < cached.score)
+                or (cached.sortOrder ~= "asc" and score > cached.score)
+            if validWindow and not improved then
+                safeCallback(callback, nil, {
+                    ok = true,
+                    boardKey = key,
+                    env = env,
+                    playerId = cached.playerId,
+                    sortOrder = cached.sortOrder,
+                    updateStrategy = "best",
+                    accepted = true,
+                    updated = false,
+                    deduped = true,
+                    primaryPeriod = cached.primaryPeriod,
+                    periods = cached.periods,
+                }, { status = 200, localOnly = true })
+                return true
+            end
+        end
+    end
+
+    local body = {
+        userId = userId,
+        accountUserId = accountUserId,
+        isDebug = isDebug,
+        score = score,
+    }
+    if options.displayName ~= nil then body.displayName = tostring(options.displayName) end
+    if type(options.metadata) == "table" then body.metadata = options.metadata end
+    if type(options.returnPeriod) == "string" and options.returnPeriod ~= "" then
+        body.returnPeriod = options.returnPeriod
+    end
+
+    adFunnel_.leaderboard.dispatchHttp("POST", "/v1/leaderboards/" .. urlEncode(key) .. "/submit", body, callback, function(decoded)
+        if decoded.updateStrategy ~= "best" then
+            state_.leaderboardBestCache[cacheKey] = nil
+            return
+        end
+        local primary = decoded.primaryPeriod
+        if type(primary) ~= "table" or not adFunnel_.leaderboard.isFiniteNumber(primary.score) then return end
+        local now = clockMs()
+        local hasTimedPeriod = false
+        local minEndsAtMs = nil
+        if type(decoded.periods) == "table" then
+            for _, item in ipairs(decoded.periods) do
+                if type(item) == "table" and type(item.endsAt) == "string" and item.endsAt ~= "" then
+                    hasTimedPeriod = true
+                    local parsed = adFunnel_.leaderboard.parseIsoUtcMs(item.endsAt)
+                    if parsed and (minEndsAtMs == nil or parsed < minEndsAtMs) then
+                        minEndsAtMs = parsed
+                    end
+                end
+            end
+        end
+        local expiresAtMs = nil
+        if hasTimedPeriod then
+            if now >= 1577836800000 and minEndsAtMs ~= nil then
+                expiresAtMs = minEndsAtMs
+            else
+                expiresAtMs = now + 60000
+            end
+        end
+        state_.leaderboardBestCache[cacheKey] = {
+            score = primary.score,
+            sortOrder = decoded.sortOrder or "desc",
+            updateStrategy = "best",
+            playerId = decoded.playerId,
+            primaryPeriod = primary,
+            periods = decoded.periods,
+            expiresAtMs = expiresAtMs,
+        }
+    end)
+    return true
+end
+
+--- Fetches Top N entries along with the current player's real-time rank and optional neighbors.
+---@param boardKey string Configured leaderboard key.
+---@param options table|function|nil Optional `{ period, periodKey, limit, offset, aroundMe, includeMe, isDebug, userId, accountUserId }` or callback.
+---@param callback function|nil Callback `(err, result, response)`.
+function GameAlgo.GetLeaderboard(boardKey, options, callback)
+    if type(options) == "function" and callback == nil then
+        callback = options
+        options = nil
+    end
+    options = type(options) == "table" and options or {}
+    if not state_.gameKey or state_.gameKey == "" or not state_.transport then
+        safeCallback(callback, "GameAlgo.Init must be called before GetLeaderboard", nil, nil)
+        return false
+    end
+    local key = adFunnel_.trimText(boardKey)
+    if key == "" then
+        safeCallback(callback, "boardKey is required", nil, nil)
+        return false
+    end
+    local includeMe = options.includeMe ~= false
+    local isDebug = options.isDebug
+    if isDebug == nil then isDebug = state_.isDebug == true end
+    local query = adFunnel_.leaderboard.buildQuery({
+        { "period", options.period },
+        { "periodKey", options.periodKey },
+        { "limit", options.limit },
+        { "offset", options.offset },
+        { "aroundMe", options.aroundMe },
+        { "userId", includeMe and (options.userId or state_.userId) or nil },
+        { "accountUserId", includeMe and (options.accountUserId ~= nil and options.accountUserId or state_.accountUserId) or nil },
+        { "isDebug", isDebug and "true" or "false" },
+    })
+    adFunnel_.leaderboard.dispatchHttp("GET", "/v1/leaderboards/" .. urlEncode(key) .. query, nil, callback)
+    return true
+end
+
+--- Fetches only the current player's rank for the current or previous period.
+---@param boardKey string Configured leaderboard key.
+---@param options table|function|nil Optional `{ period, periodKey, isDebug, userId, accountUserId }` or callback.
+---@param callback function|nil Callback `(err, result, response)`.
+function GameAlgo.GetMyRank(boardKey, options, callback)
+    if type(options) == "function" and callback == nil then
+        callback = options
+        options = nil
+    end
+    options = type(options) == "table" and options or {}
+    if not state_.gameKey or state_.gameKey == "" or not state_.transport then
+        safeCallback(callback, "GameAlgo.Init must be called before GetMyRank", nil, nil)
+        return false
+    end
+    local key = adFunnel_.trimText(boardKey)
+    if key == "" then
+        safeCallback(callback, "boardKey is required", nil, nil)
+        return false
+    end
+    local isDebug = options.isDebug
+    if isDebug == nil then isDebug = state_.isDebug == true end
+    local query = adFunnel_.leaderboard.buildQuery({
+        { "period", options.period },
+        { "periodKey", options.periodKey },
+        { "userId", options.userId or state_.userId },
+        { "accountUserId", options.accountUserId ~= nil and options.accountUserId or state_.accountUserId },
+        { "isDebug", isDebug and "true" or "false" },
+    })
+    adFunnel_.leaderboard.dispatchHttp("GET", "/v1/leaderboards/" .. urlEncode(key) .. "/me" .. query, nil, callback)
+    return true
 end
 
 function GameAlgo.Snapshot()

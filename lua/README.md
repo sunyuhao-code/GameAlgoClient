@@ -444,3 +444,42 @@ local client = httpManager:Create()
 - **控量机制：** 性能事件由 `PerformanceDelivery` 通过单用户持久化每日预算控量（与普通事件配额独立叠加；`ad_offer` / `ad_fail` / `currency_summary` 豁免普通事件配额，`_sdk_perf_*` 不豁免）。
 - **无 `os` 沙箱宿主：** 若宿主移除了 Lua 全局 `os` 库，创建时请传入 `wallNow`（以及 `PerformanceDelivery` 的 `now`）。
 - 完整跨端性能接入说明见上游 `GameAlgoClient` 仓库 `performance/INTEGRATION.md`。
+
+## 排行榜（Pro / Enterprise）
+
+无需自建后端即可接入全服总榜、日榜、周榜、月榜与自定义赛季榜；单个 `boardKey` 上报一次自动更新全部启用周期：
+
+```lua
+-- 提交分数（best 策略自动本地按周期去重，未破纪录免发 HTTP）
+GameAlgo.SubmitScore("endless_score", 3200, {
+    displayName = "小鸟一号",
+    metadata = { level = 15 },
+    returnPeriod = "weekly",
+}, function(err, result)
+    if not err then
+        print("本周排名:", result.primaryPeriod.rank)
+    end
+end)
+
+-- 查询榜单（一次返回 Top N + 我的实时排名 + 可选前后邻居）
+GameAlgo.GetLeaderboard("endless_score", {
+    period = "weekly",
+    periodKey = "current", -- 上一期结算可传 "previous"
+    limit = 50,
+    aroundMe = 3,
+}, function(err, board)
+    if not err then
+        print("榜首:", board.entries[1] and board.entries[1].score)
+    end
+end)
+
+-- 轻量查自己排名（例如启动时查上周结算排名用于发奖）
+GameAlgo.GetMyRank("endless_score", {
+    period = "weekly",
+    periodKey = "previous",
+}, function(err, res)
+    if not err and res.me then
+        print("上周排名:", res.me.rank)
+    end
+end)
+```
