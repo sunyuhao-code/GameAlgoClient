@@ -23,7 +23,7 @@ Load the official portal SDK before your game code:
 import { GamePropelCrazyGamesClient } from "@gamepropel/sdk-crazygames";
 
 const gamePropel = await GamePropelCrazyGamesClient.init({
-  baseUrl: yourGamePropelBaseUrl,
+  baseUrl: yourGamePropelBaseUrl, // e.g. "https://gamegrowth.dirichlet.ai" (overseas) or "https://gamegrowth.dirichlet.cn" (domestic)
   gameKey: yourExistingClientGameKey,
   appVersion: "1.0.0",
   experimentIntegrationVersion: 1, // Required positive integer (>= 1).

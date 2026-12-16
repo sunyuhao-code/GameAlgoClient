@@ -59,7 +59,7 @@ add_child(client)
 
 client.configure({
     "game_key": "ga_live_xxx",
-    "base_url": "https://game-algo-sdk.dictapis.cn",
+    "base_url": "https://gamegrowth.dirichlet.cn", # 海外使用 https://gamegrowth.dirichlet.ai
     "platform": OS.get_name().to_lower(),
     "experiment_integration_version": 28,
     "storage": MyJsonStore.new(),

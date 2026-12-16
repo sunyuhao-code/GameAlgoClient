@@ -38,7 +38,7 @@ package into the game as `libs/gamepropel-wechat.js`; that one file is standalon
 const { GamePropelWechatClient } = require('./libs/gamepropel-wechat.js');
 
 const gamePropel = GamePropelWechatClient.init({
-  baseUrl: 'https://game-algo-sdk.dictapis.cn',
+  baseUrl: 'https://gamegrowth.dirichlet.cn', // Overseas: 'https://gamegrowth.dirichlet.ai'
   gameKey: 'ga_live_your_game_key',
   appVersion: '1.0.0',
   experimentIntegrationVersion: 1, // Required positive integer (>= 1).
@@ -58,8 +58,10 @@ function difficulty() {
 ```
 
 Configure the actual SDK hostname as a request legal domain in the WeChat
-console (`game-algo-sdk.dictapis.cn` above). Overseas deployments use the full
-`https://dirichlet.ai/algo_sdk` prefix. The server must support `wechat` before
+console (`gamegrowth.dirichlet.cn` above; overseas deployments use
+`https://gamegrowth.dirichlet.ai`). Legacy domains (`game-algo-sdk.dictapis.cn`
+and `https://dirichlet.ai/algo_sdk`) remain compatible server-side, and `baseUrl`
+preserves any path prefix for custom or legacy deployments. The server must support `wechat` before
 using this SDK; never change it to `web` to bypass a platform error.
 Only `ga_live_*` belongs in game code. No AppSecret or management key is needed
 in the game. The first local installation can resolve its identity during the
