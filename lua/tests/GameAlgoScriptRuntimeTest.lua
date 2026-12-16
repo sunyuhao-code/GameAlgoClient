@@ -241,9 +241,9 @@ end
 TestGameAlgoScriptRandom = {}
 
 function TestGameAlgoScriptRandom:test_chunk_and_execute_leave_host_sequence_intact()
-    math.randomseed(81725, 9)
-    local expected = { math.random(), math.random(997), math.random(0) }
-    math.randomseed(81725, 9)
+    math.randomseed(81725)
+    local expected = { math.random(), math.random(997), math.random(1, 1000000) }
+    math.randomseed(81725)
     local first = math.random()
     execute([[
         math.random()
@@ -253,7 +253,7 @@ function TestGameAlgoScriptRandom:test_chunk_and_execute_leave_host_sequence_int
             return { payload = math.random(1000) }
         end
     ]])
-    lu.assertEquals({ first, math.random(997), math.random(0) }, expected)
+    lu.assertEquals({ first, math.random(997), math.random(1, 1000000) }, expected)
 end
 
 function TestGameAlgoScriptRandom:test_nested_execution_preserves_both_seeded_streams()

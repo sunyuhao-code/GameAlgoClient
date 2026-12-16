@@ -19,11 +19,11 @@ local GameAlgo = require("urhox-libs.GameAlgo")
 ```
 
 - 已有项目从 `scripts/sdk/` 迁移到内置库时，请删除或移除旧 `scripts/sdk/` 副本，避免双实例或旧版模块混用。
-- 当前 Maker 线上内置库版本为 `urhox-libs 1.0.115`（`2.2.0-lua`），后续由 Maker 侧按上游发布节点同步升级；快速核对本地版本可执行 `rg 'local SDK_VERSION|function GameAlgo\.' .cache/packages/urhox-libs/current/urhox-libs/GameAlgo.lua`。若业务明确必须立即使用内置库尚未同步的上游新版特性（如 `2.3.0-lua`+ `SetPage` / `SetSessionState`、`2.5.0-lua`+ `TrackAdOffer` 与自动 `ad_fail` / `rewarded`、`2.7.0-lua`+ 可选性能监控）或做发版前测试，再使用下方方式二引入。
+- 当前 Maker 线上内置库版本为 `urhox-libs 1.0.115`（`2.2.0-lua`），后续由 Maker 侧按上游发布节点同步升级；快速核对本地版本可执行 `rg 'local SDK_VERSION|function GameAlgo\.' .cache/packages/urhox-libs/current/urhox-libs/GameAlgo.lua`。若业务明确必须立即使用内置库尚未同步的上游新版特性（如 `2.3.0-lua`+ `SetPage` / `SetSessionState`、`2.5.0-lua`+ `TrackAdOffer` 与自动 `ad_fail` / `rewarded`、`2.6.0-lua`+ 可选性能监控与经济监控）或做发版前测试，再使用下方方式二引入。
 
 ### 方式二：项目内引入 / 覆盖新版（`scripts/sdk/`）
 
-若旧项目不含 `sources.urhox-libs`、锁定了不含 `GameAlgo` 的旧 tag，或需要显式使用上游新版（如 `2.3.0-lua`+ / `2.5.0-lua`+ / `2.7.0-lua`+），把以下六个核心运行时文件放入客户端脚本（`gamegrowth sdk download --type maker --dest scripts/sdk --json` 默认下载这六个文件）：
+若旧项目不含 `sources.urhox-libs`、锁定了不含 `GameAlgo` 的旧 tag，或需要显式使用上游新版（如 `2.3.0-lua`+ / `2.5.0-lua`+ / `2.6.0-lua`+），把以下六个核心运行时文件放入客户端脚本（`gamegrowth sdk download --type maker --dest scripts/sdk --json` 默认下载这六个文件）：
 
 - `GameAlgo.lua`
 - `HttpTransport.lua`
@@ -32,7 +32,7 @@ local GameAlgo = require("urhox-libs.GameAlgo")
 - `DDA.lua`
 - `MakerAutoStorage.lua`
 
-如需显式启用 `2.7.0-lua`+ 可选性能监控模块，还需从本目录额外放入以下三个文件（默认不启用、不引入不影响核心 SDK 运行）：
+如需显式启用 `2.6.0-lua`+ 可选性能监控模块，还需从本目录额外放入以下三个文件（默认不启用、不引入不影响核心 SDK 运行）：
 
 - `Performance.lua`
 - `PerformanceDelivery.lua`

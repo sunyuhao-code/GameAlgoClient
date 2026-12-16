@@ -529,6 +529,32 @@ do
     local offersAfterUtf8 = eventsOfType("ad_offer")
     assert(#offersAfterUtf8 == offersBeforeUtf8 + 1)
     assert(offersAfterUtf8[#offersAfterUtf8].payload.invalidAdPlacementId == expectedTruncated)
+
+    -- UTF-8-safe offerPlacementKey aggregation: two IDs differing at byte 127-128 ('中'=E4 B8 AD vs '字'=E5 AD 97)
+    -- share the same 126B valid UTF-8 prefix and must coalesce into one ad_offer with offerCount=2.
+    local longUtf8IdA = ("<中>"):rep(25) .. "<中>"
+    local longUtf8IdB = ("<中>"):rep(25) .. "<字>"
+    local offersBeforeKeyMerge = #eventsOfType("ad_offer")
+    now = now + 5000
+    assert(timed.TrackAdOffer(longUtf8IdA, { scene = "utf8_key_merge" }) == true)
+    now = now + 2000
+    assert(timed.TrackAdOffer(longUtf8IdB, { scene = "utf8_key_merge" }) == true)
+    timed.Flush()
+    local offersAfterKeyMerge = eventsOfType("ad_offer")
+    assert(#offersAfterKeyMerge == offersBeforeKeyMerge + 1, "oversized UTF-8 IDs sharing 126B prefix must share offerPlacementKey")
+    assert(offersAfterKeyMerge[#offersAfterKeyMerge].payload.offerCount == 2)
+    assert(offersAfterKeyMerge[#offersAfterKeyMerge].payload.invalidAdPlacementId == expectedTruncated)
+
+    -- UTF-8-safe truncation of errorMessage in ad_fail (<= 256 bytes)
+    sdk = { ShowRewardVideoAd = function() error(("错误"):rep(60), 0) end } -- 360 bytes; byte 256 is inside a character
+    local failsBeforeUtf8 = #eventsOfType("ad_fail")
+    assert(timed.ShowRewardVideoAd(id, function() end, { scene = "utf8_fail" }) == false)
+    timed.Flush()
+    local failMessages = eventsOfType("ad_fail")
+    assert(#failMessages == failsBeforeUtf8 + 1)
+    local failMessage = failMessages[#failMessages].payload.errorMessage
+    assert(failMessage == ("错误"):rep(42) .. "错",
+        "errorMessage must truncate on UTF-8 boundary within 256 bytes, got len=" .. tostring(failMessage and #failMessage))
 end
 
 print("Lua registered ad placements and Maker reward ad wrapper contracts passed")
