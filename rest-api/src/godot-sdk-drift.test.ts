@@ -108,6 +108,21 @@ test("Godot SDK reports a concrete SDK version", () => {
   assert.match(match[1], /^\d+\.\d+\.\d+$/, "SDK_VERSION must be semantic");
 });
 
+test("Godot TapTap H5 JavaScriptBridge stays aligned with TapTap H5 bridge global and bundle", () => {
+  const gdBridge = godotSource("gamealgo_taptap_h5.gd");
+  const tsBridge = readFileSync(new URL("../../taptap-h5/src/godot-bridge.ts", import.meta.url), "utf8");
+  const bundle = readFileSync(new URL("../../godot/addons/gamealgo/web/gamealgo_taptap_h5_bridge.js", import.meta.url), "utf8");
+
+  const gdGlobal = gdBridge.match(/const BRIDGE_GLOBAL_NAME\s*:?=\s*"([^"]+)"/)?.[1];
+  const tsGlobal = tsBridge.match(/export const GODOT_BRIDGE_GLOBAL_NAME\s*=\s*"([^"]+)"/)?.[1];
+  assert.ok(gdGlobal && tsGlobal, "bridge global name constant must exist in both GDScript and TypeScript");
+  assert.equal(gdGlobal, tsGlobal, "Godot and TypeScript bridge global names must match");
+  assert.ok(bundle.includes(tsGlobal), "built Godot TapTap H5 web bridge bundle must expose the global name");
+  assert.doesNotMatch(bundle, /quickjs-emscripten|node:child_process|new Worker\(/, "Godot web bridge bundle must stay pure browser JS");
+  assert.match(gdBridge, /JavaScriptBridge\.create_callback/, "Godot web bridge must keep a persistent JS callback");
+  assert.match(gdBridge, /OS\.has_feature\("web"\)/, "Godot web bridge must guard Web runtime checks");
+});
+
 test("Godot session state phases, caps, and methods match the canonical client", () => {
   const tracker = godotSource("gamealgo_tracker.gd");
   const phases = gdscriptStringArray(tracker, "PLAYER_PHASES");

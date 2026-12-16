@@ -17,7 +17,11 @@ if (args.some((arg) => arg !== "--core")) {
   console.error("Usage: node scripts/run-godot-tests.mjs [--core]");
   process.exit(1);
 }
-const suites = ["res://tests/parse_check.gd", "res://tests/gamealgo_sdk_contracts.gd"];
+const suites = [
+  "res://tests/parse_check.gd",
+  "res://tests/gamealgo_sdk_contracts.gd",
+  "res://tests/gamealgo_taptap_h5_contracts.gd",
+];
 
 // The runtime suite needs the GDExtension for this host. It is a build output,
 // so it may be absent in a fresh checkout.

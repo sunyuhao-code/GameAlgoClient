@@ -24,6 +24,10 @@
     "./performance-delivery": {
       "types": "./dist/taptap-h5/src/performance-delivery.d.ts",
       "import": "./dist/taptap-h5/src/performance-delivery.js"
+    },
+    "./godot-bridge": {
+      "types": "./dist/taptap-h5/src/godot-bridge.d.ts",
+      "import": "./dist/taptap-h5/src/godot-bridge.js"
     }
   },
   "types": "./dist/taptap-h5/src/index.d.ts",
