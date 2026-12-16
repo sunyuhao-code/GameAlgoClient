@@ -389,6 +389,62 @@ do
     assert(colonViews[colonViewsBefore + 1].payload.scene == "colon_show")
     assert(colonViews[colonViewsBefore + 2].payload.revenue == 0.25)
     assert(colonViews[colonViewsBefore + 2].payload.scene == "colon_manual")
+
+    -- Queue full during Flush preserves pending ad_offer entries instead of dropping them
+    local heldCallbacks = {}
+    local holdEvents = false
+    local fullTransport = {
+        Request = function(req, complete)
+            if req.url:find("/v1/config", 1, true) then
+                complete(nil, { status = 200, body = readFile("protocol/fixtures/config-response.json"), headers = {} })
+                return
+            end
+            local body = cjson.decode(req.body)
+            eventRequests[#eventRequests + 1] = body
+            local finish = function()
+                complete(nil, { status = 200, body = cjson.encode({ ok = true, accepted = #body.events, rejected = 0, duplicates = 0 }), headers = {} })
+            end
+            if holdEvents then
+                heldCallbacks[#heldCallbacks + 1] = finish
+            else
+                finish()
+            end
+        end,
+    }
+    now = 1500000
+    timed.Init({
+        baseUrl = "https://sdk.example.test",
+        gameKey = "ga_live_ad_offer_qfull_test",
+        userId = "ad-offer-qfull-user",
+        sessionId = "ad-offer-qfull-session",
+        experimentIntegrationVersion = 1,
+        maxBatchSize = 5,
+        maxQueueSize = 10,
+        transport = fullTransport,
+        nowMs = function() return now end,
+        autoFetch = true,
+        preloadConfigFiles = false,
+        logger = function() end,
+    })
+    holdEvents = true
+    for i = 1, 10 do
+        timed.TrackEvent("filler", { idx = i })
+    end
+    local offersBeforeQFull = #eventsOfType("ad_offer")
+    assert(timed.TrackAdOffer(id, { scene = "qfull_a" }) == true)
+    assert(timed.TrackAdOffer(id2, { scene = "qfull_b" }) == true)
+    -- Flush while queue is full cannot enqueue ad_offer, so entries must stay in adOfferPending
+    timed.Flush()
+    assert(#eventsOfType("ad_offer") == offersBeforeQFull, "ad_offer cannot enqueue while queue is full")
+    -- Release held HTTP requests to drain the queue, then flush -> both ad_offer entries must emit
+    holdEvents = false
+    for _, finish in ipairs(heldCallbacks) do finish() end
+    heldCallbacks = {}
+    timed.Flush()
+    local afterQFullDrain = eventsOfType("ad_offer")
+    assert(#afterQFullDrain == offersBeforeQFull + 2, "preserved ad_offer entries must flush after queue frees space, got " .. tostring(#afterQFullDrain - offersBeforeQFull))
+    assert(afterQFullDrain[#afterQFullDrain - 1].payload.adPlacementId == id)
+    assert(afterQFullDrain[#afterQFullDrain].payload.adPlacementId == id2)
 end
 
 print("Lua registered ad placements and Maker reward ad wrapper contracts passed")

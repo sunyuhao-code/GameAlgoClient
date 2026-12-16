@@ -261,6 +261,7 @@ local state_ = {
     currencyLastBackgroundFlushAtMs = nil,
     rewardAdInFlightCount = 0,
     rewardAdInFlightSinceMs = nil,
+    rewardAdInFlightGeneration = 0,
     pendingTracks = {},
     consecutiveFlushFailures = 0,
     queuePersistenceDirty = false,
@@ -1628,6 +1629,7 @@ function adFunnel_.economy.flushBucketsToQueue(reason, force)
             end
             state_.rewardAdInFlightCount = 0
             state_.rewardAdInFlightSinceMs = nil
+            state_.rewardAdInFlightGeneration = (state_.rewardAdInFlightGeneration or 0) + 1
         end
         if (state_.currencySessionFlushCount or 0) > 0 and state_.currencyLastBackgroundFlushAtMs ~= nil then
             if now >= state_.currencyLastBackgroundFlushAtMs
@@ -2771,6 +2773,7 @@ function GameAlgo.Init(options)
     state_.currencyTotalsDirty = false
     state_.rewardAdInFlightCount = 0
     state_.rewardAdInFlightSinceMs = nil
+    state_.rewardAdInFlightGeneration = (state_.rewardAdInFlightGeneration or 0) + 1
     state_.consecutiveFlushFailures = 0
     state_.queuePersistenceDirty = false
     state_.milestoneMarkersDirty = false
@@ -3569,7 +3572,7 @@ function adFunnel_.flushPendingOffers(force)
         local firstAt = entry.firstAtMs or currentTime
         local due = force == true or currentTime < firstAt or (currentTime - firstAt) >= adFunnel_.AGGREGATE_WINDOW_MS
         if due then
-            table.insert(entries, entry)
+            table.insert(entries, { key = key, entry = entry })
         else
             remaining[key] = entry
         end
@@ -3579,11 +3582,15 @@ function adFunnel_.flushPendingOffers(force)
     -- Prevent GameAlgo.Track inside this loop from triggering a premature HTTP
     -- flush after only the first due placement; caller flushes the whole batch.
     state_.nextAutoFlushAtMs = nil
-    table.sort(entries, function(a, b) return (a.order or 0) < (b.order or 0) end)
-    for _, entry in ipairs(entries) do
-        local offerPayload = adFunnel_.shallowCopy(entry.payload)
-        offerPayload.offerCount = entry.count
-        GameAlgo.Track("ad_offer", offerPayload)
+    table.sort(entries, function(a, b) return (a.entry.order or 0) < (b.entry.order or 0) end)
+    for _, item in ipairs(entries) do
+        local offerPayload = adFunnel_.shallowCopy(item.entry.payload)
+        offerPayload.offerCount = item.entry.count
+        if GameAlgo.Track("ad_offer", offerPayload) ~= true then
+            if state_.adOfferPending[item.key] == nil then
+                state_.adOfferPending[item.key] = item.entry
+            end
+        end
     end
 end
 
@@ -3627,7 +3634,11 @@ function GameAlgo.TrackAdOffer(adPlacementId, payload, extra)
             local overflowPayload = adFunnel_.shallowCopy(existing.payload)
             overflowPayload.offerCount = existing.count
             state_.adOfferPending[bucketKey] = nil
-            GameAlgo.Track("ad_offer", overflowPayload)
+            local overflowTracked, overflowErr = GameAlgo.Track("ad_offer", overflowPayload)
+            if overflowTracked ~= true then
+                state_.adOfferPending[bucketKey] = existing
+                return false, overflowErr
+            end
             existing = nil
         else
             existing.count = existing.count + increment
@@ -3664,7 +3675,11 @@ function adFunnel_.flushPendingOfferForPlacement(adPlacementId, payload)
     state_.adOfferPending[bucketKey] = nil
     local offerPayload = adFunnel_.shallowCopy(entry.payload)
     offerPayload.offerCount = entry.count
-    GameAlgo.Track("ad_offer", offerPayload)
+    if GameAlgo.Track("ad_offer", offerPayload) ~= true then
+        if state_.adOfferPending[bucketKey] == nil then
+            state_.adOfferPending[bucketKey] = entry
+        end
+    end
 end
 
 function adFunnel_.queueRewardFail(owner, contextAtRequest, queueLimit, placement, payload)
@@ -3781,9 +3796,11 @@ function GameAlgo.ShowRewardVideoAd(adPlacementId, callback, payload, extra)
     local requestId = randomId("ga_ad")
     local returned, accepted, received, delivered = false, nil, false, false
     local adFlightReleased = false
+    local adFlightGeneration = state_.rewardAdInFlightGeneration or 0
     local function releaseAdInFlight()
         if adFlightReleased then return end
         adFlightReleased = true
+        if adFlightGeneration ~= (state_.rewardAdInFlightGeneration or 0) then return end
         state_.rewardAdInFlightCount = math.max(0, (state_.rewardAdInFlightCount or 0) - 1)
         if state_.rewardAdInFlightCount == 0 then
             state_.rewardAdInFlightSinceMs = nil
@@ -4703,6 +4720,7 @@ rotateSessionInternal = function(sessionId, callback, skipEndIfSnapshot)
     adFunnel_.economy.resetSessionState()
     state_.rewardAdInFlightCount = 0
     state_.rewardAdInFlightSinceMs = nil
+    state_.rewardAdInFlightGeneration = (state_.rewardAdInFlightGeneration or 0) + 1
     state_.ordinaryEventCounts["pending:" .. tostring(previousSessionId)] = nil
     state_.adOfferLastSeenAtMs = {}
     state_.sessionId = nextSessionId
