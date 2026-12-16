@@ -75,7 +75,7 @@ SDK 同步读取 Maker `lobby:GetMyUserId()` 作为独立的 `accountUserId`，�
 local GameAlgo = require("urhox-libs.GameAlgo") -- 若走方式二放到 scripts/sdk/，改为 require("sdk.GameAlgo")
 
 GameAlgo.Init({
-    baseUrl = "https://game-algo-sdk.dictapis.cn",
+    baseUrl = "https://gamegrowth.dirichlet.cn", -- 海外使用 https://gamegrowth.dirichlet.ai
     gameKey = "ga_live_xxx",
     appVersion = "1.0.0",
     experimentIntegrationVersion = 3,
@@ -92,7 +92,7 @@ Lua SDK 会自动上报 `platform=maker`，接入代码不需要也不能选择�
 
 Maker / Lua SDK 不提供匹配、Lobby、房间连接或实时状态同步；需要这些能力的 TapTap H5 游戏请使用 [`@gamepropel/sdk-taptap-h5`](../taptap-h5/README.md)。
 
-`ga_live_xxx` 只是示例占位。实际接入必须通过 CLI 取得真实 `ga_live_*`。首次 Maker 接入可用真实小游戏 ID 领取临时接入凭据；已有游戏优先复用有效绑定，需要正式管理时再走 TapTap 授权或使用管理 Key。具体流程以 [Server SDK 接入文档](https://game-algo-admin.dictapis.cn/dashboard/docs/index.html?topic=sdk-integration)为准；`ga_org_*`、`ga_admin_*`、`ga_setup_*` 只给 CLI 使用，不放入客户端。
+`ga_live_xxx` 只是示例占位。实际接入必须通过 CLI 取得真实 `ga_live_*`。首次 Maker 接入可用真实小游戏 ID 领取临时接入凭据；已有游戏优先复用有效绑定，需要正式管理时再走 TapTap 授权或使用管理 Key。具体流程以 [Server SDK 接入文档](https://gamegrowth.dirichlet.cn/dashboard/docs/index.html?topic=sdk-integration)为准；`ga_org_*`、`ga_admin_*`、`ga_setup_*` 只给 CLI 使用，不放入客户端。
 
 `experimentIntegrationVersion` 为**必填正整数（`>= 1`）**，来自 `gamegrowth experiment integration-version create`，表示当前小游戏版本支持的实验与优化集成能力。它必须固定在发布代码中，不能在运行时查询 latest，未传或 `<= 0` / 非整数时 `GameAlgo.Init` 会抛出错误。
 

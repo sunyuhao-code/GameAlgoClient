@@ -65,7 +65,7 @@ only records observations; it adds no server-side binding check or filtering.
 import { GamePropelTapTapH5Client } from "@gamepropel/sdk-taptap-h5";
 
 const gamePropel = GamePropelTapTapH5Client.init({
-  baseUrl: "https://game-algo-sdk.dictapis.cn",
+  baseUrl: "https://gamegrowth.dirichlet.cn", // Overseas: "https://gamegrowth.dirichlet.ai"
   gameKey: "ga_live_xxx",
   appVersion: "1.0.0",
   isDebug: false, // Production telemetry; use true only in intentional test builds.
@@ -509,7 +509,7 @@ and the referrer host; it never uploads the full URL or full referrer.
 
 ```ts
 const gamePropel = GamePropelTapTapH5Client.init({
-  baseUrl: "https://game-algo-sdk.dictapis.cn",
+  baseUrl: "https://gamegrowth.dirichlet.cn",
   gameKey: "ga_live_xxx",
   autoUrlAttribution: true,
 });
@@ -547,7 +547,7 @@ const protocol = defineMultiplayerProtocol({
 });
 
 const gamePropel = GamePropelTapTapH5Client.init({
-  baseUrl: "https://game-algo-sdk.dictapis.cn",
+  baseUrl: "https://gamegrowth.dirichlet.cn",
   gameKey: "ga_live_xxx",
 });
 

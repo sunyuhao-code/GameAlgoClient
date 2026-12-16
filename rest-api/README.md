@@ -20,7 +20,7 @@ REST 请求和 SDK 使用同一套 Protocol v1 接口。
 import { GameAlgoRestClient } from "./src/index.ts";
 
 const client = new GameAlgoRestClient({
-  baseUrl: "https://gamealgo.example.com",
+  baseUrl: "https://gamegrowth.dirichlet.cn", // 海外使用 https://gamegrowth.dirichlet.ai
   gameKey: "ga_live_xxx",
   sdkVersion: "1.0.0",
   appVersion: "1.2.3",
@@ -61,7 +61,7 @@ Helper 从 `rest-api/src/index.ts` 导出：
 
 `web` 平台的 tracker 每秒在内存采样运行时长，每次最多累计 1000 毫秒，不补算停顿间隔。H5 包装层提供实时页面可见性，每次采样重新判断，不依赖前台通知解除暂停；手动结束、生命周期快照和显式切换都读取同一累计值。其他 REST 平台的计时保持原有行为。采样不触发额外持久化或网络请求。
 
-`baseUrl` 可以包含服务路径前缀，例如 `https://dirichlet.ai/algo_sdk`。Helper 会在该前缀后追加 `/v1/*`，不会把请求发送到域名根路径。
+国内推荐使用 `https://gamegrowth.dirichlet.cn`，海外推荐使用 `https://gamegrowth.dirichlet.ai`。`baseUrl` 仍支持包含服务路径前缀（例如自定义代理或兼容旧海外地址 `https://dirichlet.ai/algo_sdk`），Helper 会在该前缀后追加 `/v1/*`，不会把请求发送到域名根路径。
 
 GameAlgo 控制台 Configs 页面创建的文件也可以在需要时直接拉取：
 
