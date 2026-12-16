@@ -34,7 +34,7 @@ http://127.0.0.1:8088
 填写：
 
 ```text
-Base URL: https://gamegrowth.dirichlet.cn（海外使用 https://gamegrowth.dirichlet.ai）
+Base URL: https://game-algo-sdk.dictapis.cn（国内 TapTap H5 当前白名单域名；海外使用 https://gamegrowth.dirichlet.ai）
 Game Key: 从 GameAlgo 控制台获取的游戏 key
 Registered GameGrowth Ad Placement ID: 当前游戏经 CLI 登记返回的 gap_* ID
 ```

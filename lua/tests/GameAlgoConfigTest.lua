@@ -322,7 +322,7 @@ function TestGameAlgoConfig:test_first_init_registration_calibrates_from_server_
     lu.assertEquals(game.Snapshot().userCreatedAt, "2025-01-02T03:04:05.000Z")
 end
 
-function TestGameAlgoConfig:test_default_base_url_uses_unified_dirichlet_domain()
+function TestGameAlgoConfig:test_default_base_url_uses_taptap_allowlisted_cn_domain()
     requests = {}
     game.Init({
         gameKey = "game-default-url",
@@ -339,7 +339,7 @@ function TestGameAlgoConfig:test_default_base_url_uses_unified_dirichlet_domain(
     })
     game.FetchConfig()
     local req = requests[#requests]
-    lu.assertEquals(req.url, "https://gamegrowth.dirichlet.cn/v1/config")
+    lu.assertEquals(req.url, "https://game-algo-sdk.dictapis.cn/v1/config")
 end
 
 lu.run({ TestGameAlgoConfig })

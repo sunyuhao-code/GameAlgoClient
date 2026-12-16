@@ -12,7 +12,7 @@ JavaScript 新接入使用 `@gamepropel` 下的独立宿主包；旧 `@gamealgo/
 
 | 环境 | Admin host | SDK API |
 | --- | --- | --- |
-| 国内 | `https://gamegrowth.dirichlet.cn` | `https://gamegrowth.dirichlet.cn` |
+| 国内 | `https://gamegrowth.dirichlet.cn` | `https://gamegrowth.dirichlet.cn`（TapTap Maker / TapTap H5 暂保留 `https://game-algo-sdk.dictapis.cn`） |
 | 海外 | `https://gamegrowth.dirichlet.ai` | `https://gamegrowth.dirichlet.ai` |
 
 ```bash
@@ -70,7 +70,7 @@ gamegrowth experiment run create --help
 - [客户端示例](./examples/README.md)
 - [Protocol OpenAPI](./protocol/openapi.yaml)
 
-国内与海外均已统一为无路径前缀域名（国内 `https://gamegrowth.dirichlet.cn`，海外 `https://gamegrowth.dirichlet.ai`）。旧域名（国内 `https://game-algo-sdk.dictapis.cn` / `https://game-algo-admin.dictapis.cn`，海外 `https://dirichlet.ai/algo_sdk` / `https://dirichlet.ai/algo_admin`）在服务端继续保持兼容；如使用自定义代理或旧部署地址，`baseUrl` 仍完整支持路径前缀。客户端只能配置 `ga_live_*`；`ga_org_*`、`ga_admin_*`、`ga_setup_*` 只允许用于开发机器、AI Agent 或 CI，不写入日志或聊天摘要。
+国内与海外已统一为无路径前缀域名（国内 `https://gamegrowth.dirichlet.cn`，海外 `https://gamegrowth.dirichlet.ai`）。**国内 TapTap Maker 与 TapTap H5 小游戏暂保持上报到 `https://game-algo-sdk.dictapis.cn`**（复用 TapTap 既有请求域名白名单）。旧域名（国内 `https://game-algo-sdk.dictapis.cn` / `https://game-algo-admin.dictapis.cn`，海外 `https://dirichlet.ai/algo_sdk` / `https://dirichlet.ai/algo_admin`）在服务端继续保持兼容；如使用自定义代理或旧部署地址，`baseUrl` 仍完整支持路径前缀。客户端只能配置 `ga_live_*`；`ga_org_*`、`ga_admin_*`、`ga_setup_*` 只允许用于开发机器、AI Agent 或 CI，不写入日志或聊天摘要。
 
 ## Godot SDK
 

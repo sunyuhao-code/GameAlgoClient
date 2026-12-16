@@ -75,7 +75,7 @@ SDK 同步读取 Maker `lobby:GetMyUserId()` 作为独立的 `accountUserId`，�
 local GameAlgo = require("urhox-libs.GameAlgo") -- 若走方式二放到 scripts/sdk/，改为 require("sdk.GameAlgo")
 
 GameAlgo.Init({
-    baseUrl = "https://gamegrowth.dirichlet.cn", -- 海外使用 https://gamegrowth.dirichlet.ai
+    baseUrl = "https://game-algo-sdk.dictapis.cn", -- 国内 TapTap 小游戏当前白名单域名（海外使用 https://gamegrowth.dirichlet.ai）
     gameKey = "ga_live_xxx",
     appVersion = "1.0.0",
     experimentIntegrationVersion = 3,
