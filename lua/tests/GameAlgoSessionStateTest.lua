@@ -441,4 +441,78 @@ do
     equal(newEnd.payload.snapshotSeq, 1)
 end
 
+-- 6. Session-state checkpoint writes respect exponential retry backoff when disk writes fail
+do
+    local savedFile = _G.File
+    local writeAttempts = 0
+    local failWrites = false
+    local memFiles = {}
+    _G.File = function(name, mode)
+        local buf = memFiles[name] or ""
+        return {
+            IsOpen = function()
+                if mode == FILE_WRITE and failWrites then
+                    writeAttempts = writeAttempts + 1
+                    return false
+                end
+                return mode == FILE_WRITE or memFiles[name] ~= nil
+            end,
+            ReadString = function() return buf end,
+            WriteString = function(_, v) buf = v; memFiles[name] = v end,
+            Flush = function() memFiles[name] = buf end,
+            Close = function() end,
+        }
+    end
+    local ok, err = pcall(function()
+        local currentTime = 500000
+        local transport = {
+            Request = function(req, cb)
+                if req.url:find("/v1/config", 1, true) then
+                    cb(nil, { status = 200, body = cjson.encode({ contextId = "ctx-backoff", configVersion = "v1", ttlSeconds = 300, experiments = {}, configFiles = {} }), headers = {} })
+                else
+                    local b = cjson.decode(req.body)
+                    cb(nil, { status = 200, body = cjson.encode({ ok = true, accepted = b.events and #b.events or 0 }), headers = {} })
+                end
+            end,
+        }
+        local sdk = dofile("lua/GameAlgo.lua")
+        sdk.Init({
+            gameKey = "ga_live_lua_backoff",
+            userId = "u-backoff",
+            sessionId = "s-backoff",
+            experimentIntegrationVersion = 1,
+            transport = transport,
+            autoFetch = false,
+            preloadConfigFiles = false,
+            flushIntervalMs = 60000,
+            nowMs = function() return currentTime end,
+            logger = function() end,
+        })
+        sdk.FetchConfig(function(e) assert(e == nil, tostring(e)) end)
+        failWrites = true
+        -- First failure on SetPage triggers 2s backoff (2000ms)
+        sdk.SetPage("关卡1", { phase = "gameplay" })
+        local attemptsAfterFirst = writeAttempts
+        assert(attemptsAfterFirst >= 1, "first dirty SetPage must attempt checkpoint write")
+        -- Second failure at +2.1s triggers 4s backoff (4000ms)
+        currentTime = currentTime + 2100
+        tickForeground(2.1)
+        local attemptsAfterSecond = writeAttempts
+        assert(attemptsAfterSecond > attemptsAfterFirst, "must retry once after 2s backoff")
+        -- Within 4s backoff (+1.6s and +3.2s, both > 1.5s throttle), Update and SetPage MUST NOT bypass backoff
+        currentTime = currentTime + 1600
+        tickForeground(1.6)
+        sdk.SetPage("关卡2", { phase = "gameplay" })
+        currentTime = currentTime + 1600
+        tickForeground(1.6)
+        equal(writeAttempts, attemptsAfterSecond, "must not bypass 4s exponential retry backoff via 1.5s session-state throttle")
+        -- After 4s backoff elapses (+1.0s => 4.2s since 2nd attempt), retries once more
+        currentTime = currentTime + 1000
+        tickForeground(1.0)
+        assert(writeAttempts > attemptsAfterSecond, "must retry once after 4s backoff elapses")
+    end)
+    _G.File = savedFile
+    assert(ok, err)
+end
+
 print("Lua session state tests passed")
