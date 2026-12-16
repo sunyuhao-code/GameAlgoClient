@@ -45,7 +45,7 @@ local GameAlgo = {}
 local unpackArgs = table.unpack or unpack
 
 local SDK_VERSION = "2.6.0-lua"
-local DEFAULT_BASE_URL = "https://gamegrowth.dirichlet.cn"
+local DEFAULT_BASE_URL = "https://game-algo-sdk.dictapis.cn"
 local DEFAULT_FLUSH_INTERVAL_MS = 5000
 local DEFAULT_FLUSH_TIMEOUT_MS = 15000
 local MAX_HTTP_BATCH_SIZE = 100
