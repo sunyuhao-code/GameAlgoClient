@@ -2735,23 +2735,44 @@ function GameAlgo.Init(options)
             }), nil, nil, false, state_.sessionAttribution, true, {
                 allowEvictHeartbeat = true,
             })
-            -- The ending must be durable in the queue before the next instance replaces
-            -- this queue: otherwise the discarded event and the older on-disk checkpoint
-            -- would permanently under-report the session that just ran.
-            local committed = closed
-                and finalizeSessionEndCheckpoint(closeEvent, true, previousDurationMs, true)
-            if not committed then
-                discardUncommittedSessionEnd(closeEvent)
-                error("cannot reinitialize GameAlgo: previous session ending was not persisted"
-                    .. (closeError and (" (" .. tostring(closeError) .. ")") or ""))
+            local queueFull = not closed
+                and type(closeError) == "string"
+                and closeError:find("event queue is full", 1, true) ~= nil
+            if queueFull then
+                -- Backpressure (e.g. offline device with a full queue) is not a disk write
+                -- failure: degrade like lifecycle session_end so re-Init never crashes host
+                -- login/account-switch flows.
+                logTo(state_.logger or options.logger, "reinit session_end skipped: " .. tostring(closeError))
+            else
+                -- The ending must be durable in the queue before the next instance replaces
+                -- this queue: otherwise the discarded event and the older on-disk checkpoint
+                -- would permanently under-report the session that just ran.
+                local committed = closed
+                    and finalizeSessionEndCheckpoint(closeEvent, true, previousDurationMs, true)
+                if not committed then
+                    discardUncommittedSessionEnd(closeEvent)
+                    error("cannot reinitialize GameAlgo: previous session ending was not persisted"
+                        .. (closeError and (" (" .. tostring(closeError) .. ")") or ""))
+                end
             end
         end
     end
     if state_.storageReady and state_.initializationComplete then
-        pcall(adFunnel_.economy.flushBucketsToQueue, "reinit", true)
-        pcall(adFunnel_.flushPendingOffers, true)
-        persistEventQueue()
-        flushAutomaticStorage()
+        local reinitLogger = state_.logger or options.logger
+        local ecoOk, ecoErr = pcall(adFunnel_.economy.flushBucketsToQueue, "reinit", true)
+        if not ecoOk then
+            logTo(reinitLogger, "reinit economy flush failed: " .. tostring(ecoErr))
+        end
+        local offerOk, offerErr = pcall(adFunnel_.flushPendingOffers, true)
+        if not offerOk then
+            logTo(reinitLogger, "reinit ad offer flush failed: " .. tostring(offerErr))
+        end
+        if not persistEventQueue() then
+            logTo(reinitLogger, "reinit event queue persist failed after economy/ad flush")
+        end
+        if not flushAutomaticStorage() then
+            logTo(reinitLogger, "reinit storage flush failed after economy/ad flush")
+        end
     end
 
     local storage = state_.storage
@@ -3788,6 +3809,7 @@ function GameAlgo.TrackAdOffer(adPlacementId, payload, extra)
     end
 
     -- Check 1s debounce BEFORE preparePayload() so per-frame hot-path calls skip deep-copy & cjson.encode.
+    -- Note: debounced calls within the 1s window return (true, nil) immediately without validating payload.
     local placementKey = adFunnel_.offerPlacementKey(adPlacementId, payload)
     local currentTime = clockMs()
     local lastSeen = state_.adOfferLastSeenAtMs[placementKey]

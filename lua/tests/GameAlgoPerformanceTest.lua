@@ -290,6 +290,93 @@ local sandboxOk, sandboxErr = pcall(function()
     assert(type(cStatus.lastError) == "string" and #cStatus.lastError > 0, "expected lastError diagnostic on corrupt budget")
     assert(#corruptLogs == 1, "expected throttled single diagnostic warning log, got " .. tostring(#corruptLogs))
     corruptDelivery:dispose()
+
+    -- Structurally corrupt budget records ({"day":123}, {"day":"x"}, "null") also record lastError & log once (N3)
+    for _, rawCase in ipairs({ '{"day":123}', '{"day":"x","diagnostics":0,"errors":0,"minute":0,"minuteErrors":0,"types":{},"keys":[]}', "null" }) do
+        local badKv = { ["gamepropel-perf-v1:game:badstruct"] = rawCase }
+        local badStore = PerformanceBudgetStore.new({
+            GetItem = function(_, k) return badKv[k] end,
+            SetItem = function(_, k, v) badKv[k] = v; return true end,
+        })
+        local badLogs = {}
+        local badTracked = 0
+        local badDelivery = PerformanceDelivery.new({
+            scope = "game:badstruct",
+            sessionId = "s-badstruct",
+            now = function() return wallMs end,
+            logger = function(msg) badLogs[#badLogs + 1] = msg end,
+            track = function() badTracked = badTracked + 1; return true end,
+            isCurrentIdentity = function() return true end,
+            storage = badStore,
+        })
+        assert(badDelivery:accept({ id = "b1", type = "_sdk_perf_window", sessionId = "s-badstruct", payload = { build_id = "1" } }) == "accepted")
+        badDelivery:update()
+        assert(badTracked == 0, "structurally corrupt budget must fail closed for: " .. rawCase)
+        local bStatus = badDelivery:status()
+        assert(bStatus.dropped == 1)
+        assert(type(bStatus.lastError) == "string" and #bStatus.lastError > 0, "expected lastError for corrupt case: " .. rawCase)
+        assert(#badLogs == 1, "expected single warning log for corrupt case: " .. rawCase)
+        badDelivery:dispose()
+    end
+
+    -- Non-durable storage write (SetItem returns false) records lastError & logs once (N3)
+    local ndStore = PerformanceBudgetStore.new({
+        GetItem = function() return nil end,
+        SetItem = function() return false end,
+    })
+    local ndLogs = {}
+    local ndTracked = 0
+    local ndDelivery = PerformanceDelivery.new({
+        scope = "game:nondurable",
+        sessionId = "s-nd",
+        now = function() return wallMs end,
+        logger = function(msg) ndLogs[#ndLogs + 1] = msg end,
+        track = function() ndTracked = ndTracked + 1; return true end,
+        isCurrentIdentity = function() return true end,
+        storage = ndStore,
+    })
+    assert(ndDelivery:accept({ id = "nd1", type = "_sdk_perf_window", sessionId = "s-nd", payload = { build_id = "1" } }) == "accepted")
+    ndDelivery:update()
+    assert(ndTracked == 0, "non-durable storage write must fail closed")
+    local ndStatus = ndDelivery:status()
+    assert(ndStatus.dropped == 1)
+    assert(type(ndStatus.lastError) == "string" and ndStatus.lastError:find("not durable", 1, true))
+    assert(#ndLogs == 1)
+    ndDelivery:dispose()
+
+    -- Normal daily quota exhaustion stays quiet (no lastError, no warning log) (N3)
+    local qKv = {}
+    local qStore = PerformanceBudgetStore.new({
+        GetItem = function(_, k) return qKv[k] end,
+        SetItem = function(_, k, v) qKv[k] = v; return true end,
+    })
+    local qLogs = {}
+    local qTracked = 0
+    local qDelivery = PerformanceDelivery.new({
+        scope = "game:exhausted",
+        sessionId = "s-ex",
+        now = function() return wallMs end,
+        logger = function(msg) qLogs[#qLogs + 1] = msg end,
+        track = function() qTracked = qTracked + 1; return true end,
+        isCurrentIdentity = function() return true end,
+        storage = qStore,
+    })
+    -- _sdk_perf_loading cap is 4 per day; 5th distinct loading event is quietly dropped as exhausted
+    for i = 1, 5 do
+        assert(qDelivery:accept({
+            id = "ld-" .. i,
+            type = "_sdk_perf_loading",
+            sessionId = "s-ex",
+            payload = { build_id = "1", loading_name = "scene_" .. i },
+        }) == "accepted")
+    end
+    qDelivery:update()
+    assert(qTracked == 4, "expected 4 admitted loading events, got " .. tostring(qTracked))
+    local qStatus = qDelivery:status()
+    assert(qStatus.dropped == 1)
+    assert(qStatus.lastError == nil, "normal quota exhaustion must not set lastError, got: " .. tostring(qStatus.lastError))
+    assert(#qLogs == 0, "normal quota exhaustion must not emit warning logs, got: " .. tostring(#qLogs))
+    qDelivery:dispose()
 end)
 _G.os = savedOs
 assert(sandboxOk, sandboxErr)

@@ -1518,4 +1518,42 @@ do
     fileSystem, Node = previousFileSystem, previousNode
 end
 
+-- Re-Init with a full offline event queue degrades session_end with a warning instead of throwing (N1).
+do
+    local logs = {}
+    local harness = makeSdk(function() return { request = "held" } end, {
+        gameKey = "ga_live_reinit_full_queue",
+        userId = "reinit-full-user",
+        maxQueueSize = 4,
+        logger = function(msg) logs[#logs + 1] = tostring(msg) end,
+    })
+    -- Fill queue to capacity (maxQueueSize = 4) and advance foreground time so re-Init wants a session_end.
+    assert(harness.sdk.Track("evt_1", {}))
+    assert(harness.sdk.Track("evt_2", {}))
+    assert(harness.sdk.Track("evt_3", {}))
+    assert(harness.sdk.Track("evt_4", {}))
+    equal(harness.sdk.Snapshot().queuedEvents, 4)
+    harness.sdk.Update(5)
+
+    local reinitOk, reinitErr = pcall(harness.sdk.Init, {
+        gameKey = "ga_live_reinit_full_queue",
+        userId = "reinit-full-user",
+        accountUserId = "acc-after-login",
+        experimentIntegrationVersion = 1,
+        autoFetch = false,
+        maxQueueSize = 4,
+        transport = harness.transport,
+        logger = function(msg) logs[#logs + 1] = tostring(msg) end,
+    })
+    assert(reinitOk, "re-Init must degrade gracefully when queue is full, got error: " .. tostring(reinitErr))
+    local sawSkipLog = false
+    for _, msg in ipairs(logs) do
+        if msg:find("reinit session_end skipped", 1, true) then
+            sawSkipLog = true
+            break
+        end
+    end
+    assert(sawSkipLog, "expected warning log when reinit session_end is skipped due to full queue")
+end
+
 print("Lua SDK flush recovery tests passed")

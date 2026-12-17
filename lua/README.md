@@ -120,7 +120,18 @@ gaq_*.json
 - 快照与事件分块均采用两个交替写入的本地文件，关闭文件后重新读取并核对完整内容，再提交银行切换；重启时选择最新有效版本。每块最多 100 条事件，追加、context 绑定和 ACK 只保存受影响块。新分块全部保存成功后才发布目录。
 - HTTP `/v1/events/batch` 负责补报：发送前保存本地，按批次完成策略收到有效 ACK 后删除；失败或超时保持原事件重试。写入失败会保留内存状态供后续保存，存盘或发起请求均不等于服务端已接收。
 - 本地旧 JSONL 会迁移为分块；所有新块写入成功前保留完整 JSONL 检查点，迁移中断后可重启恢复。旧快照中的云同步标记被忽略，下一次本地写入会清除这些标记；只在云端存在的数据不会再读取。
-- `File` 不可用时只提供当前进程内存兜底，HTTP 仍可上报，退出后不保证恢复。重新 `Init()` 时按游戏和用户保留内存队列；有 File 时先保存旧队列（包括在途请求期间新增的事件），保存失败则抛错并保留旧实例供重试。重新初始化后请重新取得 DDA 控制器。
+- `File` 不可用时只提供当前进程内存兜底，HTTP 仍可上报，退出后不保证恢复。重新 `Init()` 时按游戏和用户保留内存队列；有 File 时先保存旧队列（包括在途请求期间新增的事件），仅在本地写盘失败时抛错并保留旧实例供重试；若仅本地事件队列已满（如离线积压），会降级跳过本次 `reinit` 的 `session_end` 并记警告后继续完成初始化。重新初始化后请重新取得 DDA 控制器；在登录/切号等关键业务流程中建议用 `pcall` 包裹重新 `Init()`：
+
+```lua
+local ok, err = pcall(GameAlgo.Init, {
+    gameKey = "ga_live_xxx",
+    experimentIntegrationVersion = 1,
+    accountUserId = currentAccountId,
+})
+if not ok then
+    print("[GameAlgo] re-Init deferred:", err)
+end
+```
 - 玩家、会话及事件 ID 由 SDK 私有哈希状态、计数器、时钟和 VM 地址熵生成，不调用宿主的 `math.random()` / `math.randomseed()`。SDK identifiers neither consume nor reseed the game's global RNG.
 
 接入代码不要自行探测单机/联网模式，也不要给 `GameAlgo.Init` 传 `storage`；SDK 自动管理本地 File 存储，传入适配器会报错。
