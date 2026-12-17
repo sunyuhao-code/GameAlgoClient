@@ -1520,20 +1520,29 @@ end
 
 -- Re-Init with a full offline event queue degrades session_end with a warning instead of throwing (N1).
 do
-    local logs = {}
+    local handlers
+    local previousNode = Node
+    Node = function()
+        return { CreateScriptObject = function()
+            return { SubscribeToEvent = function(_, eventName, callback)
+                handlers = handlers or {}
+                handlers[eventName] = callback
+            end }
+        end }
+    end
     local harness = makeSdk(function() return { request = "held" } end, {
         gameKey = "ga_live_reinit_full_queue",
         userId = "reinit-full-user",
         maxQueueSize = 4,
-        logger = function(msg) logs[#logs + 1] = tostring(msg) end,
+        maxBatchSize = 4,
     })
-    -- Fill queue to capacity (maxQueueSize = 4) and advance foreground time so re-Init wants a session_end.
-    assert(harness.sdk.Track("evt_1", {}))
-    assert(harness.sdk.Track("evt_2", {}))
-    assert(harness.sdk.Track("evt_3", {}))
+    assert(type(handlers and handlers.Update) == "function", "automatic Update handler must be registered")
+    for index = 1, 3 do assert(harness.sdk.Track("evt_" .. index, {})) end
+    -- Foreground time only accumulates through the host Update event's TimeStep.
+    handlers.Update("Update", nil, { GetFloat = function() return 2 end })
     assert(harness.sdk.Track("evt_4", {}))
     equal(harness.sdk.Snapshot().queuedEvents, 4)
-    harness.sdk.Update(5)
+    assert(harness.sdk.GetForegroundTimeMs() > 0, "re-Init must have foreground time to close")
 
     local reinitOk, reinitErr = pcall(harness.sdk.Init, {
         gameKey = "ga_live_reinit_full_queue",
@@ -1542,18 +1551,17 @@ do
         experimentIntegrationVersion = 1,
         autoFetch = false,
         maxQueueSize = 4,
+        maxBatchSize = 4,
         transport = harness.transport,
-        logger = function(msg) logs[#logs + 1] = tostring(msg) end,
     })
     assert(reinitOk, "re-Init must degrade gracefully when queue is full, got error: " .. tostring(reinitErr))
+    -- The warning is emitted through the previous instance's logger, i.e. the harness logger.
     local sawSkipLog = false
-    for _, msg in ipairs(logs) do
-        if msg:find("reinit session_end skipped", 1, true) then
-            sawSkipLog = true
-            break
-        end
+    for _, msg in ipairs(harness.logs) do
+        if msg:find("reinit session_end skipped", 1, true) then sawSkipLog = true; break end
     end
     assert(sawSkipLog, "expected warning log when reinit session_end is skipped due to full queue")
+    Node = previousNode
 end
 
 print("Lua SDK flush recovery tests passed")
