@@ -2058,3 +2058,136 @@ test("non-busy 1003 errors (such as ad expired or invalid) still perform reload 
   await h.client.flush();
   assert.deepEqual(h.events().map(e => e.payload?.trackId), ["recovered-from-1003-expired"]);
 });
+
+test("Group B: 15s + fresh visible isTrusted interaction recovers silent missed onClose without false positives", async t => {
+  const h = await timedHarness(t);
+  h.client.close();
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const prevDocument = (globalThis as { document?: unknown }).document;
+  const docListeners = new Map<string, Set<(event?: unknown) => void>>();
+  const fakeWindow = {
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const fakeDocument = {
+    visibilityState: "visible",
+    addEventListener(type: string, cb: (event?: unknown) => void) {
+      let set = docListeners.get(type);
+      if (!set) { set = new Set(); docListeners.set(type, set); }
+      set.add(cb);
+    },
+    removeEventListener(type: string, cb: (event?: unknown) => void) {
+      docListeners.get(type)?.delete(cb);
+    },
+  };
+  (globalThis as { window?: unknown }).window = fakeWindow;
+  (globalThis as { document?: unknown }).document = fakeDocument;
+  t.after(() => {
+    (globalThis as { window?: unknown }).window = prevWindow;
+    (globalThis as { document?: unknown }).document = prevDocument;
+  });
+
+  const emitDoc = (type: string, event: unknown) => { for (const cb of docListeners.get(type) ?? []) cb(event); };
+  const client = h.makeClient({ now: () => h.clock.now, autoLifecycle: true });
+  t.after(() => client.close());
+  assert.equal(await client.waitForReady(), true);
+
+  const space = client.createAdSpace({ adUnitId: "interaction-grace-unit" });
+  h.clock.now = 10_000;
+  let staleCloses = 0;
+  await space.show(placement, { onClose() { staleCloses++; } });
+  const orphanedClose = h.ads[0].closeCallbacks[0];
+
+  // 1. Before 15s grace, even a trusted tap must NOT evict the active playback.
+  h.clock.now = 24_999;
+  emitDoc("pointerdown", { isTrusted: true });
+  await assert.rejects(space.show(placement), /busy/);
+
+  // 2. After 15s grace, an untrusted synthetic click must NOT evict.
+  h.clock.now = 26_000;
+  emitDoc("pointerdown", { isTrusted: false });
+  await assert.rejects(space.show(placement), /busy/);
+
+  // 3. After 15s grace, a trusted tap while document is hidden must NOT evict.
+  fakeDocument.visibilityState = "hidden";
+  emitDoc("pointerdown", { isTrusted: true });
+  await assert.rejects(space.show(placement), /busy/);
+  fakeDocument.visibilityState = "visible";
+
+  // 4. A trusted tap that is older than the 2s freshness window must NOT allow a later timer call to evict.
+  h.clock.now = 26_000;
+  emitDoc("pointerdown", { isTrusted: true });
+  h.clock.now = 28_001;
+  await assert.rejects(space.show(placement), /busy/);
+
+  // 5. A fresh visible isTrusted tap after 15s immediately recovers the orphaned lock on click!
+  h.clock.now = 30_000;
+  emitDoc("pointerdown", { isTrusted: true });
+  h.clock.now = 30_050;
+  await space.show(placement);
+  assert.equal(h.ads.length, 2);
+  assert.equal(h.ads[0].calls.filter(c => c === "destroy").length, 1);
+  assert.ok(h.logs.some(line => line.includes("stale playback recovered reason=interaction_grace(")));
+
+  // Orphaned close cannot fire or report after recovery.
+  orphanedClose({ isEnded: true, trackId: "orphaned-interaction-close" });
+  assert.equal(staleCloses, 0);
+
+  h.ads[1].close({ isEnded: true, trackId: "recovered-via-interaction" });
+  await client.flush();
+  assert.deepEqual(h.events().map(e => e.payload?.trackId), ["recovered-via-interaction"]);
+});
+
+test("Group B: trusted taps never interrupt an in-flight slow load and busy ad_fail carries diagnostics", async t => {
+  const h = await timedLifecycleHarness(t);
+  const slowLoad = deferred();
+  const create = h.host.createRewardedVideoAd;
+  h.host.createRewardedVideoAd = function (options) {
+    const ad = create.call(this, options);
+    if (h.ads.length === 1) {
+      ad.load = () => {
+        h.ads[0].calls.push("load");
+        return slowLoad.promise;
+      };
+    }
+    return ad;
+  };
+  const space = h.client.createAdSpace({ adUnitId: "diag-unit-a" });
+  const otherSpace = h.client.createAdSpace({ adUnitId: "diag-unit-b" });
+
+  h.clock.now = 1_000;
+  const firstShow = space.show(placement);
+  await waitUntil(() => h.ads[0]?.calls.includes("load") === true);
+
+  // Busy during load phase -> reports busyPhase="load" and does NOT destroy/rebuild the loading instance.
+  h.clock.now = 6_000;
+  await assert.rejects(space.show(placement), /busy/);
+  assert.equal(h.ads[0].calls.filter(c => c === "destroy").length, 0);
+
+  // Finish loading and resolve show(), then background and trigger busy + unit_switch busy.
+  slowLoad.resolve();
+  await firstShow;
+  h.clock.now = 9_000;
+  h.hide();
+  h.clock.now = 12_000;
+  await assert.rejects(space.show(placement), /busy/);
+  await assert.rejects(otherSpace.show(placement), /busy/);
+
+  h.ads[0].close({ isEnded: true, trackId: "diag-ok" });
+  await h.client.flush();
+
+  const busyFails = h.requests.flatMap(r => r.events).filter(e => e.eventType === "ad_fail" && e.payload?.reason === "busy");
+  assert.equal(busyFails.length, 3);
+  assert.equal(busyFails[0].payload?.busyPhase, "load");
+  assert.equal(busyFails[0].payload?.lockAgeMs, 5000);
+  assert.equal(busyFails[0].payload?.sawBackground, false);
+  assert.equal(busyFails[0].payload?.sawForeground, false);
+
+  assert.equal(busyFails[1].payload?.busyPhase, "show_resolved");
+  assert.equal(busyFails[1].payload?.lockAgeMs, 11000);
+  assert.equal(busyFails[1].payload?.sawBackground, true);
+  assert.equal(busyFails[1].payload?.sawForeground, false);
+
+  assert.equal(busyFails[2].payload?.busyPhase, "unit_switch");
+  assert.equal(busyFails[2].payload?.sawBackground, true);
+});

@@ -13,20 +13,30 @@ export type NativeRewardVideoAd = {
 };
 export type RewardVideoHost = { createRewardedVideoAd: (options: { adUnitId: string }) => NativeRewardVideoAd };
 type LoadResult = { ok: true } | { ok: false; values: unknown[] };
+export type RewardVideoBusyPhase = "load" | "show_pending" | "show_resolved" | "unit_switch";
+export type RewardVideoBusyDiagnostics = {
+  busyPhase: RewardVideoBusyPhase;
+  lockAgeMs?: number;
+  sawBackground?: boolean;
+  sawForeground?: boolean;
+};
 type LoadOperation = {
   promise: Promise<LoadResult>;
   resolve: (value: LoadResult) => void;
   reject: (error: unknown) => void;
   background: boolean;
+  startedAt: number;
   timer?: ReturnType<typeof setTimeout>;
 };
 type ActivePlayback = {
   owner: RewardVideoAdPool;
   lease: RewardVideoPlayback;
+  startedAt: number;
   showStartedAt?: number;
   showResolvedAt?: number;
   backgroundedDuringShow?: boolean;
   foregroundReturnedAt?: number;
+  lastTrustedInteractionAt?: number;
   recoverStale?: () => void;
   cancelShowWait?: () => void;
 };
@@ -35,7 +45,13 @@ const PRELOAD_LOAD_TIMEOUT_MS = 30_000;
 export const DEFAULT_SHOW_LOAD_TIMEOUT_MS = 15_000;
 export const STALE_FOREGROUND_GRACE_MS = 5_000;
 export const STALE_PENDING_SHOW_FOREGROUND_GRACE_MS = 15_000;
+export const STALE_INTERACTION_GRACE_MS = 15_000;
+export const TRUSTED_INTERACTION_WINDOW_MS = 2_000;
 export const STALE_PLAYBACK_HARD_TIMEOUT_MS = 120_000;
+
+function createBusyError(busyDiagnostics: RewardVideoBusyDiagnostics): Error {
+  return Object.assign(new Error("Host rewarded ad is busy"), { busyDiagnostics });
+}
 
 export type RewardVideoLoadOptions = {
   timeoutMs?: number;
@@ -146,9 +162,26 @@ export class RewardVideoAdPool {
     }
   }
 
+  /**
+   * Record a verified user interaction (e.g. DOM `isTrusted` pointer/touch/key event)
+   * while the game view is visible. Used strictly as a fallback signal when a host drops
+   * onClose without firing any background/foreground lifecycle event.
+   */
+  notifyUserInteraction(): void {
+    if (this.closed) return;
+    const now = this.safeNow();
+    for (const slot of this.activeSlots()) {
+      if (slot.playback) {
+        slot.playback.lastTrustedInteractionAt = now;
+      }
+    }
+  }
+
   begin(adUnitId: string): RewardVideoPlayback {
     const slot = this.acquire(adUnitId, true);
-    if (slot.playback) throw new Error("Host rewarded ad is busy");
+    if (slot.playback) {
+      throw createBusyError(this.describeBusy(slot, false));
+    }
     const playback: RewardVideoPlayback = {
       ad: slot.ad,
       get ready() { return slot.ready; },
@@ -169,6 +202,7 @@ export class RewardVideoAdPool {
           slot.playback.showResolvedAt = undefined;
           slot.playback.foregroundReturnedAt = undefined;
           slot.playback.backgroundedDuringShow = false;
+          slot.playback.lastTrustedInteractionAt = undefined;
         }
       },
       markShowStarted: (recoverStale) => {
@@ -218,7 +252,7 @@ export class RewardVideoAdPool {
         } else if (prepareNext) slot.prepare();
       },
     };
-    slot.playback = { owner: this, lease: playback };
+    slot.playback = { owner: this, lease: playback, startedAt: this.safeNow() };
     return playback;
   }
 
@@ -358,6 +392,32 @@ export class RewardVideoAdPool {
     return result;
   }
 
+  private describeBusy(slot: RewardVideoSlot, unitSwitch: boolean): RewardVideoBusyDiagnostics {
+    const now = this.safeNow();
+    const active = slot.playback;
+    if (active) {
+      const busyPhase: RewardVideoBusyPhase = unitSwitch
+        ? "unit_switch"
+        : active.showResolvedAt !== undefined
+          ? "show_resolved"
+          : active.showStartedAt !== undefined
+            ? "show_pending"
+            : "load";
+      return {
+        busyPhase,
+        lockAgeMs: Math.max(0, Math.round(now - active.startedAt)),
+        sawBackground: Boolean(active.backgroundedDuringShow),
+        sawForeground: active.foregroundReturnedAt !== undefined,
+      };
+    }
+    return {
+      busyPhase: unitSwitch ? "unit_switch" : "load",
+      ...(slot.loading ? { lockAgeMs: Math.max(0, Math.round(now - slot.loading.startedAt)) } : {}),
+      sawBackground: false,
+      sawForeground: false,
+    };
+  }
+
   private tryRecoverStalePlayback(slot: RewardVideoSlot): boolean {
     const active = slot.playback;
     if (!active) return false;
@@ -366,11 +426,19 @@ export class RewardVideoAdPool {
     if (active.showResolvedAt !== undefined) {
       const sinceShowMs = now - active.showResolvedAt;
       const sinceForegroundMs = active.foregroundReturnedAt !== undefined ? now - active.foregroundReturnedAt : undefined;
+      const interactionAt = active.lastTrustedInteractionAt;
+      const hasFreshPostGraceInteraction = sinceShowMs >= STALE_INTERACTION_GRACE_MS
+        && interactionAt !== undefined
+        && interactionAt >= active.showResolvedAt + STALE_INTERACTION_GRACE_MS
+        && now - interactionAt >= 0
+        && now - interactionAt <= TRUSTED_INTERACTION_WINDOW_MS;
       reason = sinceForegroundMs !== undefined && sinceForegroundMs >= STALE_FOREGROUND_GRACE_MS
         ? `foreground_grace(${Math.round(sinceForegroundMs)}ms)`
-        : sinceShowMs >= STALE_PLAYBACK_HARD_TIMEOUT_MS
-          ? `hard_timeout(${Math.round(sinceShowMs)}ms)`
-          : undefined;
+        : hasFreshPostGraceInteraction
+          ? `interaction_grace(${Math.round(sinceShowMs)}ms)`
+          : sinceShowMs >= STALE_PLAYBACK_HARD_TIMEOUT_MS
+            ? `hard_timeout(${Math.round(sinceShowMs)}ms)`
+            : undefined;
     } else if (active.showStartedAt !== undefined) {
       // Unresolved show() does not retire on the short 5s resolved-show grace,
       // but if the host backgrounded during show() and returned to foreground without
@@ -412,7 +480,7 @@ export class RewardVideoAdPool {
       // Only active playback or an explicit foreground load blocks switching units.
       // An automatic background preload can be safely retired when the user requests another unit.
       if (slot.playback || (slot.loading && !slot.loading.background)) {
-        throw new Error("Host rewarded ad is busy");
+        throw createBusyError(this.describeBusy(slot, true));
       }
       if (!slot.ad.destroy) throw new Error("Host host cannot switch rewarded ad units without destroy");
       slot.destroy();
@@ -503,7 +571,7 @@ class RewardVideoSlot {
       return this.loading.promise;
     }
     const operation: LoadOperation = {
-      promise: undefined!, resolve: undefined!, reject: undefined!, background: requireReady,
+      promise: undefined!, resolve: undefined!, reject: undefined!, background: requireReady, startedAt: Date.now(),
     };
     operation.promise = new Promise<LoadResult>((resolve, reject) => {
       operation.resolve = resolve;

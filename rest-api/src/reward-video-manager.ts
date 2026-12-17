@@ -4,6 +4,8 @@ import {
   DEFAULT_SHOW_LOAD_TIMEOUT_MS,
   RewardVideoAdPool,
   validateRewardVideoAdUnit,
+  type RewardVideoBusyDiagnostics,
+  type RewardVideoBusyPhase,
   type RewardVideoHost,
   type RewardVideoCallback,
   type RewardVideoPlayback,
@@ -27,6 +29,10 @@ export type RewardVideoFailDetails = {
   errorCode?: string | number;
   errorMessage?: string;
   adElapsedMs?: number;
+  busyPhase?: RewardVideoBusyPhase;
+  lockAgeMs?: number;
+  sawBackground?: boolean;
+  sawForeground?: boolean;
 };
 type ManagerOptions = {
   host: () => RewardVideoHost | undefined;
@@ -40,16 +46,21 @@ type ManagerOptions = {
 
 const MAX_AD_FAIL_ERROR_MESSAGE_LENGTH = 256;
 
-function extractFailDetails(source: unknown): { errorCode?: string | number; errorMessage?: string } {
+function extractFailDetails(source: unknown): RewardVideoFailDetails {
   const candidate = Array.isArray(source) ? source[0] : source;
   if (candidate instanceof Error) {
     const code = (candidate as { code?: unknown; errCode?: unknown }).errCode
       ?? (candidate as { code?: unknown }).code;
     const errorCode = typeof code === "string" || typeof code === "number" ? code : undefined;
     const msg = candidate.message.trim();
+    const busy = (candidate as { busyDiagnostics?: RewardVideoBusyDiagnostics }).busyDiagnostics;
     return {
       ...(errorCode !== undefined ? { errorCode } : {}),
       ...(msg ? { errorMessage: msg.slice(0, MAX_AD_FAIL_ERROR_MESSAGE_LENGTH) } : {}),
+      ...(busy?.busyPhase ? { busyPhase: busy.busyPhase } : {}),
+      ...(typeof busy?.lockAgeMs === "number" && Number.isFinite(busy.lockAgeMs) ? { lockAgeMs: busy.lockAgeMs } : {}),
+      ...(typeof busy?.sawBackground === "boolean" ? { sawBackground: busy.sawBackground } : {}),
+      ...(typeof busy?.sawForeground === "boolean" ? { sawForeground: busy.sawForeground } : {}),
     };
   }
   if (candidate && typeof candidate === "object") {
@@ -129,6 +140,11 @@ export class RewardVideoManager {
   notifyForeground(): void {
     if (this.closed) return;
     this.rewardVideoAds.notifyForeground();
+  }
+
+  notifyUserInteraction(): void {
+    if (this.closed) return;
+    this.rewardVideoAds.notifyUserInteraction();
   }
 
   /** Bind a native ad unit and automatically prepare it without blocking startup. */
