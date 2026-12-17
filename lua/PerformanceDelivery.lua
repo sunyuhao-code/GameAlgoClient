@@ -41,6 +41,8 @@ function Delivery.new(options)
         queue = {},
         accepted = 0,
         dropped = 0,
+        lastError = nil,
+        errorLogged = false,
         closed = false,
         busy = false,
     }, Delivery)
@@ -84,8 +86,14 @@ function Delivery:reserve(event)
     local now = self.o.now and self.o.now() or os.time() * 1000
     local day = formatUtcDay(math.floor(now / 1000))
     local allowed = false
+    -- Fail-closed by cross-platform performance delivery contract (performance/DELIVERY.md):
+    -- corrupt or unreadable budget records MUST reject admission rather than silently resetting
+    -- to an empty budget (which would let a persistently broken disk bypass daily rate limits).
     local committed = self.o.storage.transaction("gamepropel-perf-v1:" .. self.o.scope, function(raw)
         local state = raw and json.decode(raw) or emptyBudget(day)
+        if type(state) ~= "table" then
+            error("corrupt performance budget")
+        end
         if type(state.day) ~= "string" or state.day > day then
             return raw, false
         end
@@ -176,6 +184,8 @@ function Delivery:update()
             break
         end
         local ok, accepted = pcall(function()
+            -- Best-effort by design: reserve durable daily budget before tracker admission
+            -- so a full/unready tracker cannot trigger unbounded retries of the same fingerprint.
             return self.o.isCurrentIdentity()
                 and self:reserve(event)
                 and not self.closed
@@ -188,6 +198,13 @@ function Delivery:update()
                 self.accepted = self.accepted + 1
             else
                 self.dropped = self.dropped + 1
+                if not ok then
+                    self.lastError = tostring(accepted)
+                    if not self.errorLogged and type(self.o.logger) == "function" then
+                        self.errorLogged = true
+                        pcall(self.o.logger, "[GameAlgoPerf] performance delivery failed closed: " .. self.lastError)
+                    end
+                end
             end
         end
     end
@@ -206,6 +223,7 @@ function Delivery:status()
         pending = #self.queue,
         acceptedByTracker = self.accepted,
         dropped = self.dropped,
+        lastError = self.lastError,
         inFlight = self.busy,
     }
 end

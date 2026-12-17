@@ -587,6 +587,25 @@ do
     assert(#offersAfterRetry129 == offersBeforeRetry129 + 1, "rejected 129th ad_offer must not be silently debounced on immediate retry")
     assert(offersAfterRetry129[#offersAfterRetry129].payload.adPlacementId == rejectedId)
 
+    -- Hot-path debounce check happens BEFORE preparePayload/cjson.encode (0 JSON encodes on debounced frames)
+    now = now + 5000
+    assert(timed.TrackAdOffer(id, { scene = "hot_debounce", extra = { a = 1, b = 2 } }) == true)
+    local encodeCalls = 0
+    local origEncode = cjson.encode
+    cjson.encode = function(...)
+        encodeCalls = encodeCalls + 1
+        return origEncode(...)
+    end
+    local debouncedOk, debouncedErr = pcall(function()
+        for _ = 1, 20 do
+            now = now + 16
+            assert(timed.TrackAdOffer(id, { scene = "hot_debounce", extra = { a = 1, b = 2 } }) == true)
+        end
+    end)
+    cjson.encode = origEncode
+    assert(debouncedOk, debouncedErr)
+    assert(encodeCalls == 0, "debounced TrackAdOffer calls must skip preparePayload/cjson.encode, got " .. tostring(encodeCalls))
+
     -- P2 #2: Pending ad_offer preserves original sessionId across full-queue NewSession AND flushes before re-Init
     local offerHeldCbs = {}
     local offerHold = false

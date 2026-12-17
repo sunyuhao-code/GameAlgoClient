@@ -3775,24 +3775,29 @@ function GameAlgo.TrackAdOffer(adPlacementId, payload, extra)
     if adPlacementId == GameAlgo then
         adPlacementId, payload = payload, extra
     end
-    local merged, payloadError = preparePayload(payload)
-    if payloadError then return false, payloadError end
+    if payload ~= nil and type(payload) ~= "table" then
+        return false, "payload must be a table or nil"
+    end
     local increment = 1
-    if merged.offerCount ~= nil then
-        local count = merged.offerCount
+    if type(payload) == "table" and payload.offerCount ~= nil then
+        local count = payload.offerCount
         if type(count) ~= "number" or count ~= count or count < 1 or count > adFunnel_.MAX_OFFER_COUNT or count % 1 ~= 0 then
             return false, "offerCount must be an integer between 1 and " .. tostring(adFunnel_.MAX_OFFER_COUNT)
         end
         increment = count
-        merged.offerCount = nil
     end
 
-    local placementKey = adFunnel_.offerPlacementKey(adPlacementId, merged)
+    -- Check 1s debounce BEFORE preparePayload() so per-frame hot-path calls skip deep-copy & cjson.encode.
+    local placementKey = adFunnel_.offerPlacementKey(adPlacementId, payload)
     local currentTime = clockMs()
     local lastSeen = state_.adOfferLastSeenAtMs[placementKey]
     if lastSeen ~= nil and currentTime >= lastSeen and (currentTime - lastSeen) < adFunnel_.DEBOUNCE_MS then
         return true, nil
     end
+
+    local merged, payloadError = preparePayload(payload)
+    if payloadError then return false, payloadError end
+    merged.offerCount = nil
 
     local bucketKey = adFunnel_.offerContextPrefix() .. "\0" .. placementKey
     local existing = state_.adOfferPending[bucketKey]
@@ -5232,7 +5237,10 @@ end
 function adFunnel_.leaderboard.dispatchHttp(method, path, bodyTable, callback, onSuccess)
     local generation = state_.lifecycleGeneration
     return httpRequest(method, path, bodyTable, function(err, decoded, response)
-        if generation ~= state_.lifecycleGeneration then return end
+        if generation ~= state_.lifecycleGeneration then
+            safeCallback(callback, "SDK reinitialized during leaderboard request", nil, { status = 0 })
+            return
+        end
         if err then
             safeCallback(callback, tostring(err), decoded, response)
             return

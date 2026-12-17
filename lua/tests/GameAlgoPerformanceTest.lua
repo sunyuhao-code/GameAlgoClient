@@ -263,6 +263,33 @@ local sandboxOk, sandboxErr = pcall(function()
     delivery:update()
     assert(#tracked == 2, "duplicate fault fingerprint on same day must be deduplicated")
     delivery:dispose()
+
+    -- Corrupt persistent budget JSON fails closed (per performance/DELIVERY.md), records status().lastError, and logs once
+    local corruptKv = { ["gamepropel-perf-v1:game:corrupt"] = "{not-valid-json" }
+    local corruptStore = PerformanceBudgetStore.new({
+        GetItem = function(_, k) return corruptKv[k] end,
+        SetItem = function(_, k, v) corruptKv[k] = v; return true end,
+    })
+    local corruptLogs = {}
+    local corruptTracked = 0
+    local corruptDelivery = PerformanceDelivery.new({
+        scope = "game:corrupt",
+        sessionId = "s-corrupt",
+        now = function() return wallMs end,
+        logger = function(msg) corruptLogs[#corruptLogs + 1] = msg end,
+        track = function() corruptTracked = corruptTracked + 1; return true end,
+        isCurrentIdentity = function() return true end,
+        storage = corruptStore,
+    })
+    assert(corruptDelivery:accept({ id = "c1", type = "_sdk_perf_window", sessionId = "s-corrupt", payload = { build_id = "1" } }) == "accepted")
+    assert(corruptDelivery:accept({ id = "c2", type = "_sdk_perf_window", sessionId = "s-corrupt", payload = { build_id = "1" } }) == "accepted")
+    corruptDelivery:update()
+    assert(corruptTracked == 0, "corrupt budget must fail closed and admit 0 events")
+    local cStatus = corruptDelivery:status()
+    assert(cStatus.dropped == 2, "expected 2 dropped events on corrupt budget, got " .. tostring(cStatus.dropped))
+    assert(type(cStatus.lastError) == "string" and #cStatus.lastError > 0, "expected lastError diagnostic on corrupt budget")
+    assert(#corruptLogs == 1, "expected throttled single diagnostic warning log, got " .. tostring(#corruptLogs))
+    corruptDelivery:dispose()
 end)
 _G.os = savedOs
 assert(sandboxOk, sandboxErr)

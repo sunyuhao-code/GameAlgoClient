@@ -436,9 +436,9 @@ GameAlgo.Init({
     preloadConfigFiles = false,
     logger = function() end,
 })
-local staleCallbackFired = false
-assert(GameAlgo.SubmitScore("shared_board", 999, function()
-    staleCallbackFired = true
+local staleCallbackErr = nil
+assert(GameAlgo.SubmitScore("shared_board", 999, function(err)
+    staleCallbackErr = err
 end) == true)
 assert(deferredComplete ~= nil)
 
@@ -473,7 +473,8 @@ deferredComplete(nil, {
     }),
     headers = {},
 })
-assert(staleCallbackFired == false, "stale leaderboard callback from previous Init must be ignored")
+assert(staleCallbackErr == "SDK reinitialized during leaderboard request",
+    "stale leaderboard callback from previous Init must receive reinit error instead of hanging, got: " .. tostring(staleCallbackErr))
 -- And game B's submit MUST NOT be deduped by game A's stale response!
 local reqsBeforeGameB = #requests
 nextResponse = {
