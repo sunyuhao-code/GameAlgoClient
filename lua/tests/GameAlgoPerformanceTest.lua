@@ -54,6 +54,146 @@ assert(not fault.payload.breadcrumbs:find("secret", 1, true), "URL query leaked 
 assert(not fault.payload.breadcrumbs:find("#frag", 1, true), "URL fragment leaked in breadcrumbs")
 assert(fault.occurredAt == "2025-12-16T00:00:00.123Z", "unexpected occurredAt: " .. tostring(fault.occurredAt))
 
+-- 2b. P2 #6: scene (initial & setScene) and loading_name are scrubbed of URL query/tokens
+local sceneMonitor = Performance.new({
+    enabled = true,
+    sampleRate = 1,
+    faultSampleRate = 1,
+    sessionId = "sess-scene-scrub",
+    monitoringId = "mon-scene-scrub",
+    buildId = "2.7.0-lua",
+    scene = "https://demo.test/init?token=secret_init",
+    now = function() return monoMs end,
+    wallNow = function() return wallMs end,
+})
+local initEnv = sceneMonitor:pendingEvents()[1]
+assert(initEnv and initEnv.payload.scene == "https://demo.test/init",
+    "initial scene must scrub URL query, got: " .. tostring(initEnv and initEnv.payload.scene))
+sceneMonitor:setScene("https://demo.test/play?token=demo&k=ga_live_xyz")
+sceneMonitor:reportError("Err", "boom", "line 1")
+sceneMonitor:startLoading("https://cdn.test/lvl?sig=topsecret")
+monoMs = monoMs + 250
+sceneMonitor:endLoading("https://cdn.test/lvl?sig=topsecret")
+local sawFaultScene, sawLoadingName = false, false
+for _, ev in ipairs(sceneMonitor:pendingEvents()) do
+    if ev.type == "_sdk_perf_fault" then
+        assert(not tostring(ev.payload.scene):find("token=demo", 1, true), "setScene leaked query in payload.scene")
+        assert(ev.payload.scene == "https://demo.test/play", "unexpected scrubbed scene: " .. tostring(ev.payload.scene))
+        sawFaultScene = true
+    elseif ev.type == "_sdk_perf_loading" then
+        assert(not tostring(ev.payload.loading_name):find("topsecret", 1, true), "loading_name leaked URL query")
+        assert(ev.payload.loading_name == "https://cdn.test/lvl")
+        sawLoadingName = true
+    end
+end
+assert(sawFaultScene and sawLoadingName, "expected scrubbed fault scene and loading event")
+
+-- 2c. P1 #2: PerformanceBudgetStore rejects default MakerAutoStorage.New() and isolates Maker files from SDK purchases
+do
+    local disk = {}
+    local savedFile, savedRead, savedWrite, savedFs = _G.File, _G.FILE_READ, _G.FILE_WRITE, _G.fileSystem
+    local okIso, errIso = pcall(function()
+        _G.FILE_READ = 1
+        _G.FILE_WRITE = 2
+        _G.fileSystem = { FileExists = function(_, name) return disk[name] ~= nil end }
+        _G.File = function(name, mode)
+            local buf = mode == _G.FILE_WRITE and "" or (disk[name] or "")
+            local isOpen = (mode == _G.FILE_WRITE) or (disk[name] ~= nil)
+            return {
+                IsOpen = function() return isOpen end,
+                GetSize = function() return isOpen and (#buf + 1) or 0 end,
+                ReadString = function() return buf end,
+                WriteString = function(_, v) buf = tostring(v); disk[name] = buf; return true end,
+                Flush = function() disk[name] = buf; return true end,
+                Close = function() return true end,
+            }
+        end
+        local MakerAutoStorage = require("MakerAutoStorage")
+        local cjson = require("cjson")
+        local GameAlgo = dofile("lua/GameAlgo.lua")
+
+        -- Default MakerAutoStorage.New() must be rejected by PerformanceBudgetStore.new()
+        local rawDefault = MakerAutoStorage.New()
+        assertErrorContains(function() PerformanceBudgetStore.new(rawDefault) end,
+            "do not pass default MakerAutoStorage.New()", "PerformanceBudgetStore.new(default MakerAutoStorage)")
+
+        -- Isolated PerformanceBudgetStore.newMakerFile() never overwrites SDK persisted purchase events across restart
+        local heldRequests = {}
+        local holdEvents = true
+        local delivered = {}
+        local transport = {
+            Request = function(req, cb)
+                if req.url:find("/v1/config", 1, true) then
+                    cb(nil, { status = 200, body = cjson.encode({ contextId = "ctx-iso", configVersion = "v1", ttlSeconds = 300, experiments = {}, configFiles = {} }), headers = {} })
+                    return
+                end
+                local parsed = cjson.decode(req.body)
+                if holdEvents then
+                    heldRequests[#heldRequests + 1] = { parsed = parsed, cb = cb }
+                else
+                    for _, ev in ipairs(parsed.events or {}) do delivered[#delivered + 1] = ev end
+                    cb(nil, { status = 200, body = cjson.encode({ ok = true, accepted = #(parsed.events or {}) }), headers = {} })
+                end
+            end,
+        }
+        GameAlgo.Init({
+            gameKey = "ga_live_perf_iso",
+            userId = "u-iso",
+            sessionId = "s-iso-1",
+            experimentIntegrationVersion = 1,
+            transport = transport,
+            autoFetch = false,
+            preloadConfigFiles = false,
+            nowMs = function() return wallMs end,
+            logger = function() end,
+        })
+        GameAlgo.FetchConfig(function(e) assert(e == nil, tostring(e)) end)
+        assert(GameAlgo.TrackPurchase("gem_pack_1", 6.0, "CNY") == true)
+        GameAlgo.Flush() -- writes purchase to SDK snapshot & queue files, HTTP held in-flight
+
+        -- Now PerformanceDelivery persists daily budget via newMakerFile()
+        local isolatedBudgetStore = PerformanceBudgetStore.newMakerFile()
+        local perfMon = Performance.new({
+            enabled = true, sampleRate = 1, faultSampleRate = 1,
+            sessionId = "s-iso-1", monitoringId = "m-iso-1", buildId = "2.7.0-lua",
+            now = function() return monoMs end, wallNow = function() return wallMs end,
+        })
+        local perfDelivery = PerformanceDelivery.new({
+            scope = "game:u-iso", sessionId = "s-iso-1", now = function() return wallMs end,
+            track = function() return true end, isCurrentIdentity = function() return true end,
+            storage = isolatedBudgetStore,
+        })
+        for _, ev in ipairs(perfMon:pendingEvents()) do perfDelivery:accept(ev) end
+        perfDelivery:update()
+        assert(disk["gamealgo_perf_budget_v1.json"] ~= nil or disk["gamealgo_perf_budget_v1.backup.json"] ~= nil,
+            "isolated performance budget file must be written")
+
+        -- Simulate restart: reload SDK from disk and allow HTTP delivery -> purchase MUST survive!
+        holdEvents = false
+        local GameAlgoRestart = dofile("lua/GameAlgo.lua")
+        GameAlgoRestart.Init({
+            gameKey = "ga_live_perf_iso",
+            userId = "u-iso",
+            sessionId = "s-iso-2",
+            experimentIntegrationVersion = 1,
+            transport = transport,
+            autoFetch = false,
+            preloadConfigFiles = false,
+            nowMs = function() return wallMs + 5000 end,
+            logger = function() end,
+        })
+        GameAlgoRestart.FetchConfig(function(e) assert(e == nil, tostring(e)) end)
+        GameAlgoRestart.Flush()
+        local purchaseCount = 0
+        for _, ev in ipairs(delivered) do
+            if ev.eventType == "purchase" then purchaseCount = purchaseCount + 1 end
+        end
+        assert(purchaseCount == 1, "persisted purchase event must survive PerformanceBudgetStore writes, got " .. tostring(purchaseCount))
+    end)
+    _G.File, _G.FILE_READ, _G.FILE_WRITE, _G.fileSystem = savedFile, savedRead, savedWrite, savedFs
+    assert(okIso, errIso)
+end
+
 -- 3. Sandboxed Lua host without global `os` works with wallNow/now and errors clearly without them
 local savedOs = _G.os
 local sandboxOk, sandboxErr = pcall(function()

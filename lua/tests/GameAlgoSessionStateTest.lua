@@ -515,4 +515,82 @@ do
     assert(ok, err)
 end
 
+-- P2 #4: Idle rotation must NOT reuse a stale earlier background snapshot when the latest background failed,
+-- and a failed idle rotation (queue full) must retry automatically once queue drains.
+do
+    local heldCbs = {}
+    local holdEvents = false
+    local idleReqs = {}
+    local idleTime = 1797408000000
+    local idleTransport = {
+        Request = function(req, cb)
+            if req.url:find("/v1/config", 1, true) then
+                cb(nil, {
+                    status = 200,
+                    body = cjson.encode({ contextId = "ctx-idle-" .. tostring(#idleReqs), configVersion = "v1", ttlSeconds = 300, experiments = {}, configFiles = {} }),
+                    headers = {},
+                })
+                return
+            end
+            local parsed = cjson.decode(req.body)
+            idleReqs[#idleReqs + 1] = parsed
+            local finish = function()
+                cb(nil, { status = 200, body = cjson.encode({ ok = true, accepted = #(parsed.events or {}), rejected = 0, duplicates = 0 }), headers = {} })
+            end
+            if holdEvents then heldCbs[#heldCbs + 1] = finish else finish() end
+        end,
+    }
+    local idleSdk = dofile("lua/GameAlgo.lua")
+    idleSdk.Init({
+        gameKey = "ga_live_idle_retry",
+        userId = "u-idle-retry",
+        sessionId = "sess-idle-1",
+        experimentIntegrationVersion = 1,
+        transport = idleTransport,
+        maxQueueSize = 10,
+        maxBatchSize = 5,
+        sessionIdleTimeoutMs = 30000,
+        autoFetch = false,
+        preloadConfigFiles = false,
+        nowMs = function() return idleTime end,
+        logger = function() end,
+    })
+    idleSdk.FetchConfig(function(e) assert(e == nil, tostring(e)) end)
+    -- 1. Fill 8 ordinary slots (held in-flight) + 2 background snapshots at 2s to reach 10/10 full queue
+    holdEvents = true
+    for i = 1, 8 do assert(idleSdk.TrackEvent("fill_idle", { i = i }) == true) end
+    tickForeground(2)
+    idleTime = idleTime + 2000
+    triggerBackground() -- slot 9 (2s snapshot succeeds)
+    idleTime = idleTime + 500
+    idleSdk.Update() -- brief foreground return (< 30s)
+    triggerBackground() -- slot 10 (queue is now 10/10 full!)
+    -- 2. Return to foreground and play 10 more seconds (total 12s), then enter background while 10/10 full -> FAILS!
+    idleTime = idleTime + 500
+    tickForeground(10)
+    idleTime = idleTime + 10000
+    triggerBackground()
+    -- 3. Stay in background past 30s idle timeout, then return to foreground while queue is STILL full
+    idleTime = idleTime + 35000
+    idleSdk.Update()
+    equal(idleSdk.Snapshot().sessionId, "sess-idle-1", "idle rotation must defer while queue is completely full")
+    -- 4. Drain in-flight batch and advance past retry backoff -> idle rotation retries automatically and emits fresh 12s session_end!
+    holdEvents = false
+    for _, fn in ipairs(heldCbs) do fn() end
+    idleTime = idleTime + 6000
+    idleSdk.Update()
+    idleSdk.Flush()
+    assert(idleSdk.Snapshot().sessionId ~= "sess-idle-1", "idle rotation must succeed automatically on retry after queue drains")
+    local maxDurForSess1 = 0
+    for _, req in ipairs(idleReqs) do
+        for _, ev in ipairs(req.events or {}) do
+            if ev.eventType == "session_end" and ev.sessionId == "sess-idle-1" then
+                local dur = ev.payload and ev.payload.sessionDurationMs or 0
+                if dur > maxDurForSess1 then maxDurForSess1 = dur end
+            end
+        end
+    end
+    assert(maxDurForSess1 >= 12000, "idle rotation must emit fresh >=12000ms session_end instead of reusing stale 2s snapshot, got " .. tostring(maxDurForSess1))
+end
+
 print("Lua session state tests passed")

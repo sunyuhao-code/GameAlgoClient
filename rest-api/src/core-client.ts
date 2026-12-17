@@ -151,6 +151,7 @@ export class GameAlgoRestClient {
   private didLogUserId = false;
   private legacyMigrationPromise: Promise<void> | null = null;
   private readonly ddaControllers = new Map<string, GameAlgoDDAController>();
+  private leaderboardSubmitSeq = 0;
   private readonly leaderboardBestCache = new Map<string, {
     score: number;
     sortOrder: LeaderboardSortOrder;
@@ -159,6 +160,9 @@ export class GameAlgoRestClient {
     primaryPeriod: NonNullable<LeaderboardSubmitResponse["primaryPeriod"]>;
     periods: LeaderboardSubmitPeriodResult[];
     expiresAtMs: number;
+    reqSeq: number;
+    requestedReturnPeriod?: string;
+    defaultPrimaryPeriodType?: string;
   }>();
   readonly config: GameAlgoConfigReader;
   readonly tracker: GameAlgoEventTracker;
@@ -1136,12 +1140,16 @@ export class GameAlgoRestClient {
     const env: "live" | "test" = isDebug ? "test" : "live";
     const cacheKey = `${key}\0${env}\0${userId}\0${accountUserId ?? ""}`;
 
+    const explicitReturnPeriod = clean(options.returnPeriod);
     if (options.force !== true && options.displayName === undefined && options.metadata === undefined) {
       const cached = this.leaderboardBestCache.get(cacheKey);
       if (cached) {
         const now = this.now();
         const validWindow = now < cached.expiresAtMs;
-        const periodMatches = !options.returnPeriod || options.returnPeriod === cached.primaryPeriod.periodType;
+        const periodMatches = explicitReturnPeriod
+          ? explicitReturnPeriod === cached.primaryPeriod.periodType
+          : (cached.requestedReturnPeriod === undefined
+            || cached.primaryPeriod.periodType === cached.defaultPrimaryPeriodType);
         const improved = cached.sortOrder === "asc" ? score < cached.score : score > cached.score;
         if (validWindow && periodMatches && !improved) {
           return {
@@ -1169,8 +1177,10 @@ export class GameAlgoRestClient {
     if (accountUserId) body.accountUserId = accountUserId;
     if (options.displayName !== undefined) body.displayName = options.displayName;
     if (options.metadata !== undefined) body.metadata = options.metadata;
-    if (options.returnPeriod) body.returnPeriod = options.returnPeriod;
+    if (explicitReturnPeriod) body.returnPeriod = explicitReturnPeriod;
 
+    const sentAtMs = this.now();
+    const reqSeq = ++this.leaderboardSubmitSeq;
     const result = await this.requestLeaderboardJson<LeaderboardSubmitResponse>(
       this.url(`/v1/leaderboards/${encodeURIComponent(key)}/submit`),
       {
@@ -1185,8 +1195,13 @@ export class GameAlgoRestClient {
       return result;
     }
 
+    const existing = this.leaderboardBestCache.get(cacheKey);
+    if (existing && existing.reqSeq > reqSeq) {
+      return result;
+    }
+
     if (result.updateStrategy === "best" && result.primaryPeriod && Number.isFinite(result.primaryPeriod.score)) {
-      const now = this.now();
+      const nowAfter = this.now();
       let hasTimed = false;
       let minEndsAtMs: number | null = null;
       // Use the worst (lowest for desc, highest for asc) score across ALL active periods as the
@@ -1208,11 +1223,14 @@ export class GameAlgoRestClient {
       }
       let expiresAtMs: number | null = null;
       if (typeof result.dedupTtlMs === "number" && Number.isFinite(result.dedupTtlMs)) {
-        expiresAtMs = result.dedupTtlMs > 0 ? now + Math.min(result.dedupTtlMs, 300_000) : null;
-      } else if (hasTimed && now >= 1_577_836_800_000 && minEndsAtMs !== null && minEndsAtMs > now) {
-        expiresAtMs = Math.min(minEndsAtMs, now + 60_000);
+        expiresAtMs = result.dedupTtlMs > 0 ? sentAtMs + Math.min(result.dedupTtlMs, 300_000) : null;
+      } else if (hasTimed && sentAtMs >= 1_577_836_800_000 && minEndsAtMs !== null && minEndsAtMs > sentAtMs) {
+        expiresAtMs = Math.min(minEndsAtMs, sentAtMs + 60_000);
       }
-      if (expiresAtMs !== null && expiresAtMs > now) {
+      if (expiresAtMs !== null && expiresAtMs > nowAfter) {
+        const defaultPrimaryPeriodType = explicitReturnPeriod
+          ? result.periods?.[0]?.periodType
+          : result.primaryPeriod.periodType;
         this.leaderboardBestCache.set(cacheKey, {
           score: dedupScore,
           sortOrder: result.sortOrder,
@@ -1221,6 +1239,9 @@ export class GameAlgoRestClient {
           primaryPeriod: { ...result.primaryPeriod },
           periods: (result.periods ?? []).map((item) => ({ ...item })),
           expiresAtMs,
+          reqSeq,
+          requestedReturnPeriod: explicitReturnPeriod,
+          defaultPrimaryPeriodType,
         });
       } else {
         this.leaderboardBestCache.delete(cacheKey);

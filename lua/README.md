@@ -2,9 +2,9 @@
 
 当前仓库源码版本：`2.7.0-lua`。新增经济监控窗口聚合接口（`TrackCurrency` / `currency_summary`，前台阶梯定时 + 生命周期聚合）与可选性能监控模块（`Performance.lua`、`PerformanceDelivery.lua`、`PerformanceBudgetStore.lua`，复用既有事件上报通道并按单用户持久化日上限控量）；延续广告漏斗标准事件（`2.5.0-lua`+：`TrackAdOffer` 内置 1s 防抖与 120s 独立聚合窗口、`ShowRewardVideoAd` 重复回调防护与自动上报 `ad_fail` / `ad_view.rewarded`）、广告位容错上报（`2.4.2-lua`+）、会话增强（`2.4.0-lua`+：30 分钟空闲自动轮换与 `snapshotSeq` / `sessionSeq` / `previousPage`）、标准化会话状态与退出页面上报接口（`2.3.0-lua`+：`SetPage` / `SetSessionState` / `ClearSessionState`）及 `2.2.0-lua`+ `experimentIntegrationVersion` 为必填正整数（`>= 1`）的规范。
 
-> **行为变更提示（`2.4.2-lua`+）：** `TrackAdPlacement` 与 `ShowRewardVideoAd` 在传入非法或未登记格式的 `adPlacementId` 时，不再直接返回 `false` 阻断展示或上报，而是照常执行并携带兜底诊断字段（`adPlacementUnregistered = true`、`invalidAdPlacementId`、`placement = "未登记广告位"`），由服务端保留归因并提示修复；依赖返回值拦截非法广告位 ID 的调用方请改为在接入校验阶段核对。
+> **行为变更提示（`2.4.2-lua`+）：** `TrackAdPlacement` 与 `ShowRewardVideoAd` 在传入非法或未登记格式的 `adPlacementId` 时，不再直接返回 `false` 阻断展示或上报，而是照常执行并携带兜底诊断字段（`adPlacementUnregistered = true`、`invalidAdPlacementId`；`placement` 优先保留调用方传入值或截断后的非法 ID，仅为空时回退 `"未登记广告位"`），由服务端保留归因并提示修复；依赖返回值拦截非法广告位 ID 的调用方请改为在接入校验阶段核对。
 
-> **Maker 内置版边界提醒：** 当前 TapTap Maker 线上内置的 `urhox-libs 1.0.115` 对应 **`2.2.0-lua`**，**暂未包含**上述 `2.3.0-lua`+ 新增接口与能力（`SetPage` / `SetSessionState` / `ClearSessionState`、`snapshotSeq` / `sessionSeq` / `previousPage`、`TrackAdOffer`、自动 `ad_fail` / `ad_view.rewarded`、`Performance.lua` 等）。使用 `require("urhox-libs.GameAlgo")` 时请先确认实际版本与导出函数，缺失的新接口直接跳过（严禁降级手调 `TrackEvent("ad_offer")` / `Track("ad_offer")` 或自造 `ad_fail`），或直接以 [Maker 内置 SDK 指南](https://game-algo-admin.dictapis.cn/dashboard/docs/index.html?topic=maker-builtin-sdk) 为准。
+> **Maker 内置版边界提醒：** 当前 TapTap Maker 线上内置的 `urhox-libs 1.0.115` 对应 **`2.2.0-lua`**，**暂未包含**上述 `2.3.0-lua`+ 新增接口与能力（`SetPage` / `SetSessionState` / `ClearSessionState`、`snapshotSeq` / `sessionSeq` / `previousPage`、`TrackAdOffer`、自动 `ad_fail` / `ad_view.rewarded`、`Performance.lua` 等）。使用 `require("urhox-libs.GameAlgo")` 时请先确认实际版本与导出函数，缺失的新接口直接跳过（严禁降级手调 `TrackEvent("ad_offer")` / `Track("ad_offer")` 或自造 `ad_fail`），或直接以 [Maker 内置 SDK 指南](https://gamegrowth.dirichlet.cn/dashboard/docs/index.html?topic=maker-builtin-sdk) 为准。
 
 GameGrowth 原名 GamePropel / GameAlgo，现有 `GameAlgo*` API、模块名和安装路径继续兼容。
 
@@ -441,16 +441,43 @@ local client = httpManager:Create()
 独立的性能监控模块（`Performance.lua`、`PerformanceDelivery.lua`、`PerformanceBudgetStore.lua`）默认关闭，仅在业务显式创建时生效。
 
 - **上报边界与脱敏：** `_sdk_perf_fault` 可能携带 `error_name`（≤ 80B）、`error_message`（≤ 300B）、`error_stack`（≤ 1200B）及最多 8 条 `breadcrumbs`（每条 ≤ 64B）。内置脱敏会自动擦除 URL query/fragment、`Bearer` 令牌与 GameGrowth 各类 API Key（`ga_live_*`、`ga_test_*`、`ga_admin_*`、`ga_org_*`、`ga_setup_*`、`ga_game_*`）；请勿把玩家个人敏感信息写入自定义错误文案、面包屑或上下文回调。
-- **控量机制：** 性能事件由 `PerformanceDelivery` 通过单用户持久化每日预算控量（与普通事件配额独立叠加；`ad_offer` / `ad_fail` / `currency_summary` 豁免普通事件配额，`_sdk_perf_*` 不豁免）。
+- **控量机制与隔离存储：** 性能事件由 `PerformanceDelivery` 通过单用户持久化每日预算控量（与普通事件配额独立叠加；`ad_offer` / `ad_fail` / `currency_summary` 豁免普通事件配额，`_sdk_perf_*` 不豁免）。在 TapTap Maker 中创建持久化预算存储请直接调用 `PerformanceBudgetStore.newMakerFile()`（独立双银行快照文件 `gamealgo_perf_budget_v1.json`，**严禁**传入另行创建的默认 `MakerAutoStorage.New()` 实例，避免与核心 SDK 共用快照文件互相覆盖）。
 - **无 `os` 沙箱宿主：** 若宿主移除了 Lua 全局 `os` 库，创建时请传入 `wallNow`（以及 `PerformanceDelivery` 的 `now`）。
-- 完整跨端性能接入说明见上游 `GameAlgoClient` 仓库 `performance/INTEGRATION.md`。
+- 完整跨端性能接入说明见上游仓库：[GameAlgoClient performance/INTEGRATION.md](https://github.com/sunyuhao-code/GameAlgoClient/blob/main/performance/INTEGRATION.md)。
+
+最小接入示例（Maker 隔离持久化预算 + 复用 `GameAlgo.Track` 上报）：
+
+```lua
+local Performance = require("sdk.Performance")
+local PerformanceDelivery = require("sdk.PerformanceDelivery")
+local PerformanceBudgetStore = require("sdk.PerformanceBudgetStore")
+
+local snap = GameAlgo.Snapshot()
+local budgetStore = PerformanceBudgetStore.newMakerFile()
+local delivery = PerformanceDelivery.new({
+    scope = "my_game:" .. tostring(snap.userId),
+    sessionId = snap.sessionId,
+    track = function(eventType, payload) return GameAlgo.Track(eventType, payload) == true end,
+    isCurrentIdentity = function() return GameAlgo.Snapshot().sessionId == snap.sessionId end,
+    storage = budgetStore,
+})
+local perf = Performance.new({
+    enabled = true,
+    sessionId = snap.sessionId,
+    monitoringId = "mon_" .. tostring(snap.sessionId),
+    buildId = "1.0.0",
+    now = function() return GameAlgo.GetForegroundTimeMs() end,
+    sink = function(event) return delivery:accept(event) end,
+})
+-- 每帧驱动：perf:frame(); delivery:update()
+```
 
 ## 排行榜（Pro / Enterprise）
 
 无需自建后端即可接入全服总榜、日榜、周榜、月榜与自定义赛季榜；单个 `boardKey` 上报一次自动更新全部启用周期：
 
 ```lua
--- 提交分数（best 策略自动本地按周期去重，未破纪录免发 HTTP）
+-- 1. 首次提交（传入 displayName / metadata 会主动绕过本地 best 去重以确保资料同步）
 GameAlgo.SubmitScore("endless_score", 3200, {
     displayName = "小鸟一号",
     metadata = { level = 15 },
@@ -458,6 +485,15 @@ GameAlgo.SubmitScore("endless_score", 3200, {
 }, function(err, result)
     if not err then
         print("本周排名:", result.primaryPeriod.rank)
+    end
+end)
+
+-- 2. 后续纯分数提交（未传 displayName/metadata 且在服务端 dedupTtlMs 有效期内未破纪录时，本地直接返回免发 HTTP）
+GameAlgo.SubmitScore("endless_score", 2800, {
+    returnPeriod = "weekly",
+}, function(err, result)
+    if not err then
+        print("是否本地去重:", result.deduped == true)
     end
 end)
 

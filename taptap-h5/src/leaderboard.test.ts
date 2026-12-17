@@ -83,8 +83,8 @@ test("TapTap H5 SDK submitScore, best local deduplication, period rollover, getL
   assert.equal(calls[0].body?.accountUserId, "tap_user_99");
   assert.equal(calls[0].body?.displayName, "H5选手");
 
-  // 2. Lower score 1200 within same period is deduplicated locally without HTTP call
-  const deduped = await client.submitScore("endless", 1200);
+  // 2. Lower score 1200 with matching returnPeriod within same period is deduplicated locally without HTTP call
+  const deduped = await client.submitScore("endless", 1200, { returnPeriod: "weekly" });
   assert.equal(deduped.deduped, true);
   assert.equal(deduped.updated, false);
   assert.equal(deduped.primaryPeriod?.score, 1500);
@@ -384,7 +384,92 @@ test("TapTap H5 leaderboard review regressions: device_only isolation, dedupTtlM
     (globalThis as any).URLSearchParams = savedURLSearchParams;
   }
 
-  // 8. close() rejects subsequent leaderboard calls with client_closed
+  // 8. Default returnPeriod after explicit returnPeriod="weekly" on an ["all_time","weekly"] board
+  // MUST NOT return cached "weekly" — it must hit server for default ("all_time").
+  queue.push(jsonResp(200, {
+    ok: true,
+    boardKey: "period_match_board",
+    env: "test",
+    playerId: "dev_A",
+    sortOrder: "desc",
+    updateStrategy: "best",
+    accepted: true,
+    updated: true,
+    dedupTtlMs: 120_000,
+    primaryPeriod: { periodType: "weekly", periodKey: "2026-W51", score: 200, rank: 1, totalPlayers: 1, percentile: 1, updated: true },
+    periods: [
+      { periodType: "all_time", periodKey: "all", endsAt: null, score: 200, updated: true },
+      { periodType: "weekly", periodKey: "2026-W51", endsAt: "2026-12-20T16:00:00.000Z", score: 200, updated: true },
+    ],
+  }));
+  await client.submitScore("period_match_board", 200, { returnPeriod: "weekly" });
+  const callsAfterWeekly = calls.length;
+
+  queue.push(jsonResp(200, {
+    ok: true,
+    boardKey: "period_match_board",
+    env: "test",
+    playerId: "dev_A",
+    sortOrder: "desc",
+    updateStrategy: "best",
+    accepted: true,
+    updated: false,
+    dedupTtlMs: 120_000,
+    primaryPeriod: { periodType: "all_time", periodKey: "all", score: 200, rank: 1, totalPlayers: 1, percentile: 1, updated: false },
+    periods: [
+      { periodType: "all_time", periodKey: "all", endsAt: null, score: 200, updated: false },
+      { periodType: "weekly", periodKey: "2026-W51", endsAt: "2026-12-20T16:00:00.000Z", score: 200, updated: false },
+    ],
+  }));
+  const defaultPeriodRes = await client.submitScore("period_match_board", 150);
+  assert.equal(defaultPeriodRes.deduped, undefined);
+  assert.equal(defaultPeriodRes.primaryPeriod?.periodType, "all_time");
+  assert.equal(calls.length, callsAfterWeekly + 1);
+
+  // 9. Delayed cross-period response (sent at T, dedupTtlMs=1000, arrives at T+2000) MUST NOT populate stale cache
+  const callsBeforeDelay = calls.length;
+  queue.push({
+    ok: true,
+    status: 200,
+    headers: { get: () => "application/json" },
+    text: async () => "",
+    json: async () => {
+      now += 2_000; // simulate 2s network latency crossing period rollover
+      return {
+        ok: true,
+        boardKey: "rollover_delay",
+        env: "test",
+        playerId: "dev_A",
+        sortOrder: "desc",
+        updateStrategy: "best",
+        accepted: true,
+        updated: true,
+        dedupTtlMs: 1_000,
+        primaryPeriod: { periodType: "daily", periodKey: "2026-12-16", score: 100, rank: 1, totalPlayers: 1, percentile: 1, updated: true },
+        periods: [{ periodType: "daily", periodKey: "2026-12-16", endsAt: "2026-12-17T00:00:00.000Z", score: 100, updated: true }],
+      };
+    },
+  });
+  await client.submitScore("rollover_delay", 100);
+  queue.push(jsonResp(200, {
+    ok: true,
+    boardKey: "rollover_delay",
+    env: "test",
+    playerId: "dev_A",
+    sortOrder: "desc",
+    updateStrategy: "best",
+    accepted: true,
+    updated: true,
+    dedupTtlMs: 300_000,
+    primaryPeriod: { periodType: "daily", periodKey: "2026-12-17", score: 50, rank: 1, totalPlayers: 1, percentile: 1, updated: true },
+    periods: [{ periodType: "daily", periodKey: "2026-12-17", endsAt: "2026-12-18T00:00:00.000Z", score: 50, updated: true }],
+  }));
+  const nextDayRes = await client.submitScore("rollover_delay", 50);
+  assert.equal(nextDayRes.deduped, undefined);
+  assert.equal(nextDayRes.primaryPeriod?.periodKey, "2026-12-17");
+  assert.equal(calls.length, callsBeforeDelay + 2);
+
+  // 10. close() rejects subsequent leaderboard calls with client_closed
   client.close();
   await assert.rejects(
     () => client.submitScore("dev_only", 10),

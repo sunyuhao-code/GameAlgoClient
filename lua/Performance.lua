@@ -100,7 +100,7 @@ function Performance.new(input)
     local self = setmetatable({o=o, sampled=o.enabled == true and Performance.hash(o.sampleKey or o.sessionId) / 4294967296 < o.sampleRate,
         faultsSampled=o.enabled == true and Performance.hash(o.sampleKey or o.sessionId)/4294967296 < o.faultSampleRate,
         breadcrumbs={},faultMinute=-1,minuteFaults=0,renderFaults=0,losses=0,restores=0,mixedScenes=false,
-        startedAt=o.now(), scene=text(o.scene or "unknown", 64), frameSource="engine", queue={}, pauses={}, pauseCount=0,
+        startedAt=o.now(), scene=scrub(o.scene or "unknown", 64), frameSource="engine", queue={}, pauses={}, pauseCount=0,
         faults={}, faultOrder={}, loadings={}, loadingCount=0, bins={}, count=0, totalMs=0, maxMs=0,
         over50=0, over100=0, over250=0, gaps=0, invalid=0, errors=0, suppressed=0,
         sequence=0, windows=0, faultEvents=0, loadingEvents=0, pauseEpoch=0}, Monitor)
@@ -130,7 +130,7 @@ function Monitor:frame(timestamp)
     self.bins[lo] = self.bins[lo] + 1
     if self.totalMs >= (self.windows == 0 and self.o.firstWindowMs or self.o.windowMs) then self:_closeWindow("interval"); self:_transfer() end
 end
-function Monitor:setScene(scene) local next = text(scene, 64); if self:isActive() and next ~= self.scene then self:_closeWindow("scene");if self.count>0 then self.mixedScenes=true end;self.previous=nil;self.scene=next;self:breadcrumb("scene:"..next) end end
+function Monitor:setScene(scene) local next = scrub(scene, 64); if self:isActive() and next ~= self.scene then self:_closeWindow("scene");if self.count>0 then self.mixedScenes=true end;self.previous=nil;self.scene=next;self:breadcrumb("scene:"..next) end end
 function Monitor:pause(reason)
     local key = text(reason, 64)
     if not self:isActive() or self.pauses[key] then return end
@@ -148,11 +148,11 @@ function Monitor:markReady()
     self:_loading("startup", valid and boot or self.startedAt, 0, valid and "boot_to_ready" or "monitor_to_ready")
 end
 function Monitor:startLoading(name)
-    local key = text(name, 64)
+    local key = scrub(name, 64)
     if self.sampled and not self.disposed and self.loadingCount < 4 and not self.loadings[key] then self.loadings[key] = {self.o.now(), self.pauseEpoch}; self.loadingCount = self.loadingCount + 1 end
 end
 function Monitor:endLoading(name)
-    local key = text(name, 64); local start = self.loadings[key]
+    local key = scrub(name, 64); local start = self.loadings[key]
     if not start then return end; self.loadings[key] = nil; self.loadingCount = self.loadingCount - 1
     if self.sampled and not self.disposed then self:_loading(key, start[1], start[2], "explicit_span") end
 end

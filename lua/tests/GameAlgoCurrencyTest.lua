@@ -379,4 +379,96 @@ GameAlgo.Flush()
 local afterRotate = currencySummariesSince(reqAfterNewSession)
 assert(#afterRotate == 1 and afterRotate[1].payload.sourceTotal == 222, "NewSession must reset stuck rewardAdInFlightCount")
 
+-- 9. P2 #1: Full-queue NewSession preserves failed currency_summary in deferred retry queue with ORIGINAL sessionId
+do
+    local heldCallbacks = {}
+    local holdBatch = false
+    local customEventReqs = {}
+    local qTransport = {
+        Request = function(req, cb)
+            if req.url:find("/v1/config", 1, true) then
+                cb(nil, {
+                    status = 200,
+                    body = cjson.encode({ contextId = "ctx-defer-" .. tostring(#customEventReqs), configVersion = "v1", ttlSeconds = 300, experiments = {}, configFiles = {} }),
+                    headers = {},
+                })
+                return
+            end
+            local parsed = cjson.decode(req.body)
+            customEventReqs[#customEventReqs + 1] = parsed
+            local done = function()
+                cb(nil, { status = 200, body = cjson.encode({ ok = true, accepted = #(parsed.events or {}), rejected = 0, duplicates = 0 }), headers = {} })
+            end
+            if holdBatch then
+                heldCallbacks[#heldCallbacks + 1] = done
+            else
+                done()
+            end
+        end,
+    }
+    local sdk = dofile("lua/GameAlgo.lua")
+    sdk.Init({
+        gameKey = "ga_live_econ_defer",
+        userId = "u-econ-defer",
+        sessionId = "sess-A",
+        experimentIntegrationVersion = 1,
+        transport = qTransport,
+        maxQueueSize = 10,
+        maxBatchSize = 5,
+        autoFetch = false,
+        preloadConfigFiles = false,
+        nowMs = function() return now end,
+        logger = function() end,
+    })
+    sdk.FetchConfig(function(e) assert(e == nil, tostring(e)) end)
+    holdBatch = true
+    -- Fill queue to 9 (leaving 1 reserved slot for session_end so NewSession succeeds, while currency_summary is rejected!)
+    for i = 1, 9 do
+        assert(sdk.TrackEvent("filler", { idx = i }) == true)
+    end
+    assert(sdk.TrackCurrency("gold", 420, "gameplay", 420) == true)
+    local nextSess = sdk.NewSession("sess-B")
+    assert(nextSess == "sess-B", "NewSession should succeed using reserved session_end slot")
+    -- Now drain in-flight HTTP and flush deferred currency summaries
+    holdBatch = false
+    for _, finish in ipairs(heldCallbacks) do finish() end
+    sdk.Update()
+    sdk.Flush()
+    local foundDeferred = nil
+    for _, req in ipairs(customEventReqs) do
+        for _, ev in ipairs(req.events or {}) do
+            if ev.eventType == "currency_summary" and ev.payload and ev.payload.sourceTotal == 420 then
+                foundDeferred = ev
+            end
+        end
+    end
+    assert(foundDeferred ~= nil, "deferred currency_summary must survive full-queue NewSession")
+    assert(foundDeferred.sessionId == "sess-A", "deferred currency_summary must retain original sessionId sess-A, got " .. tostring(foundDeferred.sessionId))
+end
+
+-- 10. P2 #5: Mixed balanceAfter derivation matches net delta, and math.mininteger never overflows to negative sinkTotal
+initSdk({ userId = "econ-user-bal-int", sessionId = "sess-bal-int" })
+local reqBal = #eventRequests + 1
+assert(GameAlgo.TrackCurrency("gold", 100, "gameplay") == true)
+assert(GameAlgo.TrackCurrency("gold", 20, "gameplay", 120) == true)
+assert(GameAlgo.TrackCurrency("gold", -30, "gameplay") == true)
+if math.mininteger then
+    assert(GameAlgo.TrackCurrency("gems", math.mininteger, "gameplay") == true)
+end
+GameAlgo.NewSession("sess-bal-int-2")
+GameAlgo.Flush()
+local balSummaries = currencySummariesSince(reqBal)
+local goldSum, gemsSum = nil, nil
+for _, ev in ipairs(balSummaries) do
+    if ev.payload.currency == "gold" then goldSum = ev.payload end
+    if ev.payload.currency == "gems" then gemsSum = ev.payload end
+end
+assert(goldSum ~= nil, "expected gold summary")
+assert(goldSum.sourceTotal == 120 and goldSum.sinkTotal == 30)
+assert(goldSum.balanceBefore == 0 and goldSum.balanceAfter == 90,
+    "expected balanceBefore=0, balanceAfter=90 matching net +90, got before=" .. tostring(goldSum.balanceBefore) .. " after=" .. tostring(goldSum.balanceAfter))
+if math.mininteger then
+    assert(gemsSum ~= nil and gemsSum.sinkTotal > 0, "math.mininteger must produce positive float sinkTotal, got " .. tostring(gemsSum and gemsSum.sinkTotal))
+end
+
 print("Lua TrackCurrency economy monitoring tests passed")
