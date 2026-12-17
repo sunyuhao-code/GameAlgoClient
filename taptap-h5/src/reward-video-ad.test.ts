@@ -1893,3 +1893,168 @@ test("a retry load cannot inherit the failed show's 120-second recovery deadline
   await h.client.flush();
   assert.deepEqual(h.events().map(e => e.payload?.trackId), ["after-late-show-retry"]);
 });
+
+test("unresolved show after background -> foreground self-heals at 15s grace instead of waiting 120s", async t => {
+  const h = await timedLifecycleHarness(t);
+  const pendingShow = deferred();
+  const create = h.host.createRewardedVideoAd;
+  h.host.createRewardedVideoAd = function (options) {
+    const ad = create.call(this, options);
+    if (h.ads.length === 1) {
+      ad.show = () => {
+        h.ads[0].calls.push("show");
+        return pendingShow.promise;
+      };
+    }
+    return ad;
+  };
+  const space = h.client.createAdSpace({ adUnitId: "pending-fg-grace-unit" });
+  let staleCloses = 0;
+  const showing = space.show(placement, { onClose() { staleCloses++; } });
+  await waitUntil(() => h.ads[0]?.calls.includes("show") === true);
+  const orphanedClose = h.ads[0].closeCallbacks[0];
+
+  h.clock.now = 10_000;
+  h.hide();
+  h.clock.now = 35_000;
+  h.foreground();
+  // Before 15s pending-show foreground grace elapses, still protected against premature eviction.
+  h.clock.now = 49_999;
+  await assert.rejects(space.show(placement), /busy/);
+  // At 15s after foreground return (well before 120s hard timeout), stale pending show self-heals cleanly.
+  h.clock.now = 50_000;
+  await space.show(placement);
+  await showing;
+  assert.equal(h.ads.length, 2);
+  assert.equal(h.ads[0].calls.filter(c => c === "destroy").length, 1);
+  assert.ok(h.logs.some(line => line.includes("stale playback recovered reason=show_pending_foreground_grace(15000ms)")));
+  orphanedClose({ isEnded: true, trackId: "orphaned-pending-fg-close" });
+  assert.equal(staleCloses, 0);
+  h.ads[1].close({ isEnded: true, trackId: "recovered-pending-fg-close" });
+  await h.client.flush();
+  assert.deepEqual(h.events().map(e => e.payload?.trackId), ["recovered-pending-fg-close"]);
+});
+
+test("paired window blur -> focus recovers missed onClose without session side effects, while stray focus is ignored", async t => {
+  const h = await timedHarness(t);
+  h.client.close();
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const prevDocument = (globalThis as { document?: unknown }).document;
+  const winListeners = new Map<string, Set<() => void>>();
+  const docListeners = new Map<string, Set<() => void>>();
+  const fakeWindow = {
+    addEventListener(type: string, cb: () => void) {
+      let set = winListeners.get(type);
+      if (!set) { set = new Set(); winListeners.set(type, set); }
+      set.add(cb);
+    },
+    removeEventListener(type: string, cb: () => void) {
+      winListeners.get(type)?.delete(cb);
+    },
+  };
+  const fakeDocument = {
+    visibilityState: "visible",
+    addEventListener(type: string, cb: () => void) {
+      let set = docListeners.get(type);
+      if (!set) { set = new Set(); docListeners.set(type, set); }
+      set.add(cb);
+    },
+    removeEventListener(type: string, cb: () => void) {
+      docListeners.get(type)?.delete(cb);
+    },
+  };
+  (globalThis as { window?: unknown }).window = fakeWindow;
+  (globalThis as { document?: unknown }).document = fakeDocument;
+  t.after(() => {
+    (globalThis as { window?: unknown }).window = prevWindow;
+    (globalThis as { document?: unknown }).document = prevDocument;
+  });
+
+  const emitWin = (type: string) => { for (const cb of winListeners.get(type) ?? []) cb(); };
+  const client = h.makeClient({ now: () => h.clock.now, autoLifecycle: true });
+  t.after(() => client.close());
+  assert.equal(await client.waitForReady(), true);
+
+  const space = client.createAdSpace({ adUnitId: "blur-focus-unit" });
+  await space.show(placement);
+
+  // Stray focus without prior blur must NOT start foreground recovery grace.
+  h.clock.now = 10_000;
+  emitWin("focus");
+  h.clock.now = 20_000;
+  await assert.rejects(space.show(placement), /busy/);
+
+  // Paired blur -> focus (typical Android WebView native ad overlay) starts 5s grace recovery.
+  emitWin("blur");
+  h.clock.now = 25_000;
+  emitWin("focus");
+  h.clock.now = 29_999;
+  await assert.rejects(space.show(placement), /busy/);
+  h.clock.now = 30_000;
+  await space.show(placement);
+  assert.equal(h.ads.length, 2);
+  h.ads[1].close({ isEnded: true, trackId: "after-blur-focus" });
+  await client.flush();
+  assert.deepEqual(h.events().map(e => e.payload?.trackId), ["after-blur-focus"]);
+  assert.equal(
+    h.requests.flatMap((r) => r.events).some((e) => e.eventType === "session_end"),
+    false,
+    "window blur must not end the game session",
+  );
+});
+
+test("switching adUnitId retires an in-flight background preload instead of throwing busy", async t => {
+  const h = await harness(t);
+  const slowPreload = deferred();
+  const create = h.host.createRewardedVideoAd;
+  h.host.createRewardedVideoAd = function (options) {
+    const ad = create.call(this, options);
+    if (options.adUnitId === "unit-a") {
+      ad.load = () => {
+        h.ads[0].calls.push("load");
+        return slowPreload.promise;
+      };
+    }
+    return ad;
+  };
+  h.client.createAdSpace({ adUnitId: "unit-a" });
+  await waitUntil(() => h.ads[0]?.calls.includes("load") === true);
+
+  // Player clicks unit-b while unit-a is only doing automatic background preload -> must switch cleanly!
+  const spaceB = h.client.createAdSpace({ adUnitId: "unit-b" });
+  await spaceB.show(placement);
+  assert.deepEqual(h.createdUnits, ["unit-a", "unit-b"]);
+  assert.equal(h.ads[0].calls.filter(c => c === "destroy").length, 1);
+  h.ads[1].close({ isEnded: true, trackId: "switched-over-bg-preload" });
+  await h.client.flush();
+  assert.deepEqual(h.events().map(e => e.payload?.trackId), ["switched-over-bg-preload"]);
+});
+
+test("non-busy 1003 errors (such as ad expired or invalid) still perform reload and retry", async t => {
+  const h = await harness(t);
+  let showCalls = 0;
+  let loadCalls = 0;
+  const create = h.host.createRewardedVideoAd;
+  h.host.createRewardedVideoAd = function (options) {
+    const ad = create.call(this, options);
+    ad.load = () => {
+      loadCalls++;
+      return Promise.resolve();
+    };
+    ad.show = () => {
+      showCalls++;
+      if (showCalls === 1) {
+        return Promise.reject({ errCode: 1003, errMsg: "ad expired or invalid" });
+      }
+      return Promise.resolve();
+    };
+    return ad;
+  };
+  const space = h.client.createAdSpace({ adUnitId: "non-busy-1003-unit" });
+  await space.show(placement);
+  assert.equal(showCalls, 2, "retryable 1003 ad expired error must reload and retry once");
+  assert.equal(loadCalls, 2);
+  h.ads[0].close({ isEnded: true, trackId: "recovered-from-1003-expired" });
+  await h.client.flush();
+  assert.deepEqual(h.events().map(e => e.payload?.trackId), ["recovered-from-1003-expired"]);
+});

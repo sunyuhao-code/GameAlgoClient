@@ -104,10 +104,13 @@ export class GameAlgoWebClient extends GameAlgoRestClient {
   private readonly onVisibilityChange: () => void;
   private readonly onPageHide: () => void;
   private readonly onPageShow: () => void;
+  private readonly onWindowBlur: () => void;
+  private readonly onWindowFocus: () => void;
   private readonly onTapHide: () => void;
   private readonly onLoad: () => void;
   private readonly onOnline: () => void;
   private readonly autoSessionLifecycle: boolean;
+  private windowBlurredForAd = false;
   private endedSessionId?: string;
   private tapLifecycle?: TapLifecycle;
   private tapHideAttached = false;
@@ -213,6 +216,7 @@ export class GameAlgoWebClient extends GameAlgoRestClient {
         this.rewardVideos.notifyBackground();
         this.endSessionAndFlush("visibility_hidden");
       } else if (this.documentTarget?.visibilityState === "visible") {
+        this.windowBlurredForAd = false;
         this.rewardVideos.notifyForeground();
         this.resumeSession();
       }
@@ -224,8 +228,23 @@ export class GameAlgoWebClient extends GameAlgoRestClient {
     this.onPageShow = () => {
       this.attachTapLifecycle();
       if (!this.documentTarget || this.documentTarget.visibilityState === "visible") {
+        this.windowBlurredForAd = false;
         this.rewardVideos.notifyForeground();
         this.resumeSession();
+      }
+    };
+    // Native fullscreen ad overlays in some Android WebViews blur/focus the window
+    // without dispatching visibilitychange/tap.onShow. Pair blur -> focus strictly for
+    // reward ad lock recovery without affecting session lifecycle.
+    this.onWindowBlur = () => {
+      this.windowBlurredForAd = true;
+      this.rewardVideos.notifyBackground();
+    };
+    this.onWindowFocus = () => {
+      if (!this.windowBlurredForAd) return;
+      this.windowBlurredForAd = false;
+      if (!this.documentTarget || this.documentTarget.visibilityState !== "hidden") {
+        this.rewardVideos.notifyForeground();
       }
     };
     this.onTapHide = () => {
@@ -507,6 +526,8 @@ export class GameAlgoWebClient extends GameAlgoRestClient {
     this.documentTarget?.removeEventListener("visibilitychange", this.onVisibilityChange);
     this.lifecycleTarget?.removeEventListener("pagehide", this.onPageHide);
     this.lifecycleTarget?.removeEventListener("pageshow", this.onPageShow);
+    this.lifecycleTarget?.removeEventListener("blur", this.onWindowBlur);
+    this.lifecycleTarget?.removeEventListener("focus", this.onWindowFocus);
     this.lifecycleTarget?.removeEventListener("online", this.onOnline);
     this.lifecycleTarget?.removeEventListener("load", this.onLoad);
     if (this.tapDiscoveryTimer) clearInterval(this.tapDiscoveryTimer);
@@ -521,6 +542,8 @@ export class GameAlgoWebClient extends GameAlgoRestClient {
     this.documentTarget?.addEventListener("visibilitychange", this.onVisibilityChange);
     this.lifecycleTarget?.addEventListener("pagehide", this.onPageHide);
     this.lifecycleTarget?.addEventListener("pageshow", this.onPageShow);
+    this.lifecycleTarget?.addEventListener("blur", this.onWindowBlur);
+    this.lifecycleTarget?.addEventListener("focus", this.onWindowFocus);
     this.lifecycleTarget?.addEventListener("online", this.onOnline);
     this.lifecycleTarget?.addEventListener("load", this.onLoad);
     if (!this.attachTapLifecycle() && this.lifecycleTarget) {

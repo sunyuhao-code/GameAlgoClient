@@ -34,6 +34,7 @@ const hostSlots = new WeakMap<RewardVideoHost, RewardVideoSlot>();
 const PRELOAD_LOAD_TIMEOUT_MS = 30_000;
 export const DEFAULT_SHOW_LOAD_TIMEOUT_MS = 15_000;
 export const STALE_FOREGROUND_GRACE_MS = 5_000;
+export const STALE_PENDING_SHOW_FOREGROUND_GRACE_MS = 15_000;
 export const STALE_PLAYBACK_HARD_TIMEOUT_MS = 120_000;
 
 export type RewardVideoLoadOptions = {
@@ -371,10 +372,16 @@ export class RewardVideoAdPool {
           ? `hard_timeout(${Math.round(sinceShowMs)}ms)`
           : undefined;
     } else if (active.showStartedAt !== undefined) {
-      // Unresolved show() is not retired by short foreground grace, but a permanently
-      // pending show() still self-heals once the 120s hard ceiling elapses.
+      // Unresolved show() does not retire on the short 5s resolved-show grace,
+      // but if the host backgrounded during show() and returned to foreground without
+      // ever settling show() or firing onClose, self-heal after 15s instead of waiting 120s.
       const sinceStartedMs = now - active.showStartedAt;
-      if (sinceStartedMs >= STALE_PLAYBACK_HARD_TIMEOUT_MS) {
+      const sinceForegroundMs = active.backgroundedDuringShow && active.foregroundReturnedAt !== undefined
+        ? now - active.foregroundReturnedAt
+        : undefined;
+      if (sinceForegroundMs !== undefined && sinceForegroundMs >= STALE_PENDING_SHOW_FOREGROUND_GRACE_MS) {
+        reason = `show_pending_foreground_grace(${Math.round(sinceForegroundMs)}ms)`;
+      } else if (sinceStartedMs >= STALE_PLAYBACK_HARD_TIMEOUT_MS) {
         reason = `show_pending_hard_timeout(${Math.round(sinceStartedMs)}ms)`;
       }
     }
@@ -402,7 +409,11 @@ export class RewardVideoAdPool {
       }
     }
     if (slot && slot.adUnitId !== adUnitId) {
-      if (slot.playback || slot.loading) throw new Error("Host rewarded ad is busy");
+      // Only active playback or an explicit foreground load blocks switching units.
+      // An automatic background preload can be safely retired when the user requests another unit.
+      if (slot.playback || (slot.loading && !slot.loading.background)) {
+        throw new Error("Host rewarded ad is busy");
+      }
       if (!slot.ad.destroy) throw new Error("Host host cannot switch rewarded ad units without destroy");
       slot.destroy();
       slot = undefined;

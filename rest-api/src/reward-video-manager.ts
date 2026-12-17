@@ -84,11 +84,15 @@ function isLoadTimeoutError(error: unknown): boolean {
 function isNativeBusyError(source: unknown): boolean {
   if (source === undefined) return false;
   const details = extractFailDetails(source);
-  if (details.errorCode === 1003 || details.errorCode === "1003") return true;
   const message = (details.errorMessage ?? "").toLowerCase();
-  return /\b1003\b/.test(message)
-    || message.includes("already pending")
-    || message.includes("already showing");
+  if (message.includes("already pending") || message.includes("already showing")) return true;
+  if (details.errorCode === 1003 || details.errorCode === "1003" || /\b1003\b/.test(message)) {
+    // Host code 1003 is also used for non-busy internal errors (e.g. "ad expired or invalid",
+    // "SDK initialization failed", "内部错误"). Only treat bare 1003 or explicit busy messages
+    // as concurrent busy so retryable 1003 errors keep their reload-and-retry path.
+    return !message || message.includes("busy");
+  }
+  return false;
 }
 
 function classifyFailReason(phase: "begin" | "load" | "show", error: unknown): string {
