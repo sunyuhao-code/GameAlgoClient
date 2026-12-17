@@ -536,6 +536,7 @@ export class GameAlgoWebClient extends GameAlgoRestClient {
     this.documentTarget?.removeEventListener("visibilitychange", this.onVisibilityChange);
     this.documentTarget?.removeEventListener("pointerdown", this.onUserInteraction, true);
     this.documentTarget?.removeEventListener("touchstart", this.onUserInteraction, true);
+    this.documentTarget?.removeEventListener("click", this.onUserInteraction, true);
     this.documentTarget?.removeEventListener("keydown", this.onUserInteraction, true);
     this.lifecycleTarget?.removeEventListener("pagehide", this.onPageHide);
     this.lifecycleTarget?.removeEventListener("pageshow", this.onPageShow);
@@ -555,6 +556,7 @@ export class GameAlgoWebClient extends GameAlgoRestClient {
     this.documentTarget?.addEventListener("visibilitychange", this.onVisibilityChange);
     this.documentTarget?.addEventListener("pointerdown", this.onUserInteraction, { capture: true, passive: true });
     this.documentTarget?.addEventListener("touchstart", this.onUserInteraction, { capture: true, passive: true });
+    this.documentTarget?.addEventListener("click", this.onUserInteraction, { capture: true, passive: true });
     this.documentTarget?.addEventListener("keydown", this.onUserInteraction, { capture: true, passive: true });
     this.lifecycleTarget?.addEventListener("pagehide", this.onPageHide);
     this.lifecycleTarget?.addEventListener("pageshow", this.onPageShow);

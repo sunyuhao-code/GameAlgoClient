@@ -2120,9 +2120,15 @@ test("Group B: 15s + fresh visible isTrusted interaction recovers silent missed 
   h.clock.now = 28_001;
   await assert.rejects(space.show(placement), /busy/);
 
-  // 5. A fresh visible isTrusted tap after 15s immediately recovers the orphaned lock on click!
+  // 4b. An untrusted synthetic click after 15s must NOT evict, even if pointerdown happened earlier.
+  h.clock.now = 29_000;
+  emitDoc("click", { isTrusted: false });
+  await assert.rejects(space.show(placement), /busy/);
+
+  // 5. A fresh visible isTrusted click (e.g. long-press release across 15s boundary or accessibility click)
+  // immediately recovers the orphaned lock!
   h.clock.now = 30_000;
-  emitDoc("pointerdown", { isTrusted: true });
+  emitDoc("click", { isTrusted: true });
   h.clock.now = 30_050;
   await space.show(placement);
   assert.equal(h.ads.length, 2);
