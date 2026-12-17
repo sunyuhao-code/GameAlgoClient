@@ -28,6 +28,14 @@ import type {
   GameAlgoUserIdentity,
   GameEvent,
   JsonValue,
+  LeaderboardMyRankOptions,
+  LeaderboardMyRankResponse,
+  LeaderboardQueryOptions,
+  LeaderboardResponse,
+  LeaderboardSortOrder,
+  LeaderboardSubmitOptions,
+  LeaderboardSubmitPeriodResult,
+  LeaderboardSubmitResponse,
   Platform,
   TrackEventOptions,
   UserAttributionInput,
@@ -113,7 +121,7 @@ export class GameAlgoRestClient {
   private readonly gameKey: string;
   private readonly sdkVersion: string;
   private readonly appVersion?: string;
-  private readonly accountUserId?: string;
+  private accountUserId?: string;
   private readonly accountUserCreatedAt?: string;
   private readonly experimentIntegrationVersion: number;
   private readonly platform: Platform;
@@ -143,6 +151,15 @@ export class GameAlgoRestClient {
   private didLogUserId = false;
   private legacyMigrationPromise: Promise<void> | null = null;
   private readonly ddaControllers = new Map<string, GameAlgoDDAController>();
+  private readonly leaderboardBestCache = new Map<string, {
+    score: number;
+    sortOrder: LeaderboardSortOrder;
+    env: "live" | "test";
+    playerId: string;
+    primaryPeriod: NonNullable<LeaderboardSubmitResponse["primaryPeriod"]>;
+    periods: LeaderboardSubmitPeriodResult[];
+    expiresAtMs: number;
+  }>();
   readonly config: GameAlgoConfigReader;
   readonly tracker: GameAlgoEventTracker;
 
@@ -211,6 +228,9 @@ export class GameAlgoRestClient {
       },
       onSessionRotated: (userId, nextSeq) => {
         this.persistRotatedSessionSeq(userId, nextSeq);
+      },
+      onClose: () => {
+        this.leaderboardBestCache.clear();
       },
     });
     if (internalOptions.autoStart !== false) {
@@ -474,7 +494,12 @@ export class GameAlgoRestClient {
         ? localTimestamp(Date.parse(explicitUserCreatedAt))
         : clean(identity.userCreatedLocalAt));
     const createdLocalAt = localTimestamp(this.now());
-    const accountUserId = clean(options.accountUserId) ?? this.accountUserId;
+    const explicitAccountUserId = clean(options.accountUserId);
+    const accountUserId = explicitAccountUserId ?? this.accountUserId;
+    if (explicitAccountUserId && explicitAccountUserId !== this.accountUserId) {
+      this.accountUserId = explicitAccountUserId;
+      this.leaderboardBestCache.clear();
+    }
     const accountUserCreatedAt = clean(options.accountUserCreatedAt) ?? this.accountUserCreatedAt;
     this.logUserId(identity.userId);
     this.tracker.setSessionSeq(sessionSeq);
@@ -1035,6 +1060,241 @@ export class GameAlgoRestClient {
     return this.legacyMigrationPromise;
   }
 
+  private async resolveLeaderboardUserId(explicitUserId?: string): Promise<string> {
+    const explicit = clean(explicitUserId);
+    if (explicit) return explicit;
+    return (await this.userIdentity()).userId;
+  }
+
+  private async requestLeaderboardJson<T>(
+    url: string,
+    init: GameAlgoHttpRequest,
+    options: { timeoutMs?: number; signal?: AbortSignal } = {},
+  ): Promise<T> {
+    if (this.tracker.isClosed()) {
+      throw new GameAlgoApiError(0, "GameAlgo client is closed", "client_closed");
+    }
+    if (options.signal?.aborted) {
+      throw new GameAlgoApiError(0, "Leaderboard request aborted", "request_aborted");
+    }
+    const timeoutMs = options.timeoutMs !== undefined && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? Math.floor(options.timeoutMs)
+      : 10_000;
+    const controller = typeof AbortController === "function" ? new AbortController() : undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        reject(new GameAlgoApiError(0, `HTTP request timed out after ${timeoutMs}ms`, "request_timeout"));
+        controller?.abort();
+      }, timeoutMs);
+      timer.unref?.();
+      if (options.signal) {
+        onAbort = () => {
+          reject(new GameAlgoApiError(0, "Leaderboard request aborted", "request_aborted"));
+          controller?.abort();
+        };
+        options.signal.addEventListener("abort", onAbort, { once: true });
+      }
+    });
+
+    const request = this.requestJson<T>(url, {
+      ...init,
+      ...(controller ? { signal: controller.signal } : options.signal ? { signal: options.signal } : {}),
+    });
+    // Prevent unhandled rejection if deadline wins before the underlying fetch settles.
+    void request.catch(() => undefined);
+    try {
+      return await Promise.race([request, deadline]);
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (options.signal && onAbort) {
+        options.signal.removeEventListener("abort", onAbort);
+      }
+    }
+  }
+
+  async submitScore(
+    boardKey: string,
+    score: number,
+    options: LeaderboardSubmitOptions = {},
+  ): Promise<LeaderboardSubmitResponse> {
+    if (this.tracker.isClosed()) {
+      throw new GameAlgoApiError(0, "GameAlgo client is closed", "client_closed");
+    }
+    const key = clean(boardKey);
+    if (!key) throw new Error("boardKey is required");
+    if (typeof score !== "number" || !Number.isFinite(score)) {
+      throw new Error("score must be a finite number");
+    }
+    const userId = await this.resolveLeaderboardUserId(options.userId);
+    const accountUserId = options.accountUserId !== undefined
+      ? clean(options.accountUserId)
+      : (this.tracker.currentAccountUserId() ?? this.accountUserId);
+    const isDebug = options.isDebug ?? this.tracker.isDebugEnabled();
+    const env: "live" | "test" = isDebug ? "test" : "live";
+    const cacheKey = `${key}\0${env}\0${userId}\0${accountUserId ?? ""}`;
+
+    if (options.force !== true && options.displayName === undefined && options.metadata === undefined) {
+      const cached = this.leaderboardBestCache.get(cacheKey);
+      if (cached) {
+        const now = this.now();
+        const validWindow = now < cached.expiresAtMs;
+        const periodMatches = !options.returnPeriod || options.returnPeriod === cached.primaryPeriod.periodType;
+        const improved = cached.sortOrder === "asc" ? score < cached.score : score > cached.score;
+        if (validWindow && periodMatches && !improved) {
+          return {
+            ok: true,
+            boardKey: key,
+            env: cached.env,
+            playerId: cached.playerId,
+            sortOrder: cached.sortOrder,
+            updateStrategy: "best",
+            accepted: true,
+            updated: false,
+            deduped: true,
+            primaryPeriod: { ...cached.primaryPeriod, updated: false },
+            periods: cached.periods.map((item) => ({ ...item, updated: false })),
+          };
+        }
+      }
+    }
+
+    const body: Record<string, unknown> = {
+      userId,
+      isDebug,
+      score,
+    };
+    if (accountUserId) body.accountUserId = accountUserId;
+    if (options.displayName !== undefined) body.displayName = options.displayName;
+    if (options.metadata !== undefined) body.metadata = options.metadata;
+    if (options.returnPeriod) body.returnPeriod = options.returnPeriod;
+
+    const result = await this.requestLeaderboardJson<LeaderboardSubmitResponse>(
+      this.url(`/v1/leaderboards/${encodeURIComponent(key)}/submit`),
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      },
+      { timeoutMs: options.timeoutMs, signal: options.signal },
+    );
+
+    if (this.tracker.isClosed()) {
+      return result;
+    }
+
+    if (result.updateStrategy === "best" && result.primaryPeriod && Number.isFinite(result.primaryPeriod.score)) {
+      const now = this.now();
+      let hasTimed = false;
+      let minEndsAtMs: number | null = null;
+      // Use the worst (lowest for desc, highest for asc) score across ALL active periods as the
+      // local dedup threshold so a score that beats a shorter period (e.g. daily < all_time) is never dropped.
+      let dedupScore = result.primaryPeriod.score;
+      for (const item of result.periods ?? []) {
+        if (Number.isFinite(item.score)) {
+          dedupScore = result.sortOrder === "asc"
+            ? Math.max(dedupScore, item.score)
+            : Math.min(dedupScore, item.score);
+        }
+        if (item.endsAt) {
+          hasTimed = true;
+          const parsed = Date.parse(item.endsAt);
+          if (Number.isFinite(parsed) && (minEndsAtMs === null || parsed < minEndsAtMs)) {
+            minEndsAtMs = parsed;
+          }
+        }
+      }
+      let expiresAtMs: number | null = null;
+      if (typeof result.dedupTtlMs === "number" && Number.isFinite(result.dedupTtlMs)) {
+        expiresAtMs = result.dedupTtlMs > 0 ? now + Math.min(result.dedupTtlMs, 300_000) : null;
+      } else if (hasTimed && now >= 1_577_836_800_000 && minEndsAtMs !== null && minEndsAtMs > now) {
+        expiresAtMs = Math.min(minEndsAtMs, now + 60_000);
+      }
+      if (expiresAtMs !== null && expiresAtMs > now) {
+        this.leaderboardBestCache.set(cacheKey, {
+          score: dedupScore,
+          sortOrder: result.sortOrder,
+          env: result.env,
+          playerId: result.playerId,
+          primaryPeriod: { ...result.primaryPeriod },
+          periods: (result.periods ?? []).map((item) => ({ ...item })),
+          expiresAtMs,
+        });
+      } else {
+        this.leaderboardBestCache.delete(cacheKey);
+      }
+    } else {
+      this.leaderboardBestCache.delete(cacheKey);
+    }
+
+    return result;
+  }
+
+  async getLeaderboard(
+    boardKey: string,
+    options: LeaderboardQueryOptions = {},
+  ): Promise<LeaderboardResponse> {
+    if (this.tracker.isClosed()) {
+      throw new GameAlgoApiError(0, "GameAlgo client is closed", "client_closed");
+    }
+    const key = clean(boardKey);
+    if (!key) throw new Error("boardKey is required");
+    const includeMe = options.includeMe !== false;
+    const isDebug = options.isDebug ?? this.tracker.isDebugEnabled();
+    const pairs: Array<[string, string | number | undefined | null]> = [
+      ["period", options.period],
+      ["periodKey", options.periodKey],
+      ["limit", options.limit],
+      ["offset", options.offset],
+      ["aroundMe", options.aroundMe],
+    ];
+    if (includeMe) {
+      const userId = await this.resolveLeaderboardUserId(options.userId);
+      pairs.push(["userId", userId]);
+      const accountUserId = options.accountUserId !== undefined
+        ? clean(options.accountUserId)
+        : (this.tracker.currentAccountUserId() ?? this.accountUserId);
+      if (accountUserId) pairs.push(["accountUserId", accountUserId]);
+    }
+    pairs.push(["isDebug", isDebug ? "true" : "false"]);
+    const qs = buildLeaderboardQueryString(pairs);
+    return this.requestLeaderboardJson<LeaderboardResponse>(
+      this.url(`/v1/leaderboards/${encodeURIComponent(key)}${qs ? `?${qs}` : ""}`),
+      { method: "GET" },
+      { timeoutMs: options.timeoutMs, signal: options.signal },
+    );
+  }
+
+  async getMyRank(
+    boardKey: string,
+    options: LeaderboardMyRankOptions = {},
+  ): Promise<LeaderboardMyRankResponse> {
+    if (this.tracker.isClosed()) {
+      throw new GameAlgoApiError(0, "GameAlgo client is closed", "client_closed");
+    }
+    const key = clean(boardKey);
+    if (!key) throw new Error("boardKey is required");
+    const userId = await this.resolveLeaderboardUserId(options.userId);
+    const accountUserId = options.accountUserId !== undefined
+      ? clean(options.accountUserId)
+      : (this.tracker.currentAccountUserId() ?? this.accountUserId);
+    const isDebug = options.isDebug ?? this.tracker.isDebugEnabled();
+    const qs = buildLeaderboardQueryString([
+      ["period", options.period],
+      ["periodKey", options.periodKey],
+      ["userId", userId],
+      ["accountUserId", accountUserId],
+      ["isDebug", isDebug ? "true" : "false"],
+    ]);
+    return this.requestLeaderboardJson<LeaderboardMyRankResponse>(
+      this.url(`/v1/leaderboards/${encodeURIComponent(key)}/me?${qs}`),
+      { method: "GET" },
+      { timeoutMs: options.timeoutMs, signal: options.signal },
+    );
+  }
+
   private url(path: string): string {
     return `${normalizedBaseUrl(this.baseUrl)}/${path.replace(/^\/+/, "")}`;
   }
@@ -1107,6 +1367,8 @@ export class GameAlgoEventTracker {
   private sessionRotations = 0;
   private backgroundEnteredAt?: number;
   private readonly onSessionRotated?: (userId: string | undefined, nextSeq: number) => void;
+  private readonly onClose?: () => void;
+  private closed = false;
 
   private userId?: string;
   private sessionId = randomId();
@@ -1184,6 +1446,7 @@ export class GameAlgoEventTracker {
     persistenceKey?: string;
     onAdIdentityState?: (state: "buffered" | "released", count: number) => void;
     onSessionRotated?: (userId: string | undefined, nextSeq: number) => void;
+    onClose?: () => void;
   }) {
     this.uploadEvents = options.uploadEvents;
     this.reportDiagnostic = options.reportDiagnostic;
@@ -1203,6 +1466,7 @@ export class GameAlgoEventTracker {
     this.now = options.now;
     this.onAdIdentityState = options.onAdIdentityState;
     this.onSessionRotated = options.onSessionRotated;
+    this.onClose = options.onClose;
     this.sessionState = new GameAlgoSessionStateStore(
       options.logger ? (message) => options.logger!(`[GameAlgoSDK] ${message}`) : undefined,
     );
@@ -1576,6 +1840,18 @@ export class GameAlgoEventTracker {
     if ([...this.retryBatch, ...this.queue].some((event) => event.sessionId === sessionId && event.eventType === "session_end")) {
       void this.autoFlush().catch(() => undefined);
     }
+  }
+
+  isDebugEnabled(): boolean {
+    return this.isDebug;
+  }
+
+  currentAccountUserId(): string | undefined {
+    return this.accountUserId;
+  }
+
+  isClosed(): boolean {
+    return this.closed;
   }
 
   setDebug(isDebug: boolean): void {
@@ -2400,6 +2676,8 @@ export class GameAlgoEventTracker {
   }
 
   close(): void {
+    this.closed = true;
+    try { this.onClose?.(); } catch { /* Cleanup callback cannot block close. */ }
     this.flushCurrencyBuckets("close", true);
     this.flushPendingAdOffers(true);
     this.adOfferLastSeenAt.clear();
@@ -3271,4 +3549,15 @@ function parsePositiveInteger(value: unknown): number | undefined {
 
 function isBrowserHost(platform: Platform): boolean {
   return platform === "web" || platform === "wechat" || platform === "crazygames" || platform === "douyin";
+}
+
+function buildLeaderboardQueryString(
+  pairs: Array<[string, string | number | undefined | null]>,
+): string {
+  const parts: string[] = [];
+  for (const [key, value] of pairs) {
+    if (value === undefined || value === null || value === "") continue;
+    parts.push(`${encodeURIComponent(key)}=${encodeURIComponent(String(value))}`);
+  }
+  return parts.join("&");
 }

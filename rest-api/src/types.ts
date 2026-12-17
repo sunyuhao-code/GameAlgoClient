@@ -340,6 +340,7 @@ export type GameAlgoHttpRequest = {
   headers?: Record<string, string>;
   body?: string;
   keepalive?: boolean;
+  signal?: AbortSignal;
 };
 export type GameAlgoHttpResponse = {
   ok: boolean;
@@ -349,3 +350,134 @@ export type GameAlgoHttpResponse = {
   json(): Promise<unknown>;
 };
 export type GameAlgoFetch = (url: string, init?: GameAlgoHttpRequest) => Promise<GameAlgoHttpResponse>;
+
+export type LeaderboardPeriodType = "all_time" | "daily" | "weekly" | "monthly" | "season";
+export type LeaderboardSortOrder = "desc" | "asc";
+export type LeaderboardUpdateStrategy = "best" | "sum" | "latest";
+
+export type LeaderboardSubmitOptions = {
+  displayName?: string;
+  metadata?: Record<string, JsonValue>;
+  returnPeriod?: LeaderboardPeriodType;
+  force?: boolean;
+  userId?: string;
+  accountUserId?: string;
+  isDebug?: boolean;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+};
+
+export type LeaderboardSubmitPeriodResult = {
+  periodType: LeaderboardPeriodType;
+  periodKey: string;
+  score: number;
+  updated: boolean;
+  endsAt?: string | null;
+  rank?: number | null;
+  totalPlayers?: number;
+  percentile?: number | null;
+};
+
+export type LeaderboardSubmitResponse = {
+  ok: true;
+  boardKey: string;
+  env: "live" | "test";
+  playerId: string;
+  sortOrder: LeaderboardSortOrder;
+  updateStrategy: LeaderboardUpdateStrategy;
+  accepted: boolean;
+  updated: boolean;
+  deduped?: boolean;
+  dedupTtlMs?: number;
+  primaryPeriod: {
+    periodType: LeaderboardPeriodType;
+    periodKey: string;
+    score: number;
+    rank: number | null;
+    totalPlayers: number;
+    percentile: number | null;
+    updated: boolean;
+  } | null;
+  periods: LeaderboardSubmitPeriodResult[];
+};
+
+export type LeaderboardEntry = {
+  rank: number;
+  playerId?: string;
+  score: number;
+  displayName: string;
+  metadata: Record<string, JsonValue>;
+  achievedAt: string;
+  isMe?: boolean;
+};
+
+export type LeaderboardPeriodInfo = {
+  periodType: LeaderboardPeriodType;
+  periodKey: string;
+  startsAt: string | null;
+  endsAt: string | null;
+  isCurrent: boolean;
+};
+
+export type LeaderboardMeView = {
+  playerId: string;
+  rank: number | null;
+  score: number;
+  displayName: string;
+  metadata: Record<string, JsonValue>;
+  percentile: number | null;
+  achievedAt: string;
+};
+
+export type LeaderboardQueryOptions = {
+  period?: LeaderboardPeriodType;
+  periodKey?: string;
+  limit?: number;
+  offset?: number;
+  aroundMe?: number;
+  includeMe?: boolean;
+  userId?: string;
+  accountUserId?: string;
+  isDebug?: boolean;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+};
+
+export type LeaderboardResponse = {
+  board: {
+    boardKey: string;
+    name: string;
+    status: "active" | "archived";
+    unit: string;
+    sortOrder: LeaderboardSortOrder;
+    updateStrategy: LeaderboardUpdateStrategy;
+    periods: LeaderboardPeriodType[];
+    scoreScale: 0 | 1 | 2 | 3;
+  };
+  env: "live" | "test";
+  period: LeaderboardPeriodInfo;
+  totalPlayers: number;
+  maxExactRank: number;
+  entries: LeaderboardEntry[];
+  me: LeaderboardMeView | null;
+  around: LeaderboardEntry[];
+};
+
+export type LeaderboardMyRankOptions = {
+  period?: LeaderboardPeriodType;
+  periodKey?: string;
+  userId?: string;
+  accountUserId?: string;
+  isDebug?: boolean;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+};
+
+export type LeaderboardMyRankResponse = {
+  boardKey: string;
+  env: "live" | "test";
+  period: LeaderboardPeriodInfo;
+  totalPlayers: number;
+  maxExactRank: number;
+  me: LeaderboardMeView | null;
+};
