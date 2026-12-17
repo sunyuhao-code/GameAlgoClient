@@ -5149,13 +5149,25 @@ function GameAlgo.SubmitScore(boardKey, score, options, callback)
         local now = clockMs()
         local hasTimedPeriod = false
         local minEndsAtMs = nil
+        -- Use the tightest threshold across ALL active periods so a score beating a shorter period
+        -- (e.g. today's daily best < all_time best) is never locally dropped as deduped.
+        local dedupScore = primary.score
         if type(decoded.periods) == "table" then
             for _, item in ipairs(decoded.periods) do
-                if type(item) == "table" and type(item.endsAt) == "string" and item.endsAt ~= "" then
-                    hasTimedPeriod = true
-                    local parsed = adFunnel_.leaderboard.parseIsoUtcMs(item.endsAt)
-                    if parsed and (minEndsAtMs == nil or parsed < minEndsAtMs) then
-                        minEndsAtMs = parsed
+                if type(item) == "table" then
+                    if adFunnel_.leaderboard.isFiniteNumber(item.score) then
+                        if decoded.sortOrder == "asc" then
+                            if item.score > dedupScore then dedupScore = item.score end
+                        else
+                            if item.score < dedupScore then dedupScore = item.score end
+                        end
+                    end
+                    if type(item.endsAt) == "string" and item.endsAt ~= "" then
+                        hasTimedPeriod = true
+                        local parsed = adFunnel_.leaderboard.parseIsoUtcMs(item.endsAt)
+                        if parsed and (minEndsAtMs == nil or parsed < minEndsAtMs) then
+                            minEndsAtMs = parsed
+                        end
                     end
                 end
             end
@@ -5169,7 +5181,7 @@ function GameAlgo.SubmitScore(boardKey, score, options, callback)
             end
         end
         state_.leaderboardBestCache[cacheKey] = {
-            score = primary.score,
+            score = dedupScore,
             sortOrder = decoded.sortOrder or "desc",
             updateStrategy = "best",
             playerId = decoded.playerId,

@@ -1114,7 +1114,15 @@ export class GameAlgoRestClient {
       const now = this.now();
       let hasTimed = false;
       let minEndsAtMs: number | null = null;
+      // Use the worst (lowest for desc, highest for asc) score across ALL active periods as the
+      // local dedup threshold so a score that beats a shorter period (e.g. daily < all_time) is never dropped.
+      let dedupScore = result.primaryPeriod.score;
       for (const item of result.periods ?? []) {
+        if (Number.isFinite(item.score)) {
+          dedupScore = result.sortOrder === "asc"
+            ? Math.max(dedupScore, item.score)
+            : Math.min(dedupScore, item.score);
+        }
         if (item.endsAt) {
           hasTimed = true;
           const parsed = Date.parse(item.endsAt);
@@ -1128,7 +1136,7 @@ export class GameAlgoRestClient {
         expiresAtMs = now >= 1_577_836_800_000 && minEndsAtMs !== null ? minEndsAtMs : now + 60_000;
       }
       this.leaderboardBestCache.set(cacheKey, {
-        score: result.primaryPeriod.score,
+        score: dedupScore,
         sortOrder: result.sortOrder,
         playerId: result.playerId,
         primaryPeriod: result.primaryPeriod,

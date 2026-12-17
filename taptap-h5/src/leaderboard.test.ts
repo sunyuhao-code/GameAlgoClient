@@ -151,5 +151,48 @@ test("TapTap H5 SDK submitScore, best local deduplication, period rollover, getL
   assert.match(calls[4].url, /\/v1\/leaderboards\/endless\/me\?/);
   assert.match(calls[4].url, /periodKey=previous/);
 
+  // 7. Multi-period best dedup uses the lowest period score (daily=1000 < all_time=5000),
+  // so submitting 2000 still reaches the server to update daily while 800 is safely deduped.
+  queue.push(jsonResp(200, {
+    ok: true,
+    boardKey: "multi_best",
+    env: "live",
+    playerId: "tap_user_99",
+    sortOrder: "desc",
+    updateStrategy: "best",
+    accepted: true,
+    updated: true,
+    primaryPeriod: { periodType: "all_time", periodKey: "all", score: 5000, rank: 1, totalPlayers: 1, percentile: 1, updated: false },
+    periods: [
+      { periodType: "all_time", periodKey: "all", endsAt: null, score: 5000, updated: false },
+      { periodType: "daily", periodKey: "2026-12-20", endsAt: "2026-12-21T00:00:00.000Z", score: 1000, updated: true },
+    ],
+  }));
+  await client.submitScore("multi_best", 1000);
+  const callsAfterFirst = calls.length;
+
+  const dedupLow = await client.submitScore("multi_best", 800);
+  assert.equal(dedupLow.deduped, true);
+  assert.equal(calls.length, callsAfterFirst);
+
+  queue.push(jsonResp(200, {
+    ok: true,
+    boardKey: "multi_best",
+    env: "live",
+    playerId: "tap_user_99",
+    sortOrder: "desc",
+    updateStrategy: "best",
+    accepted: true,
+    updated: true,
+    primaryPeriod: { periodType: "all_time", periodKey: "all", score: 5000, rank: 1, totalPlayers: 1, percentile: 1, updated: false },
+    periods: [
+      { periodType: "all_time", periodKey: "all", endsAt: null, score: 5000, updated: false },
+      { periodType: "daily", periodKey: "2026-12-20", endsAt: "2026-12-21T00:00:00.000Z", score: 2000, updated: true },
+    ],
+  }));
+  const beatDaily = await client.submitScore("multi_best", 2000);
+  assert.equal(beatDaily.deduped, undefined);
+  assert.equal(calls.length, callsAfterFirst + 1);
+
   client.close();
 });

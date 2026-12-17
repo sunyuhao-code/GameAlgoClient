@@ -248,4 +248,60 @@ badErr = nil
 assert(GameAlgo.SubmitScore("endless_score", 0/0, function(err) badErr = err end) == false)
 assert(badErr == "score must be a finite number")
 
+-- 8. Multi-period best dedup uses the lowest period score (daily=1000 < all_time=5000)
+now = 1797408000000
+nextResponse = {
+    response = {
+        status = 200,
+        body = cjson.encode({
+            ok = true,
+            boardKey = "multi_best",
+            env = "live",
+            playerId = "acc-user-1",
+            sortOrder = "desc",
+            updateStrategy = "best",
+            accepted = true,
+            updated = true,
+            primaryPeriod = { periodType = "all_time", periodKey = "all", score = 5000, rank = 1, totalPlayers = 1, percentile = 1, updated = false },
+            periods = {
+                { periodType = "all_time", periodKey = "all", endsAt = cjson.null, score = 5000, updated = false },
+                { periodType = "daily", periodKey = "2026-12-16", endsAt = "2026-12-17T00:00:00.000Z", score = 1000, updated = true },
+            },
+        }),
+        headers = {},
+    },
+}
+assert(GameAlgo.SubmitScore("multi_best", 1000, function(err) assert(err == nil) end) == true)
+local reqCountBeforeMulti = #requests
+local lowDedupRes = nil
+assert(GameAlgo.SubmitScore("multi_best", 800, function(err, res) assert(err == nil); lowDedupRes = res end) == true)
+assert(lowDedupRes.deduped == true)
+assert(#requests == reqCountBeforeMulti)
+
+nextResponse = {
+    response = {
+        status = 200,
+        body = cjson.encode({
+            ok = true,
+            boardKey = "multi_best",
+            env = "live",
+            playerId = "acc-user-1",
+            sortOrder = "desc",
+            updateStrategy = "best",
+            accepted = true,
+            updated = true,
+            primaryPeriod = { periodType = "all_time", periodKey = "all", score = 5000, rank = 1, totalPlayers = 1, percentile = 1, updated = false },
+            periods = {
+                { periodType = "all_time", periodKey = "all", endsAt = cjson.null, score = 5000, updated = false },
+                { periodType = "daily", periodKey = "2026-12-16", endsAt = "2026-12-17T00:00:00.000Z", score = 2000, updated = true },
+            },
+        }),
+        headers = {},
+    },
+}
+local beatDailyRes = nil
+assert(GameAlgo.SubmitScore("multi_best", 2000, function(err, res) assert(err == nil); beatDailyRes = res end) == true)
+assert(beatDailyRes.deduped == nil)
+assert(#requests == reqCountBeforeMulti + 1)
+
 print("Lua leaderboard SDK tests passed")
