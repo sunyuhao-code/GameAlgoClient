@@ -6,7 +6,7 @@ GameGrowth 原名 GamePropel / GameAlgo，现有 `GameAlgo*` API、模块名和�
 
 GDScript HTTPS transport 默认使用 `HTTPRequest.use_threads = false`。请求仍是异步的，但网络轮询由 Godot 主循环驱动；这样超时、取消、销毁 Client 或退出 App 时不会在主线程同步等待卡在 TLS read 的 HTTP worker。这个设置只影响配置、归因、设备标识符和诊断等非事件请求，不改变原生事件 `flush()`。
 
-支持 `android` 和 `ios` 两个导出目标。桌面导出（macOS / Windows / Linux）不支持：GameAlgo 服务端只接受 `ios`、`android`、`maker`、`web` 四个平台值，桌面构建会在 `configure` 时以 `invalid_platform` 拒绝，不会发出请求。
+支持 `android` 和 `ios` 两个原生导出目标；如需将 Godot 4 导出为 Web 并部署到 **TapTap H5 小游戏**，请使用通过 `JavaScriptBridge` 桥接 `@gamepropel/sdk-taptap-h5` 的专用适配模块，详见 [TAPTAP_H5.md](./TAPTAP_H5.md)。桌面导出（macOS / Windows / Linux）不支持：GameAlgo 服务端只接受 `ios`、`android`、`maker`、`web` 四个平台值，原生客户端在桌面构建下会在 `configure` 时以 `invalid_platform` 拒绝，不会发出请求。
 
 ## 安装
 

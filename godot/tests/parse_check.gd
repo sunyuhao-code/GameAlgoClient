@@ -6,6 +6,7 @@ const SCRIPTS := [
 	"res://addons/gamealgo/gamealgo_performance.gd",
 	"res://addons/gamealgo/gamealgo_performance_node.gd",
 	"res://addons/gamealgo/gamealgo_client.gd",
+	"res://addons/gamealgo/gamealgo_taptap_h5.gd",
 	"res://addons/gamealgo/gamealgo_tracker.gd",
 	"res://addons/gamealgo/gamealgo_util.gd",
 	"res://addons/gamealgo/gamealgo_executor.gd",

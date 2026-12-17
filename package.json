@@ -22,6 +22,8 @@
     "check:godot:http": "python3 scripts/test-godot-http-timeout.py",
     "check:godot:ios": "node scripts/test-godot-ios-session.mjs",
     "build:godot-runtime": "node scripts/build-godot-runtime.mjs",
+    "build:godot:web-bridge": "node scripts/build-godot-web-bridge.mjs",
+    "check:godot:web-bridge": "npm run build:godot:web-bridge && node taptap-h5/e2e/run-godot-bridge-test.mjs",
     "build:taptap-h5": "node scripts/build-taptap-h5.mjs",
     "check:taptap-h5": "npm run build:taptap-h5 && node --test taptap-h5/src/*.test.ts && npm run check:taptap-h5:dist",
     "check:taptap-h5:dist": "node scripts/check-web-package.mjs && node --import ./scripts/use-built-h5.mjs --test taptap-h5/src/*.test.ts && node node_modules/typescript/bin/tsc -p performance/tsconfig.json && node scripts/check-performance-package.mjs",
