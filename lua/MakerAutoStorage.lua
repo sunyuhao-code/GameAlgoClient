@@ -137,17 +137,17 @@ local function writeLocalFile(fileApi, name, encoded)
     return writeOk and written and closed and readLocalFile(fileApi, name, #encoded + 1) == encoded
 end
 
-local function readLocalSnapshot(fileApi)
-    local primary = normalizeSnapshot(readLocalFile(fileApi, FILE_NAME))
-    local backup = normalizeSnapshot(readLocalFile(fileApi, BACKUP_FILE_NAME))
+local function readLocalSnapshot(fileApi, primaryName, backupName)
+    local primary = normalizeSnapshot(readLocalFile(fileApi, primaryName or FILE_NAME))
+    local backup = normalizeSnapshot(readLocalFile(fileApi, backupName or BACKUP_FILE_NAME))
     if backup and (not primary or backup.revision > primary.revision) then return backup, 2 end
     return primary, primary and 1 or nil
 end
 
-local function writeLocalSnapshot(fileApi, snapshot, previousBank)
+local function writeLocalSnapshot(fileApi, snapshot, previousBank, primaryName, backupName)
     if not fileApi then return false end
     local bank = previousBank == 1 and 2 or 1
-    local name = bank == 1 and FILE_NAME or BACKUP_FILE_NAME
+    local name = bank == 1 and (primaryName or FILE_NAME) or (backupName or BACKUP_FILE_NAME)
     return writeLocalFile(fileApi, name, encodeSnapshot(snapshot)), bank
 end
 
@@ -408,16 +408,27 @@ function MakerAutoStorage.New(options)
         return nil, "GameAlgo Lua SDK automatic storage requires a TapTap Maker runtime"
     end
     local logger = type(options.logger) == "function" and options.logger or function() end
+    local primaryFile, backupFile = FILE_NAME, BACKUP_FILE_NAME
+    local isDefaultSdkSnapshot = true
+    if options.filePrefix ~= nil then
+        assert(type(options.filePrefix) == "string" and options.filePrefix:match("^[A-Za-z0-9_%-]+$") ~= nil,
+            "MakerAutoStorage filePrefix must contain only ASCII letters, digits, '_' or '-'")
+        assert(options.filePrefix ~= "gamealgo_sdk_storage_v1",
+            "MakerAutoStorage filePrefix must not reuse the SDK default snapshot prefix")
+        primaryFile = options.filePrefix .. ".json"
+        backupFile = options.filePrefix .. ".backup.json"
+        isDefaultSdkSnapshot = false
+    end
     local fileApi = makerFileApi()
-    local localSnapshot, localBank = readLocalSnapshot(fileApi)
+    local localSnapshot, localBank = readLocalSnapshot(fileApi, primaryFile, backupFile)
     local snapshot = localSnapshot or emptySnapshot()
     local localDirty, stopped = localSnapshot == nil, false
     local localAvailable = localSnapshot ~= nil
-    local eventQueues, storage = {}, {}
+    local eventQueues, storage = {}, { _isDefaultSdkSnapshot = isDefaultSdkSnapshot }
 
     local function persistLocal()
         if not localDirty then return true end
-        local saved, bank = writeLocalSnapshot(fileApi, snapshot, localBank)
+        local saved, bank = writeLocalSnapshot(fileApi, snapshot, localBank, primaryFile, backupFile)
         if not saved then return false end
         localBank, localDirty = bank, false
         localAvailable = true

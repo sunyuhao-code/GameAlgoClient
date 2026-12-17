@@ -119,9 +119,9 @@ assert(requests[1].body.score == 3200)
 assert(requests[1].body.displayName == "小鸟一号")
 assert(requests[1].body.metadata.level == 15)
 
--- 2. Local best-score dedupe skips HTTP when submitting <= 3200 before period ends
+-- 2. Local best-score dedupe skips HTTP when submitting <= 3200 with matching returnPeriod before period ends
 local dedupeErr, dedupeRes, dedupeHttp = nil, nil, nil
-assert(GameAlgo.SubmitScore("endless_score", 2800, function(err, res, resp)
+assert(GameAlgo.SubmitScore("endless_score", 2800, { returnPeriod = "weekly" }, function(err, res, resp)
     dedupeErr = err
     dedupeRes = res
     dedupeHttp = resp
@@ -436,9 +436,9 @@ GameAlgo.Init({
     preloadConfigFiles = false,
     logger = function() end,
 })
-local staleCallbackFired = false
-assert(GameAlgo.SubmitScore("shared_board", 999, function()
-    staleCallbackFired = true
+local staleCallbackErr = nil
+assert(GameAlgo.SubmitScore("shared_board", 999, function(err)
+    staleCallbackErr = err
 end) == true)
 assert(deferredComplete ~= nil)
 
@@ -473,7 +473,8 @@ deferredComplete(nil, {
     }),
     headers = {},
 })
-assert(staleCallbackFired == false, "stale leaderboard callback from previous Init must be ignored")
+assert(staleCallbackErr == "SDK reinitialized during leaderboard request",
+    "stale leaderboard callback from previous Init must receive reinit error instead of hanging, got: " .. tostring(staleCallbackErr))
 -- And game B's submit MUST NOT be deduped by game A's stale response!
 local reqsBeforeGameB = #requests
 nextResponse = {
@@ -499,5 +500,135 @@ local gameBRes = nil
 assert(GameAlgo.SubmitScore("shared_board", 10, function(err, res) assert(err == nil); gameBRes = res end) == true)
 assert(gameBRes.deduped == nil)
 assert(#requests == reqsBeforeGameB + 1, "game B submit must not be polluted by game A stale response")
+
+-- 10. P1 #1: Delayed cross-period response (sent at T, dedupTtlMs=1000, arrives at T+2000) MUST NOT cache stale period,
+-- and an out-of-order slower response MUST NOT overwrite a newer response's cache.
+local delayedCallbacks = {}
+local delayedTransport = {
+    Request = function(req, complete)
+        delayedCallbacks[#delayedCallbacks + 1] = complete
+    end,
+}
+now = 1797465599000 -- 2026-12-16T23:59:59Z
+GameAlgo.Init({
+    baseUrl = "https://sdk.example.test",
+    gameKey = "ga_live_delay_test",
+    userId = "u-delay",
+    sessionId = "sess-delay",
+    experimentIntegrationVersion = 1,
+    transport = delayedTransport,
+    nowMs = function() return now end,
+    autoFetch = false,
+    preloadConfigFiles = false,
+    logger = function() end,
+})
+assert(GameAlgo.SubmitScore("daily_delay", 100, function(err) assert(err == nil) end) == true)
+assert(#delayedCallbacks == 1)
+-- Network delay of 2000ms crosses midnight; server computed dedupTtlMs=1000 at 23:59:59Z
+now = now + 2000 -- 2026-12-17T00:00:01Z
+delayedCallbacks[1](nil, {
+    status = 200,
+    body = cjson.encode({
+        ok = true,
+        boardKey = "daily_delay",
+        env = "live",
+        playerId = "u-delay",
+        sortOrder = "desc",
+        updateStrategy = "best",
+        accepted = true,
+        updated = true,
+        dedupTtlMs = 1000,
+        primaryPeriod = { periodType = "daily", periodKey = "2026-12-16", score = 100, rank = 1, totalPlayers = 1, updated = true },
+        periods = { { periodType = "daily", periodKey = "2026-12-16", endsAt = "2026-12-17T00:00:00.000Z", score = 100, updated = true } },
+    }),
+    headers = {},
+})
+-- Submitting 50 on the new day MUST NOT be deduped!
+local newDayRes = nil
+assert(GameAlgo.SubmitScore("daily_delay", 50, function(err, res) assert(err == nil); newDayRes = res end) == true)
+assert(#delayedCallbacks == 2, "delayed cross-period response must not drop next day's score")
+delayedCallbacks[2](nil, {
+    status = 200,
+    body = cjson.encode({
+        ok = true,
+        boardKey = "daily_delay",
+        env = "live",
+        playerId = "u-delay",
+        sortOrder = "desc",
+        updateStrategy = "best",
+        accepted = true,
+        updated = true,
+        dedupTtlMs = 300000,
+        primaryPeriod = { periodType = "daily", periodKey = "2026-12-17", score = 50, rank = 1, totalPlayers = 1, updated = true },
+        periods = { { periodType = "daily", periodKey = "2026-12-17", endsAt = "2026-12-18T00:00:00.000Z", score = 50, updated = true } },
+    }),
+    headers = {},
+})
+assert(newDayRes.primaryPeriod.periodKey == "2026-12-17")
+
+-- Out-of-order response guard: req1 (score=500) sent before req2 (score=200 with force=true);
+-- req2 finishes first, then req1 finishes later -> req1 MUST NOT overwrite req2's newer cache!
+assert(GameAlgo.SubmitScore("ooo_board", 500, function() end) == true)
+local oooReq1 = delayedCallbacks[#delayedCallbacks]
+assert(GameAlgo.SubmitScore("ooo_board", 200, { force = true }, function() end) == true)
+local oooReq2 = delayedCallbacks[#delayedCallbacks]
+oooReq2(nil, {
+    status = 200,
+    body = cjson.encode({
+        ok = true, boardKey = "ooo_board", env = "live", playerId = "u-delay",
+        sortOrder = "desc", updateStrategy = "best", accepted = true, updated = true, dedupTtlMs = 300000,
+        primaryPeriod = { periodType = "all_time", periodKey = "all", score = 200, rank = 1, totalPlayers = 1, updated = true },
+        periods = { { periodType = "all_time", periodKey = "all", endsAt = cjson.null, score = 200, updated = true } },
+    }),
+    headers = {},
+})
+oooReq1(nil, {
+    status = 200,
+    body = cjson.encode({
+        ok = true, boardKey = "ooo_board", env = "live", playerId = "u-delay",
+        sortOrder = "desc", updateStrategy = "best", accepted = true, updated = true, dedupTtlMs = 300000,
+        primaryPeriod = { periodType = "all_time", periodKey = "all", score = 500, rank = 1, totalPlayers = 1, updated = true },
+        periods = { { periodType = "all_time", periodKey = "all", endsAt = cjson.null, score = 500, updated = true } },
+    }),
+    headers = {},
+})
+local oooCheck = nil
+assert(GameAlgo.SubmitScore("ooo_board", 100, function(err, res) assert(err == nil); oooCheck = res end) == true)
+assert(oooCheck.deduped == true and oooCheck.primaryPeriod.score == 200, "older response must not overwrite newer cached score")
+
+-- 11. P2 #3: Omitting returnPeriod after an explicit returnPeriod="weekly" on ["all_time","weekly"] board
+-- must NOT return cached "weekly" (server default is periods[1]="all_time").
+local countBeforeDefaultCheck = #delayedCallbacks
+assert(GameAlgo.SubmitScore("default_period_board", 300, { returnPeriod = "weekly" }, function() end) == true)
+delayedCallbacks[#delayedCallbacks](nil, {
+    status = 200,
+    body = cjson.encode({
+        ok = true, boardKey = "default_period_board", env = "live", playerId = "u-delay",
+        sortOrder = "desc", updateStrategy = "best", accepted = true, updated = true, dedupTtlMs = 300000,
+        primaryPeriod = { periodType = "weekly", periodKey = "2026-W51", score = 300, rank = 1, totalPlayers = 1, updated = true },
+        periods = {
+            { periodType = "all_time", periodKey = "all", endsAt = cjson.null, score = 300, updated = true },
+            { periodType = "weekly", periodKey = "2026-W51", endsAt = "2026-12-20T16:00:00.000Z", score = 300, updated = true },
+        },
+    }),
+    headers = {},
+})
+local defaultRes = nil
+assert(GameAlgo.SubmitScore("default_period_board", 200, function(err, res) assert(err == nil); defaultRes = res end) == true)
+assert(#delayedCallbacks == countBeforeDefaultCheck + 2, "omitting returnPeriod after weekly request must query server for default all_time")
+delayedCallbacks[#delayedCallbacks](nil, {
+    status = 200,
+    body = cjson.encode({
+        ok = true, boardKey = "default_period_board", env = "live", playerId = "u-delay",
+        sortOrder = "desc", updateStrategy = "best", accepted = true, updated = false, dedupTtlMs = 300000,
+        primaryPeriod = { periodType = "all_time", periodKey = "all", score = 300, rank = 1, totalPlayers = 1, updated = false },
+        periods = {
+            { periodType = "all_time", periodKey = "all", endsAt = cjson.null, score = 300, updated = false },
+            { periodType = "weekly", periodKey = "2026-W51", endsAt = "2026-12-20T16:00:00.000Z", score = 300, updated = false },
+        },
+    }),
+    headers = {},
+})
+assert(defaultRes.primaryPeriod.periodType == "all_time")
 
 print("Lua leaderboard SDK tests passed")

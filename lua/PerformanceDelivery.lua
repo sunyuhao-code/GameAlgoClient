@@ -41,6 +41,8 @@ function Delivery.new(options)
         queue = {},
         accepted = 0,
         dropped = 0,
+        lastError = nil,
+        errorLogged = false,
         closed = false,
         busy = false,
     }, Delivery)
@@ -84,22 +86,43 @@ function Delivery:reserve(event)
     local now = self.o.now and self.o.now() or os.time() * 1000
     local day = formatUtcDay(math.floor(now / 1000))
     local allowed = false
+    local rejectReason = nil
+    -- Fail-closed by cross-platform performance delivery contract (performance/DELIVERY.md):
+    -- corrupt or unreadable budget records MUST reject admission rather than silently resetting
+    -- to an empty budget (which would let a persistently broken disk bypass daily rate limits).
     local committed = self.o.storage.transaction("gamepropel-perf-v1:" .. self.o.scope, function(raw)
-        local state = raw and json.decode(raw) or emptyBudget(day)
-        if type(state.day) ~= "string" or state.day > day then
+        local state
+        if raw == nil then
+            state = emptyBudget(day)
+        else
+            state = json.decode(raw)
+        end
+        if type(state) ~= "table" then
+            rejectReason = "corrupt"
+            return raw, false
+        end
+        if type(state.day) ~= "string" or not state.day:match("^%d%d%d%d%-%d%d%-%d%d$") then
+            rejectReason = "corrupt"
+            return raw, false
+        end
+        if state.day > day then
+            rejectReason = "clock_skew"
             return raw, false
         end
         if state.day < day then
             state = emptyBudget(day)
         end
-        assert(
-            type(state.keys) == "table"
-                and #state.keys <= 64
-                and state.diagnostics >= 0
-                and state.errors >= 0
-                and state.minuteErrors >= 0,
-            "corrupt performance budget"
-        )
+        if type(state.keys) ~= "table"
+            or #state.keys > 64
+            or type(state.types) ~= "table"
+            or type(state.diagnostics) ~= "number" or state.diagnostics < 0
+            or type(state.errors) ~= "number" or state.errors < 0
+            or type(state.minute) ~= "number"
+            or type(state.minuteErrors) ~= "number" or state.minuteErrors < 0
+        then
+            rejectReason = "corrupt"
+            return raw, false
+        end
 
         local payload = event.payload
         local kind = payload.fault_kind or ""
@@ -128,6 +151,7 @@ function Delivery:reserve(event)
 
         for _, key in ipairs(state.keys) do
             if key == signature then
+                rejectReason = "duplicate"
                 return raw, false
             end
         end
@@ -140,17 +164,24 @@ function Delivery:reserve(event)
 
         if isError then
             if state.errors >= 20 or state.minuteErrors >= 3 then
+                rejectReason = "exhausted"
                 return raw, false
             end
             state.errors = state.errors + 1
             state.minuteErrors = state.minuteErrors + 1
         else
             if typ ~= "_sdk_perf_environment" and typ ~= "_sdk_perf_window" and typ ~= "_sdk_perf_loading" and typ ~= "render" then
+                rejectReason = "unsupported_type"
                 return raw, false
             end
             local count = state.types[typ] or 0
+            if type(count) ~= "number" or count < 0 then
+                rejectReason = "corrupt"
+                return raw, false
+            end
             local cap = typ == "_sdk_perf_window" and 1 or 4
-            if count < 0 or state.diagnostics >= 24 or count >= cap then
+            if state.diagnostics >= 24 or count >= cap then
+                rejectReason = "exhausted"
                 return raw, false
             end
             state.diagnostics = state.diagnostics + 1
@@ -161,7 +192,13 @@ function Delivery:reserve(event)
         allowed = true
         return json.encode(state), true
     end)
-    return committed == true and allowed
+    if committed == true and allowed then
+        return true, nil
+    end
+    if allowed and committed ~= true then
+        return false, "not_durable"
+    end
+    return false, rejectReason or "not_durable"
 end
 
 function Delivery:update()
@@ -175,12 +212,20 @@ function Delivery:update()
         if not event or self.closed then
             break
         end
-        local ok, accepted = pcall(function()
-            return self.o.isCurrentIdentity()
-                and self:reserve(event)
-                and not self.closed
-                and self.o.isCurrentIdentity()
-                and self.o.track(event.type, event.payload, event)
+        local ok, accepted, rejectReason = pcall(function()
+            -- Best-effort by design: reserve durable daily budget before tracker admission
+            -- so a full/unready tracker cannot trigger unbounded retries of the same fingerprint.
+            if not self.o.isCurrentIdentity() then
+                return false, "identity_changed"
+            end
+            local reserved, reason = self:reserve(event)
+            if not reserved then
+                return false, reason
+            end
+            if self.closed or not self.o.isCurrentIdentity() then
+                return false, "identity_changed"
+            end
+            return self.o.track(event.type, event.payload, event) == true, nil
         end)
         if not self.closed then
             table.remove(self.queue, 1)
@@ -188,6 +233,21 @@ function Delivery:update()
                 self.accepted = self.accepted + 1
             else
                 self.dropped = self.dropped + 1
+                local diagError = nil
+                if not ok then
+                    diagError = tostring(accepted)
+                elseif rejectReason == "corrupt" then
+                    diagError = "corrupt performance budget"
+                elseif rejectReason == "not_durable" then
+                    diagError = "performance budget storage is not durable"
+                end
+                if diagError then
+                    self.lastError = diagError
+                    if not self.errorLogged and type(self.o.logger) == "function" then
+                        self.errorLogged = true
+                        pcall(self.o.logger, "[GameAlgoPerf] performance delivery failed closed: " .. self.lastError)
+                    end
+                end
             end
         end
     end
@@ -206,6 +266,7 @@ function Delivery:status()
         pending = #self.queue,
         acceptedByTracker = self.accepted,
         dropped = self.dropped,
+        lastError = self.lastError,
         inFlight = self.busy,
     }
 end

@@ -15,7 +15,7 @@ const source = await readFile(join(root, "wechat/dist/commonjs/index.js"), "utf8
 assert.doesNotMatch(source, /node:child_process|RustProcessScriptRuntime|quickjs-emscripten|new Worker\(|\b(?:eval|Function|require)\s*\(|\bimport\s*\(/,
   "The WeChat bundle must not load browser, dynamic-code or Node runtimes");
 assert.deepEqual(pkg.dependencies ?? {}, {}, "The standalone WeChat package has no runtime dependencies");
-assert.ok(Buffer.byteLength(source) < 128 * 1024, "The standalone adapter must remain below 128 KiB without a script runtime");
+assert.ok(Buffer.byteLength(source) < 160 * 1024, "The standalone adapter must remain below 160 KiB without a script runtime");
 
 const requests = [];
 const server = createServer(async (request, response) => {

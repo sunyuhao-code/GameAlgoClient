@@ -555,6 +555,136 @@ do
     local failMessage = failMessages[#failMessages].payload.errorMessage
     assert(failMessage == ("错误"):rep(42) .. "错",
         "errorMessage must truncate on UTF-8 boundary within 256 bytes, got len=" .. tostring(failMessage and #failMessage))
+
+    -- ad_fail.errorMessage scrubs URL query/fragment, Bearer tokens, and ga_* API keys
+    sdk = {
+        ShowRewardVideoAd = function()
+            error("failed https://ads.example.test/show?token=secret#frag Bearer tok_999 ga_live_abc123", 0)
+        end,
+    }
+    assert(timed.ShowRewardVideoAd(id, function() end, { scene = "scrub_fail" }) == false)
+    timed.Flush()
+    local scrubbedFailMsg = eventsOfType("ad_fail")[#eventsOfType("ad_fail")].payload.errorMessage
+    assert(not scrubbedFailMsg:find("token=secret", 1, true), "ad_fail errorMessage leaked URL query")
+    assert(not scrubbedFailMsg:find("tok_999", 1, true), "ad_fail errorMessage leaked Bearer token")
+    assert(not scrubbedFailMsg:find("ga_live_abc123", 1, true), "ad_fail errorMessage leaked API key")
+    assert(scrubbedFailMsg:find("https://ads.example.test/show", 1, true), "base URL should remain readable")
+
+    -- P3 #1: Rejecting the 129th pending ad_offer placement MUST NOT update debounce timestamp
+    now = now + 20000
+    for i = 1, 128 do
+        assert(timed.TrackAdOffer(string.format("gap_%032x", 1000 + i), { scene = "deb_cap" }) == true)
+    end
+    local rejectedId = string.format("gap_%032x", 1999)
+    local ok129, err129 = timed.TrackAdOffer(rejectedId, { scene = "deb_cap" })
+    assert(ok129 == false and tostring(err129):find("too many pending", 1, true))
+    timed.Flush()
+    local offersBeforeRetry129 = #eventsOfType("ad_offer")
+    -- Immediately retry rejectedId at the exact same timestamp -> must be accepted and emitted!
+    assert(timed.TrackAdOffer(rejectedId, { scene = "deb_cap" }) == true)
+    timed.Flush()
+    local offersAfterRetry129 = eventsOfType("ad_offer")
+    assert(#offersAfterRetry129 == offersBeforeRetry129 + 1, "rejected 129th ad_offer must not be silently debounced on immediate retry")
+    assert(offersAfterRetry129[#offersAfterRetry129].payload.adPlacementId == rejectedId)
+
+    -- Hot-path debounce check happens BEFORE preparePayload/cjson.encode (0 JSON encodes on debounced frames)
+    now = now + 5000
+    assert(timed.TrackAdOffer(id, { scene = "hot_debounce", extra = { a = 1, b = 2 } }) == true)
+    local encodeCalls = 0
+    local origEncode = cjson.encode
+    cjson.encode = function(...)
+        encodeCalls = encodeCalls + 1
+        return origEncode(...)
+    end
+    local debouncedOk, debouncedErr = pcall(function()
+        for _ = 1, 20 do
+            now = now + 16
+            assert(timed.TrackAdOffer(id, { scene = "hot_debounce", extra = { a = 1, b = 2 } }) == true)
+        end
+    end)
+    cjson.encode = origEncode
+    assert(debouncedOk, debouncedErr)
+    assert(encodeCalls == 0, "debounced TrackAdOffer calls must skip preparePayload/cjson.encode, got " .. tostring(encodeCalls))
+
+    -- P2 #2: Pending ad_offer preserves original sessionId across full-queue NewSession AND flushes before re-Init
+    local offerHeldCbs = {}
+    local offerHold = false
+    local offerReqs = {}
+    local offerTransport = {
+        Request = function(req, cb)
+            if req.url:find("/v1/config", 1, true) then
+                cb(nil, { status = 200, body = cjson.encode({ contextId = "ctx-offer-" .. tostring(#offerReqs), configVersion = "v1", ttlSeconds = 300, experiments = {}, configFiles = {} }), headers = {} })
+                return
+            end
+            local parsed = cjson.decode(req.body)
+            offerReqs[#offerReqs + 1] = parsed
+            local finish = function()
+                cb(nil, { status = 200, body = cjson.encode({ ok = true, accepted = #(parsed.events or {}), rejected = 0, duplicates = 0 }), headers = {} })
+            end
+            if offerHold then offerHeldCbs[#offerHeldCbs + 1] = finish else finish() end
+        end,
+    }
+    local offerSdk = dofile("lua/GameAlgo.lua")
+    local offerNow = 2000000
+    offerSdk.Init({
+        gameKey = "ga_live_offer_owner",
+        userId = "u-offer-owner",
+        sessionId = "sess-offer-A",
+        experimentIntegrationVersion = 1,
+        transport = offerTransport,
+        maxQueueSize = 10,
+        maxBatchSize = 5,
+        autoFetch = false,
+        preloadConfigFiles = false,
+        nowMs = function() return offerNow end,
+        logger = function() end,
+    })
+    offerSdk.FetchConfig(function(e) assert(e == nil, tostring(e)) end)
+    offerHold = true
+    for i = 1, 9 do assert(offerSdk.TrackEvent("fill", { i = i }) == true) end
+    assert(offerSdk.TrackAdOffer(id, { scene = "owner_keep" }) == true)
+    assert(offerSdk.NewSession("sess-offer-B") == "sess-offer-B")
+    offerHold = false
+    for _, fn in ipairs(offerHeldCbs) do fn() end
+    offerNow = offerNow + 10000
+    offerSdk.Update()
+    offerSdk.Flush()
+    local ownerOffer = nil
+    for _, req in ipairs(offerReqs) do
+        for _, ev in ipairs(req.events or {}) do
+            if ev.eventType == "ad_offer" and ev.payload and ev.payload.scene == "owner_keep" then
+                ownerOffer = ev
+            end
+        end
+    end
+    assert(ownerOffer ~= nil, "pending ad_offer must survive full-queue NewSession")
+    assert(ownerOffer.sessionId == "sess-offer-A", "ad_offer must keep original sessionId sess-offer-A, got " .. tostring(ownerOffer.sessionId))
+
+    -- Pending ad_offer is persisted on re-Init instead of being lost
+    offerNow = offerNow + 5000
+    assert(offerSdk.TrackAdOffer(id2, { scene = "survive_reinit" }) == true)
+    offerSdk.Init({
+        gameKey = "ga_live_offer_owner",
+        userId = "u-offer-owner",
+        sessionId = "sess-offer-C",
+        experimentIntegrationVersion = 1,
+        transport = offerTransport,
+        autoFetch = false,
+        preloadConfigFiles = false,
+        nowMs = function() return offerNow + 1000 end,
+        logger = function() end,
+    })
+    offerSdk.FetchConfig(function(e) assert(e == nil, tostring(e)) end)
+    offerSdk.Flush()
+    local reinitOffer = nil
+    for _, req in ipairs(offerReqs) do
+        for _, ev in ipairs(req.events or {}) do
+            if ev.eventType == "ad_offer" and ev.payload and ev.payload.scene == "survive_reinit" then
+                reinitOffer = ev
+            end
+        end
+    end
+    assert(reinitOffer ~= nil, "pending ad_offer must be flushed and persisted before re-Init")
 end
 
 print("Lua registered ad placements and Maker reward ad wrapper contracts passed")

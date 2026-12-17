@@ -200,8 +200,13 @@ local state_ = {
     adOfferPending = {},
     adOfferLastSeenAtMs = {},
     adOfferOrder = 0,
+    currencyDeferredSummaries = {},
     leaderboardBestCache = {},
+    leaderboardSubmitSeq = 0,
     backgroundWillSnapshotPending = false,
+    pendingIdleRotation = false,
+    pendingIdleRotationNextRetryAtMs = nil,
+    pendingIdleRotationSkipSnapshot = false,
     flushSequence = 0,
     lifecycleGeneration = 0,
     flushRequested = false,
@@ -1571,6 +1576,22 @@ local function bindQueuedEvents(contextId, identity, adoptOrphans)
         end
     end
     if changed then armAutoFlush(); scheduleEventQueuePersistence() end
+    for _, entry in pairs(state_.adOfferPending) do
+        local owner = entry and entry.owner
+        if type(owner) == "table" and (not owner.contextId or owner.contextId == "")
+            and owner.userId == identity.userId and (owner.isDebug == true) == identity.isDebug
+            and (owner.sessionId == identity.sessionId or adoptOrphans) then
+            owner.contextId = contextId
+        end
+    end
+    for _, item in ipairs(state_.currencyDeferredSummaries or {}) do
+        local owner = item and item.owner
+        if type(owner) == "table" and (not owner.contextId or owner.contextId == "")
+            and owner.userId == identity.userId and (owner.isDebug == true) == identity.isDebug
+            and (owner.sessionId == identity.sessionId or adoptOrphans) then
+            owner.contextId = contextId
+        end
+    end
 end
 
 local function sessionAttribution()
@@ -1628,7 +1649,36 @@ local function enqueueTrack(eventType, payload, timestamp, createdLocalAt, sessi
     return true, nil, event
 end
 
+function adFunnel_.snapshotOwner()
+    local src = state_.sessionAttribution or sessionAttribution()
+    return {
+        queueKey = src.queueKey,
+        userId = src.userId,
+        accountUserId = src.accountUserId,
+        sessionId = src.sessionId,
+        contextId = src.contextId or state_.contextId,
+        isDebug = src.isDebug == true,
+    }
+end
+
+function adFunnel_.economy.drainDeferredSummaries()
+    local deferred = state_.currencyDeferredSummaries
+    if not state_.storageReady or type(deferred) ~= "table" or #deferred == 0 then return 0 end
+    local remaining = {}
+    local drained = 0
+    for _, item in ipairs(deferred) do
+        if enqueueTrack("currency_summary", item.payload, item.timestamp, item.createdLocalAt, false, item.owner) == true then
+            drained = drained + 1
+        else
+            table.insert(remaining, item)
+        end
+    end
+    state_.currencyDeferredSummaries = remaining
+    return drained
+end
+
 function adFunnel_.economy.flushBucketsToQueue(reason, force)
+    adFunnel_.economy.drainDeferredSummaries()
     local buckets = state_.currencyWindowBuckets
     if type(buckets) ~= "table" or next(buckets) == nil then return 0 end
     if reason == "background" and force ~= true then
@@ -1701,6 +1751,18 @@ function adFunnel_.economy.flushBucketsToQueue(reason, force)
         end
         if accepted then
             emitted = emitted + 1
+        elseif reason == "new_session" then
+            -- Session rotation resets currencyWindowBuckets immediately afterwards;
+            -- preserve failed summaries with their original session owner for retry once queue drains.
+            state_.currencyDeferredSummaries = state_.currencyDeferredSummaries or {}
+            if #state_.currencyDeferredSummaries < 64 then
+                table.insert(state_.currencyDeferredSummaries, {
+                    payload = payload,
+                    owner = adFunnel_.snapshotOwner(),
+                    timestamp = isoNow(),
+                    createdLocalAt = localIsoNow(),
+                })
+            end
         else
             remainingBuckets[bucket.currency] = bucket
         end
@@ -2373,10 +2435,28 @@ local startFlush
 local rotateSessionInternal
 
 local function handleLifecycleForeground()
+    local currentTime = clockMs()
+    if state_.pendingIdleRotation then
+        if not state_.storageReady then return end
+        if state_.pendingIdleRotationNextRetryAtMs and currentTime < state_.pendingIdleRotationNextRetryAtMs then
+            return
+        end
+        local skipSnapshot = state_.pendingIdleRotationSkipSnapshot == true
+        local rotated, rotateErr = rotateSessionInternal(nil, nil, skipSnapshot)
+        if rotated then
+            state_.pendingIdleRotation = false
+            state_.pendingIdleRotationNextRetryAtMs = nil
+            state_.pendingIdleRotationSkipSnapshot = false
+        else
+            state_.pendingIdleRotationNextRetryAtMs = currentTime + adFunnel_.RETRY_BACKOFF_MS
+            log("idle session rotation retry deferred: " .. tostring(rotateErr))
+        end
+        return
+    end
     local enteredAt = state_.backgroundEnteredAtMs
     if enteredAt == nil then return end
     local timeoutMs = state_.sessionIdleTimeoutMs or CONST.DEFAULT_SESSION_IDLE_TIMEOUT_MS
-    local elapsed = clockMs() - enteredAt
+    local elapsed = currentTime - enteredAt
     if timeoutMs <= 0 or elapsed < timeoutMs then
         state_.backgroundEnteredAtMs = nil
         state_.backgroundWillSnapshotPending = false
@@ -2385,9 +2465,13 @@ local function handleLifecycleForeground()
     if not state_.storageReady then return end
     state_.backgroundEnteredAtMs = nil
     state_.backgroundWillSnapshotPending = false
-    local rotated, rotateErr = rotateSessionInternal(nil, nil, state_.sessionHasBackgroundSnapshot == true)
+    local skipSnapshot = state_.sessionHasBackgroundSnapshot == true
+    local rotated, rotateErr = rotateSessionInternal(nil, nil, skipSnapshot)
     if not rotated then
-        log("idle session rotation failed: " .. tostring(rotateErr))
+        state_.pendingIdleRotation = true
+        state_.pendingIdleRotationSkipSnapshot = skipSnapshot
+        state_.pendingIdleRotationNextRetryAtMs = currentTime + adFunnel_.RETRY_BACKOFF_MS
+        log("idle session rotation failed; will retry with backoff: " .. tostring(rotateErr))
     end
 end
 
@@ -2396,6 +2480,9 @@ local function handleLifecycleSessionEnd(eventName, reason)
     local occurredAt = clockMs()
     if reason == "app_background" and state_.backgroundEnteredAtMs == nil then
         state_.backgroundEnteredAtMs = occurredAt
+        -- Each new background cycle must earn its own fresh snapshot; never reuse
+        -- an earlier cycle's snapshot if this cycle fails to queue (e.g. full queue).
+        state_.sessionHasBackgroundSnapshot = false
     end
     -- A normal Will/Did pair needs one snapshot. Update clears this marker so
     -- a later Did-only background still works without foreground notifications.
@@ -2547,7 +2634,7 @@ local function completeInitialization(options)
         local tracked, trackError = false, "duplicate milestone"
         if not duplicate then
             tracked, trackError = enqueueTrack(pending.eventType, prepared, pending.timestamp,
-                pending.createdLocalAt, pending.sessionEndSnapshot)
+                pending.createdLocalAt, pending.sessionEndSnapshot, pending.owner)
             if tracked and key then
                 rememberMilestone(key, durable)
                 persistEventQueue()
@@ -2648,22 +2735,44 @@ function GameAlgo.Init(options)
             }), nil, nil, false, state_.sessionAttribution, true, {
                 allowEvictHeartbeat = true,
             })
-            -- The ending must be durable in the queue before the next instance replaces
-            -- this queue: otherwise the discarded event and the older on-disk checkpoint
-            -- would permanently under-report the session that just ran.
-            local committed = closed
-                and finalizeSessionEndCheckpoint(closeEvent, true, previousDurationMs, true)
-            if not committed then
-                discardUncommittedSessionEnd(closeEvent)
-                error("cannot reinitialize GameAlgo: previous session ending was not persisted"
-                    .. (closeError and (" (" .. tostring(closeError) .. ")") or ""))
+            local queueFull = not closed
+                and type(closeError) == "string"
+                and closeError:find("event queue is full", 1, true) ~= nil
+            if queueFull then
+                -- Backpressure (e.g. offline device with a full queue) is not a disk write
+                -- failure: degrade like lifecycle session_end so re-Init never crashes host
+                -- login/account-switch flows.
+                logTo(state_.logger or options.logger, "reinit session_end skipped: " .. tostring(closeError))
+            else
+                -- The ending must be durable in the queue before the next instance replaces
+                -- this queue: otherwise the discarded event and the older on-disk checkpoint
+                -- would permanently under-report the session that just ran.
+                local committed = closed
+                    and finalizeSessionEndCheckpoint(closeEvent, true, previousDurationMs, true)
+                if not committed then
+                    discardUncommittedSessionEnd(closeEvent)
+                    error("cannot reinitialize GameAlgo: previous session ending was not persisted"
+                        .. (closeError and (" (" .. tostring(closeError) .. ")") or ""))
+                end
             end
         end
     end
     if state_.storageReady and state_.initializationComplete then
-        pcall(adFunnel_.economy.flushBucketsToQueue, "reinit", true)
-        persistEventQueue()
-        flushAutomaticStorage()
+        local reinitLogger = state_.logger or options.logger
+        local ecoOk, ecoErr = pcall(adFunnel_.economy.flushBucketsToQueue, "reinit", true)
+        if not ecoOk then
+            logTo(reinitLogger, "reinit economy flush failed: " .. tostring(ecoErr))
+        end
+        local offerOk, offerErr = pcall(adFunnel_.flushPendingOffers, true)
+        if not offerOk then
+            logTo(reinitLogger, "reinit ad offer flush failed: " .. tostring(offerErr))
+        end
+        if not persistEventQueue() then
+            logTo(reinitLogger, "reinit event queue persist failed after economy/ad flush")
+        end
+        if not flushAutomaticStorage() then
+            logTo(reinitLogger, "reinit storage flush failed after economy/ad flush")
+        end
     end
 
     local storage = state_.storage
@@ -2773,8 +2882,13 @@ function GameAlgo.Init(options)
     state_.adOfferPending = {}
     state_.adOfferLastSeenAtMs = {}
     state_.adOfferOrder = 0
+    state_.currencyDeferredSummaries = {}
     state_.leaderboardBestCache = {}
+    state_.leaderboardSubmitSeq = 0
     state_.backgroundWillSnapshotPending = false
+    state_.pendingIdleRotation = false
+    state_.pendingIdleRotationNextRetryAtMs = nil
+    state_.pendingIdleRotationSkipSnapshot = false
     state_.customEventCounts = {}
     state_.ordinaryEventCounts = {}
     state_.eventQuota = nil
@@ -3482,7 +3596,17 @@ function adFunnel_.truncateErrorMessage(value)
     if type(value) ~= "string" then return nil end
     local trimmed = adFunnel_.trimText(value)
     if trimmed == "" then return nil end
-    return adFunnel_.truncateUtf8Bytes(trimmed, adFunnel_.MAX_ERROR_MESSAGE_LENGTH)
+    -- Scrub sensitive tokens and URL query/fragment parameters before truncation, matching Performance.scrub.
+    local clean = trimmed:gsub("[hH][tT][tT][pP][sS]?://[^%s)]+", function(url) return (url:gsub("[?#].*", "")) end)
+    clean = clean
+        :gsub("[gG][aA]_[lL][iI][vV][eE]_[%w_-]+", "[redacted]")
+        :gsub("[gG][aA]_[tT][eE][sS][tT]_[%w_-]+", "[redacted]")
+        :gsub("[gG][aA]_[aA][dD][mM][iI][nN]_[%w_-]+", "[redacted]")
+        :gsub("[gG][aA]_[oO][rR][gG]_[%w_-]+", "[redacted]")
+        :gsub("[gG][aA]_[sS][eE][tT][uU][pP]_[%w_-]+", "[redacted]")
+        :gsub("[gG][aA]_[gG][aA][mM][eE]_[%w_-]+", "[redacted]")
+        :gsub("[bB][eE][aA][rR][eE][rR]%s+[^%s,;]+", "Bearer [redacted]")
+    return adFunnel_.truncateUtf8Bytes(clean, adFunnel_.MAX_ERROR_MESSAGE_LENGTH)
 end
 
 function adFunnel_.extractErrorInfo(source)
@@ -3592,6 +3716,31 @@ function adFunnel_.pruneLastSeen(currentTime)
     end
 end
 
+function adFunnel_.enqueueAdOffer(entry, offerPayload)
+    if state_.storageReady then
+        local ok, err = enqueueTrack("ad_offer", offerPayload, entry.timestamp, entry.createdLocalAt, false, entry.owner)
+        if ok ~= true then
+            log("event rejected: ad_offer " .. tostring(err))
+        end
+        return ok, err
+    end
+    local admissionErr = queueAdmissionError("ad_offer", #state_.pendingTracks)
+    if admissionErr then
+        log("event rejected: ad_offer " .. tostring(admissionErr))
+        return false, admissionErr
+    end
+    table.insert(state_.pendingTracks, {
+        eventType = "ad_offer",
+        payload = offerPayload,
+        timestamp = entry.timestamp or isoNow(),
+        createdLocalAt = entry.createdLocalAt or localIsoNow(),
+        occurredAtMs = entry.firstAtMs or clockMs(),
+        sessionId = (entry.owner and entry.owner.sessionId) or state_.sessionId,
+        owner = entry.owner,
+    })
+    return true, nil
+end
+
 function adFunnel_.flushPendingOffers(force)
     if next(state_.adOfferPending) == nil then return end
     local currentTime = clockMs()
@@ -3615,14 +3764,14 @@ function adFunnel_.flushPendingOffers(force)
     end
     if #entries == 0 then return end
     state_.adOfferPending = remaining
-    -- Prevent GameAlgo.Track inside this loop from triggering a premature HTTP
+    -- Prevent enqueueTrack inside this loop from triggering a premature HTTP
     -- flush after only the first due placement; caller flushes the whole batch.
     state_.nextAutoFlushAtMs = nil
     table.sort(entries, function(a, b) return (a.entry.order or 0) < (b.entry.order or 0) end)
     for _, item in ipairs(entries) do
         local offerPayload = adFunnel_.shallowCopy(item.entry.payload)
         offerPayload.offerCount = item.entry.count
-        if GameAlgo.Track("ad_offer", offerPayload) ~= true then
+        if adFunnel_.enqueueAdOffer(item.entry, offerPayload) ~= true then
             if state_.adOfferPending[item.key] == nil then
                 item.entry.nextRetryAtMs = currentTime + adFunnel_.RETRY_BACKOFF_MS
                 state_.adOfferPending[item.key] = item.entry
@@ -3647,28 +3796,30 @@ function GameAlgo.TrackAdOffer(adPlacementId, payload, extra)
     if adPlacementId == GameAlgo then
         adPlacementId, payload = payload, extra
     end
-    local merged, payloadError = preparePayload(payload)
-    if payloadError then return false, payloadError end
+    if payload ~= nil and type(payload) ~= "table" then
+        return false, "payload must be a table or nil"
+    end
     local increment = 1
-    if merged.offerCount ~= nil then
-        local count = merged.offerCount
+    if type(payload) == "table" and payload.offerCount ~= nil then
+        local count = payload.offerCount
         if type(count) ~= "number" or count ~= count or count < 1 or count > adFunnel_.MAX_OFFER_COUNT or count % 1 ~= 0 then
             return false, "offerCount must be an integer between 1 and " .. tostring(adFunnel_.MAX_OFFER_COUNT)
         end
         increment = count
-        merged.offerCount = nil
     end
 
-    local placementKey = adFunnel_.offerPlacementKey(adPlacementId, merged)
+    -- Check 1s debounce BEFORE preparePayload() so per-frame hot-path calls skip deep-copy & cjson.encode.
+    -- Note: debounced calls within the 1s window return (true, nil) immediately without validating payload.
+    local placementKey = adFunnel_.offerPlacementKey(adPlacementId, payload)
     local currentTime = clockMs()
     local lastSeen = state_.adOfferLastSeenAtMs[placementKey]
     if lastSeen ~= nil and currentTime >= lastSeen and (currentTime - lastSeen) < adFunnel_.DEBOUNCE_MS then
         return true, nil
     end
-    if state_.adOfferLastSeenAtMs[placementKey] == nil then
-        adFunnel_.pruneLastSeen(currentTime)
-    end
-    state_.adOfferLastSeenAtMs[placementKey] = currentTime
+
+    local merged, payloadError = preparePayload(payload)
+    if payloadError then return false, payloadError end
+    merged.offerCount = nil
 
     local bucketKey = adFunnel_.offerContextPrefix() .. "\0" .. placementKey
     local existing = state_.adOfferPending[bucketKey]
@@ -3677,7 +3828,7 @@ function GameAlgo.TrackAdOffer(adPlacementId, payload, extra)
             local overflowPayload = adFunnel_.shallowCopy(existing.payload)
             overflowPayload.offerCount = existing.count
             state_.adOfferPending[bucketKey] = nil
-            local overflowTracked, overflowErr = GameAlgo.Track("ad_offer", overflowPayload)
+            local overflowTracked, overflowErr = adFunnel_.enqueueAdOffer(existing, overflowPayload)
             if overflowTracked ~= true then
                 state_.adOfferPending[bucketKey] = existing
                 return false, overflowErr
@@ -3698,8 +3849,16 @@ function GameAlgo.TrackAdOffer(adPlacementId, payload, extra)
             count = increment,
             firstAtMs = currentTime,
             order = state_.adOfferOrder,
+            owner = adFunnel_.snapshotOwner(),
+            timestamp = isoNow(),
+            createdLocalAt = localIsoNow(),
         }
     end
+    -- Update debounce timestamp only after acceptance so rejected calls do not suppress immediate retries.
+    if state_.adOfferLastSeenAtMs[placementKey] == nil then
+        adFunnel_.pruneLastSeen(currentTime)
+    end
+    state_.adOfferLastSeenAtMs[placementKey] = currentTime
     if state_.storageReady then
         local dueAt = currentTime + adFunnel_.AGGREGATE_WINDOW_MS
         if not state_.nextAutoFlushAtMs or dueAt < state_.nextAutoFlushAtMs then
@@ -3718,7 +3877,7 @@ function adFunnel_.flushPendingOfferForPlacement(adPlacementId, payload)
     state_.adOfferPending[bucketKey] = nil
     local offerPayload = adFunnel_.shallowCopy(entry.payload)
     offerPayload.offerCount = entry.count
-    if GameAlgo.Track("ad_offer", offerPayload) ~= true then
+    if adFunnel_.enqueueAdOffer(entry, offerPayload) ~= true then
         if state_.adOfferPending[bucketKey] == nil then
             state_.adOfferPending[bucketKey] = entry
         end
@@ -3966,6 +4125,8 @@ function GameAlgo.TrackCurrency(currency, delta, source, balanceAfter, extra)
     local key = adFunnel_.economy.normalizeCurrency(currency)
     if not key then return false end
     if not adFunnel_.economy.isFiniteNumber(delta) or delta == 0 then return false end
+    -- Promote to float immediately to prevent 64-bit integer negation overflow (e.g. -math.mininteger).
+    delta = delta + 0.0
 
     if not state_.currencyTrackedSet[key] then
         if (state_.currencyTrackedCount or 0) >= adFunnel_.economy.MAX_CURRENCIES_PER_SESSION then
@@ -3995,6 +4156,7 @@ function GameAlgo.TrackCurrency(currency, delta, source, balanceAfter, extra)
             hasBalance = false,
             balanceBefore = nil,
             balanceAfter = nil,
+            netDelta = 0.0,
             order = state_.currencyBucketOrder,
         }
         state_.currencyWindowBuckets[key] = bucket
@@ -4021,14 +4183,30 @@ function GameAlgo.TrackCurrency(currency, delta, source, balanceAfter, extra)
         totals.cumulativeSpent = totals.cumulativeSpent + spent
     end
     bucket.txCount = bucket.txCount + 1
+    bucket.netDelta = (bucket.netDelta or 0.0) + delta
     state_.currencyTotalsDirty = true
 
     if adFunnel_.economy.isFiniteNumber(balanceAfter) then
+        local bal = balanceAfter + 0.0
         if not bucket.hasBalance then
-            bucket.hasBalance = true
-            bucket.balanceBefore = balanceAfter - delta
+            local before = bal - bucket.netDelta
+            if adFunnel_.economy.isFiniteNumber(before) then
+                bucket.hasBalance = true
+                bucket.balanceBefore = before
+                bucket.balanceAfter = bal
+            end
+        else
+            bucket.balanceAfter = bal
         end
-        bucket.balanceAfter = balanceAfter + 0.0
+    elseif bucket.hasBalance then
+        local nextBal = bucket.balanceAfter + delta
+        if adFunnel_.economy.isFiniteNumber(nextBal) then
+            bucket.balanceAfter = nextBal
+        else
+            bucket.hasBalance = false
+            bucket.balanceBefore = nil
+            bucket.balanceAfter = nil
+        end
     end
     return true
 end
@@ -4540,6 +4718,10 @@ local function finishActiveFlush(lifecycleGeneration, sequence, error, result, l
     if state_.pendingRecoveryCheckpoint ~= nil then
         recoverUnendedSessionCheckpoint()
     end
+    if state_.pendingIdleRotation then
+        state_.pendingIdleRotationNextRetryAtMs = nil
+        handleLifecycleForeground()
+    end
     flushAutomaticStorage()
     log("flush ok: accepted=" .. tostring(accepted) .. ", rejected=" .. tostring(#rejected)
         .. ", skipped=" .. tostring(skipped or 0) .. ", notAccepted=" .. tostring(#active.batch - accepted - (skipped or 0)))
@@ -4628,6 +4810,7 @@ function GameAlgo.Update()
         if not updateOk then log("transport update failed: " .. tostring(updateError)) end
     end
     if not state_.storageReady then return end
+    adFunnel_.economy.drainDeferredSummaries()
     local currentTime = clockMs()
     if state_.activeEndFlush then recoverTimedOutEndFlush(currentTime) end
     if state_.activeAdFlush then recoverTimedOutAdFlush(currentTime) end
@@ -4671,6 +4854,7 @@ function adFunnel_.flushInternal(callback, forcePendingOffers)
     end
 
     local currentTime = clockMs()
+    adFunnel_.economy.drainDeferredSummaries()
     adFunnel_.flushPendingOffers(forcePendingOffers == true)
     recoverTimedOutFlush(currentTime)
     if state_.activeEndFlush then recoverTimedOutEndFlush(currentTime) end
@@ -4772,6 +4956,9 @@ rotateSessionInternal = function(sessionId, callback, skipEndIfSnapshot)
     state_.sessionId = nextSessionId
     state_.backgroundWillSnapshotPending = false
     state_.backgroundEnteredAtMs = nil
+    state_.pendingIdleRotation = false
+    state_.pendingIdleRotationNextRetryAtMs = nil
+    state_.pendingIdleRotationSkipSnapshot = false
     state_.sessionHasBackgroundSnapshot = false
     state_.sessionHasEnd = false
     state_.sessionSnapshotSeq = 0
@@ -5072,7 +5259,10 @@ end
 function adFunnel_.leaderboard.dispatchHttp(method, path, bodyTable, callback, onSuccess)
     local generation = state_.lifecycleGeneration
     return httpRequest(method, path, bodyTable, function(err, decoded, response)
-        if generation ~= state_.lifecycleGeneration then return end
+        if generation ~= state_.lifecycleGeneration then
+            safeCallback(callback, "SDK reinitialized during leaderboard request", nil, { status = 0 })
+            return
+        end
         if err then
             safeCallback(callback, tostring(err), decoded, response)
             return
@@ -5123,14 +5313,22 @@ function GameAlgo.SubmitScore(boardKey, score, options, callback)
     local env = isDebug and "test" or "live"
     local cacheKey = key .. "\0" .. env .. "\0" .. tostring(userId or "") .. "\0" .. tostring(accountUserId or "")
 
+    local explicitReturnPeriod = type(options.returnPeriod) == "string" and adFunnel_.trimText(options.returnPeriod) or ""
+    if explicitReturnPeriod == "" then explicitReturnPeriod = nil end
+
     -- Local best-score deduplication avoids redundant HTTP traffic when score does not improve.
     if options.force ~= true and options.displayName == nil and options.metadata == nil then
         local cached = state_.leaderboardBestCache[cacheKey]
         if cached and cached.updateStrategy == "best" and cached.expiresAtMs ~= nil then
             local now = clockMs()
             local validWindow = now < cached.expiresAtMs
-            local periodMatches = (options.returnPeriod == nil or options.returnPeriod == "")
-                or (type(cached.primaryPeriod) == "table" and cached.primaryPeriod.periodType == options.returnPeriod)
+            local periodMatches
+            if explicitReturnPeriod ~= nil then
+                periodMatches = type(cached.primaryPeriod) == "table" and cached.primaryPeriod.periodType == explicitReturnPeriod
+            else
+                periodMatches = cached.requestedReturnPeriod == nil
+                    or (type(cached.primaryPeriod) == "table" and cached.primaryPeriod.periodType == cached.defaultPrimaryPeriodType)
+            end
             local improved = (cached.sortOrder == "asc" and score < cached.score)
                 or (cached.sortOrder ~= "asc" and score > cached.score)
             if validWindow and periodMatches and not improved then
@@ -5160,18 +5358,26 @@ function GameAlgo.SubmitScore(boardKey, score, options, callback)
     }
     if options.displayName ~= nil then body.displayName = tostring(options.displayName) end
     if type(options.metadata) == "table" then body.metadata = options.metadata end
-    if type(options.returnPeriod) == "string" and options.returnPeriod ~= "" then
-        body.returnPeriod = options.returnPeriod
+    if explicitReturnPeriod ~= nil then
+        body.returnPeriod = explicitReturnPeriod
     end
 
+    local sentAtMs = clockMs()
+    state_.leaderboardSubmitSeq = (state_.leaderboardSubmitSeq or 0) + 1
+    local reqSeq = state_.leaderboardSubmitSeq
+
     adFunnel_.leaderboard.dispatchHttp("POST", "/v1/leaderboards/" .. urlEncode(key) .. "/submit", body, callback, function(decoded)
+        local existing = state_.leaderboardBestCache[cacheKey]
+        if existing and (existing.reqSeq or 0) > reqSeq then
+            return
+        end
         if decoded.updateStrategy ~= "best" then
             state_.leaderboardBestCache[cacheKey] = nil
             return
         end
         local primary = decoded.primaryPeriod
         if type(primary) ~= "table" or not adFunnel_.leaderboard.isFiniteNumber(primary.score) then return end
-        local now = clockMs()
+        local nowAfter = clockMs()
         local hasTimedPeriod = false
         local minEndsAtMs = nil
         -- Use the tightest threshold across ALL active periods so a score beating a shorter period
@@ -5200,12 +5406,18 @@ function GameAlgo.SubmitScore(boardKey, score, options, callback)
         local expiresAtMs = nil
         if adFunnel_.leaderboard.isFiniteNumber(decoded.dedupTtlMs) then
             if decoded.dedupTtlMs > 0 then
-                expiresAtMs = now + math.min(decoded.dedupTtlMs, 300000)
+                expiresAtMs = sentAtMs + math.min(decoded.dedupTtlMs, 300000)
             end
-        elseif hasTimedPeriod and now >= 1577836800000 and minEndsAtMs ~= nil and minEndsAtMs > now then
-            expiresAtMs = math.min(minEndsAtMs, now + 60000)
+        elseif hasTimedPeriod and sentAtMs >= 1577836800000 and minEndsAtMs ~= nil and minEndsAtMs > sentAtMs then
+            expiresAtMs = math.min(minEndsAtMs, sentAtMs + 60000)
         end
-        if expiresAtMs ~= nil and expiresAtMs > now then
+        if expiresAtMs ~= nil and expiresAtMs > nowAfter then
+            local defaultPrimaryPeriodType = nil
+            if explicitReturnPeriod == nil then
+                defaultPrimaryPeriodType = primary.periodType
+            elseif type(decoded.periods) == "table" and type(decoded.periods[1]) == "table" then
+                defaultPrimaryPeriodType = decoded.periods[1].periodType
+            end
             state_.leaderboardBestCache[cacheKey] = {
                 score = dedupScore,
                 sortOrder = decoded.sortOrder or "desc",
@@ -5215,6 +5427,9 @@ function GameAlgo.SubmitScore(boardKey, score, options, callback)
                 primaryPeriod = primary,
                 periods = decoded.periods,
                 expiresAtMs = expiresAtMs,
+                reqSeq = reqSeq,
+                requestedReturnPeriod = explicitReturnPeriod,
+                defaultPrimaryPeriodType = defaultPrimaryPeriodType,
             }
         else
             state_.leaderboardBestCache[cacheKey] = nil
