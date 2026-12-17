@@ -2052,9 +2052,11 @@ test("non-busy 1003 errors (such as ad expired or invalid) still perform reload 
   };
   const space = h.client.createAdSpace({ adUnitId: "non-busy-1003-unit" });
   await space.show(placement);
-  assert.equal(showCalls, 2, "retryable 1003 ad expired error must reload and retry once");
+  assert.equal(showCalls, 2, "retryable 1003 ad expired error must recreate, reload, and retry once");
   assert.equal(loadCalls, 2);
-  h.ads[0].close({ isEnded: true, trackId: "recovered-from-1003-expired" });
+  assert.equal(h.ads.length, 2, "retryable 1003 must recreate the native instance");
+  assert.equal(h.ads[0].calls.filter(c => c === "destroy").length, 1);
+  h.ads[1].close({ isEnded: true, trackId: "recovered-from-1003-expired" });
   await h.client.flush();
   assert.deepEqual(h.events().map(e => e.payload?.trackId), ["recovered-from-1003-expired"]);
 });
@@ -2145,7 +2147,34 @@ test("Group B: 15s + fresh visible isTrusted interaction recovers silent missed 
 });
 
 test("Group B: trusted taps never interrupt an in-flight slow load and busy ad_fail carries diagnostics", async t => {
-  const h = await timedLifecycleHarness(t);
+  const h = await timedHarness(t);
+  h.client.close();
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const prevDocument = (globalThis as { document?: unknown }).document;
+  const docListeners = new Map<string, Set<(event?: unknown) => void>>();
+  const fakeWindow = { addEventListener() {}, removeEventListener() {} };
+  const fakeDocument = {
+    visibilityState: "visible",
+    addEventListener(type: string, cb: (event?: unknown) => void) {
+      let set = docListeners.get(type);
+      if (!set) { set = new Set(); docListeners.set(type, set); }
+      set.add(cb);
+    },
+    removeEventListener(type: string, cb: (event?: unknown) => void) {
+      docListeners.get(type)?.delete(cb);
+    },
+  };
+  (globalThis as { window?: unknown }).window = fakeWindow;
+  (globalThis as { document?: unknown }).document = fakeDocument;
+  t.after(() => {
+    (globalThis as { window?: unknown }).window = prevWindow;
+    (globalThis as { document?: unknown }).document = prevDocument;
+  });
+  const emitDoc = (type: string, event: unknown) => { for (const cb of docListeners.get(type) ?? []) cb(event); };
+  const client = h.makeClient({ now: () => h.clock.now, autoLifecycle: true });
+  t.after(() => client.close());
+  assert.equal(await client.waitForReady(), true);
+
   const slowLoad = deferred();
   const create = h.host.createRewardedVideoAd;
   h.host.createRewardedVideoAd = function (options) {
@@ -2158,15 +2187,18 @@ test("Group B: trusted taps never interrupt an in-flight slow load and busy ad_f
     }
     return ad;
   };
-  const space = h.client.createAdSpace({ adUnitId: "diag-unit-a" });
-  const otherSpace = h.client.createAdSpace({ adUnitId: "diag-unit-b" });
+  const space = client.createAdSpace({ adUnitId: "diag-unit-a" });
+  const otherSpace = client.createAdSpace({ adUnitId: "diag-unit-b" });
 
   h.clock.now = 1_000;
   const firstShow = space.show(placement);
   await waitUntil(() => h.ads[0]?.calls.includes("load") === true);
 
-  // Busy during load phase -> reports busyPhase="load" and does NOT destroy/rebuild the loading instance.
+  // Real trusted tap during slow load (even past 15s? Here at 6s and via trusted click)
+  // reports busyPhase="load" and MUST NOT destroy/rebuild the loading instance.
   h.clock.now = 6_000;
+  emitDoc("pointerdown", { isTrusted: true });
+  emitDoc("click", { isTrusted: true });
   await assert.rejects(space.show(placement), /busy/);
   assert.equal(h.ads[0].calls.filter(c => c === "destroy").length, 0);
 
@@ -2174,13 +2206,14 @@ test("Group B: trusted taps never interrupt an in-flight slow load and busy ad_f
   slowLoad.resolve();
   await firstShow;
   h.clock.now = 9_000;
-  h.hide();
+  fakeDocument.visibilityState = "hidden";
+  emitDoc("visibilitychange", {});
   h.clock.now = 12_000;
   await assert.rejects(space.show(placement), /busy/);
   await assert.rejects(otherSpace.show(placement), /busy/);
 
   h.ads[0].close({ isEnded: true, trackId: "diag-ok" });
-  await h.client.flush();
+  await client.flush();
 
   const busyFails = h.requests.flatMap(r => r.events).filter(e => e.eventType === "ad_fail" && e.payload?.reason === "busy");
   assert.equal(busyFails.length, 3);
@@ -2196,4 +2229,268 @@ test("Group B: trusted taps never interrupt an in-flight slow load and busy ad_f
 
   assert.equal(busyFails[2].payload?.busyPhase, "unit_switch");
   assert.equal(busyFails[2].payload?.sawBackground, true);
+});
+
+test("Review P1 #1: interaction_grace never bypasses 5s foreground grace and notifyBackground clears stale interaction", async t => {
+  const h = await timedHarness(t);
+  h.client.close();
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const prevDocument = (globalThis as { document?: unknown }).document;
+  const winListeners = new Map<string, Set<() => void>>();
+  const docListeners = new Map<string, Set<(event?: unknown) => void>>();
+  const fakeWindow = {
+    addEventListener(type: string, cb: () => void) {
+      let set = winListeners.get(type);
+      if (!set) { set = new Set(); winListeners.set(type, set); }
+      set.add(cb);
+    },
+    removeEventListener(type: string, cb: () => void) { winListeners.get(type)?.delete(cb); },
+  };
+  const fakeDocument = {
+    visibilityState: "visible",
+    addEventListener(type: string, cb: (event?: unknown) => void) {
+      let set = docListeners.get(type);
+      if (!set) { set = new Set(); docListeners.set(type, set); }
+      set.add(cb);
+    },
+    removeEventListener(type: string, cb: (event?: unknown) => void) { docListeners.get(type)?.delete(cb); },
+  };
+  (globalThis as { window?: unknown }).window = fakeWindow;
+  (globalThis as { document?: unknown }).document = fakeDocument;
+  t.after(() => {
+    (globalThis as { window?: unknown }).window = prevWindow;
+    (globalThis as { document?: unknown }).document = prevDocument;
+  });
+  const emitWin = (type: string) => { for (const cb of winListeners.get(type) ?? []) cb(); };
+  const emitDoc = (type: string, event: unknown) => { for (const cb of docListeners.get(type) ?? []) cb(event); };
+  const client = h.makeClient({ now: () => h.clock.now, autoLifecycle: true });
+  t.after(() => client.close());
+  assert.equal(await client.waitForReady(), true);
+
+  const space = client.createAdSpace({ adUnitId: "p1-1-unit" });
+  let rewarded = 0;
+  h.clock.now = 10_000;
+  await space.show(placement, { onClose(r) { if (r?.isEnded) rewarded++; } });
+
+  // Case A: trusted interaction at 26s, then immediately background -> 500ms later timer calls show() -> MUST NOT evict!
+  h.clock.now = 26_000;
+  emitDoc("pointerdown", { isTrusted: true });
+  emitWin("blur");
+  h.clock.now = 26_500;
+  await assert.rejects(space.show(placement), /busy/);
+  assert.equal(h.ads[0].calls.filter(c => c === "destroy").length, 0);
+
+  // Case B: ad finishes 20s playback -> focus returns -> 50ms later user taps button ->
+  // MUST NOT bypass 5s foreground grace and swallow real onClose reward!
+  h.clock.now = 30_000;
+  emitWin("focus");
+  h.clock.now = 30_050;
+  emitDoc("pointerdown", { isTrusted: true });
+  emitDoc("click", { isTrusted: true });
+  await assert.rejects(space.show(placement), /busy/);
+  assert.equal(h.ads[0].calls.filter(c => c === "destroy").length, 0);
+
+  // Real onClose arrives shortly after focus and grants reward!
+  h.ads[0].close({ isEnded: true, trackId: "p1-1-real-reward" });
+  await client.flush();
+  assert.equal(rewarded, 1);
+  assert.deepEqual(h.events().map(e => e.payload?.trackId), ["p1-1-real-reward"]);
+});
+
+test("Review P1 #2: blur during load() followed by focus after show() cannot arm 5s foreground grace", async t => {
+  const h = await timedHarness(t);
+  h.client.close();
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const prevDocument = (globalThis as { document?: unknown }).document;
+  const winListeners = new Map<string, Set<() => void>>();
+  const docListeners = new Map<string, Set<(event?: unknown) => void>>();
+  const fakeWindow = {
+    addEventListener(type: string, cb: () => void) {
+      let set = winListeners.get(type);
+      if (!set) { set = new Set(); winListeners.set(type, set); }
+      set.add(cb);
+    },
+    removeEventListener(type: string, cb: () => void) { winListeners.get(type)?.delete(cb); },
+  };
+  const fakeDocument = {
+    visibilityState: "visible",
+    addEventListener(type: string, cb: (event?: unknown) => void) {
+      let set = docListeners.get(type);
+      if (!set) { set = new Set(); docListeners.set(type, set); }
+      set.add(cb);
+    },
+    removeEventListener(type: string, cb: (event?: unknown) => void) { docListeners.get(type)?.delete(cb); },
+  };
+  (globalThis as { window?: unknown }).window = fakeWindow;
+  (globalThis as { document?: unknown }).document = fakeDocument;
+  t.after(() => {
+    (globalThis as { window?: unknown }).window = prevWindow;
+    (globalThis as { document?: unknown }).document = prevDocument;
+  });
+  const emitWin = (type: string) => { for (const cb of winListeners.get(type) ?? []) cb(); };
+  const client = h.makeClient({ now: () => h.clock.now, autoLifecycle: true });
+  t.after(() => client.close());
+  assert.equal(await client.waitForReady(), true);
+
+  const pendingLoad = deferred();
+  const create = h.host.createRewardedVideoAd;
+  h.host.createRewardedVideoAd = function (options) {
+    const ad = create.call(this, options);
+    if (h.ads.length === 1) ad.load = () => pendingLoad.promise;
+    return ad;
+  };
+  const space = client.createAdSpace({ adUnitId: "p1-2-unit" });
+  h.clock.now = 1_000;
+  const showing = space.show(placement);
+  await waitUntil(() => h.ads.length === 1);
+
+  // Blur occurs during load() before show() starts.
+  emitWin("blur");
+  pendingLoad.resolve();
+  await showing;
+
+  // Focus arrives after show() started — ad never actually backgrounded during show!
+  h.clock.now = 2_000;
+  emitWin("focus");
+  h.clock.now = 8_000; // 6s after focus (> 5s foreground grace, < 15s interaction grace)
+  await assert.rejects(space.show(placement), /busy/);
+  assert.equal(h.ads[0].calls.filter(c => c === "destroy").length, 0);
+
+  h.ads[0].close({ isEnded: true, trackId: "p1-2-survived" });
+  await client.flush();
+  assert.deepEqual(h.events().map(e => e.payload?.trackId), ["p1-2-survived"]);
+});
+
+test("Review P1 #3 & P2 #6: retryable 1003 via onError while show() hangs + blurred recreates instance and recovers without deadlocking", async t => {
+  const h = await timedLifecycleHarness(t);
+  const pendingShow = deferred();
+  const showStarted = deferred();
+  const create = h.host.createRewardedVideoAd;
+  h.host.createRewardedVideoAd = function (options) {
+    const ad = create.call(this, options);
+    if (h.ads.length === 1) {
+      ad.show = () => {
+        h.ads[0].calls.push("show");
+        showStarted.resolve();
+        return pendingShow.promise;
+      };
+    }
+    return ad;
+  };
+  const space = h.client.createAdSpace({ adUnitId: "p1-3-unit" });
+  const errors: unknown[][] = [];
+  const request = space.show(placement, { onError: (...args) => { errors.push(args); } });
+  await showStarted.promise;
+
+  // Backgrounded during pending show, then host fires retryable 1003 via onError only (never settling show Promise).
+  h.hide();
+  h.ads[0].error({ errCode: 1003, errMsg: "ad expired or invalid" });
+  await request;
+
+  // Must have destroyed the poisoned first instance and recreated a fresh second instance!
+  assert.equal(h.ads.length, 2);
+  assert.equal(h.ads[0].calls.filter(c => c === "destroy").length, 1);
+  assert.deepEqual(errors, [], "recovered retryable 1003 must not invoke business onError");
+
+  // A delayed error from the destroyed first instance must not disrupt the live second instance.
+  h.ads[0].error({ errCode: 1003, errMsg: "late error from old instance" });
+  h.ads[1].close({ isEnded: true, trackId: "p1-3-recreated-ok" });
+  await h.client.flush();
+  assert.equal((h.client as unknown as { rewardVideos: { isAdInFlight(): boolean } }).rewardVideos.isAdInFlight(), false);
+  assert.deepEqual(h.events().map(e => e.payload?.trackId), ["p1-3-recreated-ok"]);
+});
+
+test("Review P2 #5: bare '1003' Error string and { errCode: 1003, errMsg: '1003' } are treated as native busy without retry", async t => {
+  for (const raw of [new Error("1003"), { errCode: 1003, errMsg: "1003" }, new Error("Error: 1003")] as const) {
+    await t.test(String(raw instanceof Error ? raw.message : raw.errMsg), async t => {
+      const h = await harness(t);
+      let shows = 0;
+      const create = h.host.createRewardedVideoAd;
+      h.host.createRewardedVideoAd = function (options) {
+        const ad = create.call(this, options);
+        if (h.ads.length === 1) {
+          ad.show = async () => { shows++; throw raw; };
+        }
+        return ad;
+      };
+      const space = h.client.createAdSpace({ adUnitId: "bare-1003-unit" });
+      await assert.rejects(space.show(placement));
+      assert.equal(shows, 1, "bare 1003 must NOT blind-retry");
+      assert.equal(h.ads[0].calls.filter(c => c === "destroy").length, 1, "bare 1003 must destroy poisoned instance");
+    });
+  }
+});
+
+test("Review P1 #4 & P2 #8: show_pending with dropped focus self-heals at 15s trusted interaction and notifies stale caller with ad_stale", async t => {
+  const h = await timedHarness(t);
+  h.client.close();
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const prevDocument = (globalThis as { document?: unknown }).document;
+  const winListeners = new Map<string, Set<() => void>>();
+  const docListeners = new Map<string, Set<(event?: unknown) => void>>();
+  const fakeWindow = {
+    addEventListener(type: string, cb: () => void) {
+      let set = winListeners.get(type);
+      if (!set) { set = new Set(); winListeners.set(type, set); }
+      set.add(cb);
+    },
+    removeEventListener(type: string, cb: () => void) { winListeners.get(type)?.delete(cb); },
+  };
+  const fakeDocument = {
+    visibilityState: "visible",
+    addEventListener(type: string, cb: (event?: unknown) => void) {
+      let set = docListeners.get(type);
+      if (!set) { set = new Set(); docListeners.set(type, set); }
+      set.add(cb);
+    },
+    removeEventListener(type: string, cb: (event?: unknown) => void) { docListeners.get(type)?.delete(cb); },
+  };
+  (globalThis as { window?: unknown }).window = fakeWindow;
+  (globalThis as { document?: unknown }).document = fakeDocument;
+  t.after(() => {
+    (globalThis as { window?: unknown }).window = prevWindow;
+    (globalThis as { document?: unknown }).document = prevDocument;
+  });
+  const emitWin = (type: string) => { for (const cb of winListeners.get(type) ?? []) cb(); };
+  const emitDoc = (type: string, event: unknown) => { for (const cb of docListeners.get(type) ?? []) cb(event); };
+  const client = h.makeClient({ now: () => h.clock.now, autoLifecycle: true });
+  t.after(() => client.close());
+  assert.equal(await client.waitForReady(), true);
+
+  const pendingShow = deferred();
+  const showStarted = deferred();
+  const create = h.host.createRewardedVideoAd;
+  h.host.createRewardedVideoAd = function (options) {
+    const ad = create.call(this, options);
+    if (h.ads.length === 1) {
+      ad.show = () => { showStarted.resolve(); return pendingShow.promise; };
+    }
+    return ad;
+  };
+  const space = client.createAdSpace({ adUnitId: "p2-8-unit" });
+  const staleErrors: unknown[][] = [];
+  h.clock.now = 10_000;
+  const firstShow = space.show(placement, { onError: (...args) => { staleErrors.push(args); } });
+  await showStarted.promise;
+
+  // Host fires blur (disabling waitShowPromise 15s timer) and drops focus + onClose.
+  emitWin("blur");
+  h.clock.now = 26_000; // 16s since showStartedAt, no focus event received
+  emitDoc("click", { isTrusted: true });
+  await space.show(placement);
+  await firstShow;
+  await Promise.resolve(); // allow deferred stale onError microtask
+
+  assert.equal(h.ads.length, 2);
+  assert.equal(h.ads[0].calls.filter(c => c === "destroy").length, 1);
+  assert.ok(h.logs.some(line => line.includes("show_pending_interaction_grace(16000ms)")));
+  assert.equal(staleErrors.length, 1);
+  assert.equal((staleErrors[0][0] as { errCode?: string })?.errCode, "ad_stale");
+
+  h.ads[1].close({ isEnded: true, trackId: "p2-8-recovered" });
+  await client.flush();
+  const staleFails = h.requests.flatMap(r => r.events).filter(e => e.eventType === "ad_fail" && e.payload?.reason === "ad_stale");
+  assert.equal(staleFails.length, 1);
+  assert.match(String(staleFails[0].payload?.errorMessage ?? ""), /show_pending_interaction_grace/);
+  assert.deepEqual(h.events().map(e => e.payload?.trackId), ["p2-8-recovered"]);
 });

@@ -92,16 +92,23 @@ function isLoadTimeoutError(error: unknown): boolean {
   return message.includes("timed out") || message.includes("timeout");
 }
 
+function isErrorCode1003(source: unknown): boolean {
+  if (source === undefined) return false;
+  const details = extractFailDetails(source);
+  const message = (details.errorMessage ?? "").toLowerCase();
+  return details.errorCode === 1003 || details.errorCode === "1003" || /\b1003\b/.test(message);
+}
+
 function isNativeBusyError(source: unknown): boolean {
   if (source === undefined) return false;
   const details = extractFailDetails(source);
   const message = (details.errorMessage ?? "").toLowerCase();
   if (message.includes("already pending") || message.includes("already showing")) return true;
-  if (details.errorCode === 1003 || details.errorCode === "1003" || /\b1003\b/.test(message)) {
+  if (isErrorCode1003(source)) {
     // Host code 1003 is also used for non-busy internal errors (e.g. "ad expired or invalid",
     // "SDK initialization failed", "内部错误"). Only treat bare 1003 or explicit busy messages
     // as concurrent busy so retryable 1003 errors keep their reload-and-retry path.
-    return !message || message.includes("busy");
+    return !message || /^(?:err(?:or)?\s*[:#]?\s*)?1003$/.test(message) || message.includes("busy");
   }
   return false;
 }
@@ -244,6 +251,7 @@ export class RewardVideoManager {
       }
     };
     let showPending = false;
+    let showWaitFailedByOnError = false;
     let pendingShowError: unknown[] | undefined;
     let listenerVersion = 0;
     const listeners: Array<{ close: RewardVideoCallback; error: RewardVideoCallback }> = [];
@@ -272,14 +280,24 @@ export class RewardVideoManager {
       playback?.finish(reusable, prepareNext);
       cleaning = false;
     };
-    const recoverStale = (): void => {
+    const recoverStale = (reason: string): void => {
       if (released) return;
       // Invalidate retained callbacks so a late onClose from an orphaned native ad
       // can never trigger rewards or fabricate ad_view after recovery.
       listenerVersion++;
       failed = true;
+      const staleError = {
+        errCode: "ad_stale",
+        errMsg: "Host rewarded ad closed without callback; recovered for next request",
+        reason,
+      };
+      emitFail("ad_stale", { errorCode: "ad_stale", errorMessage: reason });
       log("stale playback recovered; releasing orphaned ad lock");
       cleanup(false, true);
+      // Defer notifying the stale caller until after the triggering begin() finishes acquiring its new slot.
+      queueMicrotask(() => {
+        if (!this.closed) invoke(gameOnError, [staleError]);
+      });
     };
     const onClose: RewardVideoCallback = (...values) => {
       if (this.closed || cleaning || playback?.cleaning || !showStarted) return;
@@ -316,6 +334,12 @@ export class RewardVideoManager {
       // native Promise hangs, and releasing the lease also settles that wait.
       if (showPending && !nativeBusy) {
         pendingShowError ??= values;
+        // If the host reports a retryable 1003 or any error after backgrounding (where the
+        // show timeout was paused), wake waitShowPromise immediately so it does not hang forever.
+        if (isErrorCode1003(values) || playback?.isBackgroundedDuringShow()) {
+          showWaitFailedByOnError = true;
+          playback?.failShowWait(values[0] ?? new Error("Host rewarded ad failed"));
+        }
         return;
       }
       failed = true;
@@ -359,6 +383,7 @@ export class RewardVideoManager {
         playback.consume();
         showStarted = true;
         showPending = true;
+        showWaitFailedByOnError = false;
         pendingShowError = undefined;
         try {
           showStartedAt = elapsedTime();
@@ -377,16 +402,26 @@ export class RewardVideoManager {
           if (attempt === 1 || nonRetryable || this.closed || reported || failed) {
             // A queued ordinary onError may otherwise release this as reusable
             // before the outer timeout/abort catch gets a chance to retire it.
-            if (nonRetryable) cleanup(false, true);
+            if (nonRetryable || showWaitFailedByOnError || isErrorCode1003(error) || isErrorCode1003(pendingShowError)) {
+              cleanup(false, true);
+            }
             finishShowRequest();
             throw error;
           }
-          log("show rejected; reloading for one retry");
+          const recreateFor1003 = isErrorCode1003(error) || isErrorCode1003(pendingShowError);
+          pendingShowError = undefined;
+          showWaitFailedByOnError = false;
+          log(recreateFor1003 ? "show rejected with retryable 1003; recreating instance for one retry" : "show rejected; reloading for one retry");
           // Keep the host lock while recovering, and invalidate callbacks retained
           // by the failed attempt. Force a new load even if onLoad raced rejection.
           showStarted = false;
           listenerVersion++;
-          playback.consume();
+          if (recreateFor1003) {
+            listeners.length = 0;
+            ad = playback.recreate();
+          } else {
+            playback.consume();
+          }
           phase = "load";
           const loaded = await playback.load({ timeoutMs: loadTimeoutMs, signal });
           if (!loaded.ok) onError(...loaded.values);
@@ -399,7 +434,8 @@ export class RewardVideoManager {
       }
     } catch (error) {
       const retireOnTimeoutOrAbort = (phase === "load" || phase === "show") && (isAbortError(error) || isLoadTimeoutError(error));
-      const retireOnNativeBusy = isNativeBusyError(error) || isNativeBusyError(pendingShowError);
+      const retireOnNativeBusy = isNativeBusyError(error) || isNativeBusyError(pendingShowError)
+        || isErrorCode1003(error) || isErrorCode1003(pendingShowError) || showWaitFailedByOnError;
       const shouldRetire = retireOnTimeoutOrAbort || retireOnNativeBusy;
       failed = true;
       emitFail(classifyFailReason(phase, error), error);

@@ -253,7 +253,8 @@ test("Godot TapTap H5 bridge handles rewarded video ad playback close & error vi
     assert.equal(adOk.data.isEnded, true);
     assert.ok(received.some((e) => e.kind === "event" && e.id === "reward_ad_closed" && e.payload.isEnded === true));
 
-    // 2. Ad error
+    // 2. Ad error (must emit reward_ad_error at most once even if both onError and rejection happen)
+    const errorEventsBefore = received.filter((e) => e.kind === "event" && e.id === "reward_ad_error").length;
     mode = "fail";
     const adFail = await callAsyncPromise(bridge, received, "req_ad_2", "show_reward_video_ad", {
       ad_placement_id: placementId,
@@ -263,7 +264,8 @@ test("Godot TapTap H5 bridge handles rewarded video ad playback close & error vi
     assert.equal(adFail.data.closed, false);
     assert.equal(adFail.data.isEnded, false);
     assert.ok(adFail.data.error);
-    assert.ok(received.some((e) => e.kind === "event" && e.id === "reward_ad_error"));
+    const errorEventsAfter = received.filter((e) => e.kind === "event" && e.id === "reward_ad_error").length;
+    assert.equal(errorEventsAfter - errorEventsBefore, 1, "bridge must emit reward_ad_error exactly once per request");
 
     await callAsyncPromise(bridge, received, "req_ad_flush", "flush");
     const sentTypes = requests
