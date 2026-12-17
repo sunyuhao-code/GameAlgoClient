@@ -478,7 +478,7 @@ GameAlgo.GetMyRank("endless_score", {
     period = "weekly",
     periodKey = "previous",
 }, function(err, res)
-    if not err and res.me then
+    if not err and type(res.me) == "table" then
         print("上周排名:", res.me.rank)
     end
 end)

@@ -340,6 +340,7 @@ export type GameAlgoHttpRequest = {
   headers?: Record<string, string>;
   body?: string;
   keepalive?: boolean;
+  signal?: AbortSignal;
 };
 export type GameAlgoHttpResponse = {
   ok: boolean;
@@ -362,6 +363,8 @@ export type LeaderboardSubmitOptions = {
   userId?: string;
   accountUserId?: string;
   isDebug?: boolean;
+  timeoutMs?: number;
+  signal?: AbortSignal;
 };
 
 export type LeaderboardSubmitPeriodResult = {
@@ -385,6 +388,7 @@ export type LeaderboardSubmitResponse = {
   accepted: boolean;
   updated: boolean;
   deduped?: boolean;
+  dedupTtlMs?: number;
   primaryPeriod: {
     periodType: LeaderboardPeriodType;
     periodKey: string;
@@ -435,6 +439,8 @@ export type LeaderboardQueryOptions = {
   userId?: string;
   accountUserId?: string;
   isDebug?: boolean;
+  timeoutMs?: number;
+  signal?: AbortSignal;
 };
 
 export type LeaderboardResponse = {
@@ -463,6 +469,8 @@ export type LeaderboardMyRankOptions = {
   userId?: string;
   accountUserId?: string;
   isDebug?: boolean;
+  timeoutMs?: number;
+  signal?: AbortSignal;
 };
 
 export type LeaderboardMyRankResponse = {

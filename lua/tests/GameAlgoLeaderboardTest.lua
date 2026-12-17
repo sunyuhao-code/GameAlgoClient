@@ -197,7 +197,7 @@ nextResponse = {
             period = { periodType = "weekly", periodKey = "2026-W52", isCurrent = true },
             totalPlayers = 2,
             entries = {
-                { rank = 1, playerId = "acc-user-1", score = 100, displayName = "小鸟一号", metadata = {} },
+                { rank = 1, score = 100, displayName = "小鸟一号", metadata = {}, isMe = true },
             },
             me = { rank = 1, playerId = "acc-user-1", score = 100 },
             around = {},
@@ -303,5 +303,201 @@ local beatDailyRes = nil
 assert(GameAlgo.SubmitScore("multi_best", 2000, function(err, res) assert(err == nil); beatDailyRes = res end) == true)
 assert(beatDailyRes.deduped == nil)
 assert(#requests == reqCountBeforeMulti + 1)
+
+-- 9. Review regressions: device_only cross-user isolation, dedupTtlMs, returnPeriod, env preservation,
+-- nested updated=false cloning, untimed no-TTL safety, and re-Init lifecycleGeneration isolation.
+now = 1797408000000
+nextResponse = {
+    response = {
+        status = 200,
+        body = cjson.encode({
+            ok = true,
+            boardKey = "reg_board",
+            env = "test",
+            playerId = "dev-user-1",
+            sortOrder = "desc",
+            updateStrategy = "best",
+            accepted = true,
+            updated = true,
+            dedupTtlMs = 90000,
+            primaryPeriod = { periodType = "all_time", periodKey = "all", score = 100, rank = 1, totalPlayers = 1, updated = true },
+            periods = {
+                { periodType = "all_time", periodKey = "all", endsAt = cjson.null, score = 100, updated = true },
+            },
+        }),
+        headers = {},
+    },
+}
+assert(GameAlgo.SubmitScore("reg_board", 100, function(err) assert(err == nil) end) == true)
+local beforeDedupReqs = #requests
+
+-- Dedup hit preserves server env="test" and clones nested updated=false
+local regDedup = nil
+assert(GameAlgo.SubmitScore("reg_board", 80, function(err, res) assert(err == nil); regDedup = res end) == true)
+assert(regDedup.deduped == true)
+assert(regDedup.env == "test")
+assert(regDedup.primaryPeriod.updated == false)
+assert(regDedup.periods[1].updated == false)
+assert(#requests == beforeDedupReqs)
+
+-- Different returnPeriod bypasses dedup
+nextResponse = {
+    response = {
+        status = 200,
+        body = cjson.encode({
+            ok = true,
+            boardKey = "reg_board",
+            env = "test",
+            playerId = "dev-user-1",
+            sortOrder = "desc",
+            updateStrategy = "best",
+            accepted = true,
+            updated = false,
+            dedupTtlMs = 90000,
+            primaryPeriod = { periodType = "weekly", periodKey = "2026-W51", score = 100, rank = 1, totalPlayers = 1, updated = false },
+            periods = { { periodType = "all_time", periodKey = "all", endsAt = cjson.null, score = 100, updated = false } },
+        }),
+        headers = {},
+    },
+}
+local diffPeriodRes = nil
+assert(GameAlgo.SubmitScore("reg_board", 80, { returnPeriod = "weekly" }, function(err, res) assert(err == nil); diffPeriodRes = res end) == true)
+assert(diffPeriodRes.deduped == nil)
+assert(diffPeriodRes.primaryPeriod.periodType == "weekly")
+assert(#requests == beforeDedupReqs + 1)
+
+-- Different userId sharing same accountUserId MUST NOT hit dev-user-1 cache
+nextResponse = {
+    response = {
+        status = 200,
+        body = cjson.encode({
+            ok = true,
+            boardKey = "reg_board",
+            env = "test",
+            playerId = "dev-user-2",
+            sortOrder = "desc",
+            updateStrategy = "best",
+            accepted = true,
+            updated = true,
+            dedupTtlMs = 90000,
+            primaryPeriod = { periodType = "all_time", periodKey = "all", score = 50, rank = 2, totalPlayers = 2, updated = true },
+            periods = { { periodType = "all_time", periodKey = "all", endsAt = cjson.null, score = 50, updated = true } },
+        }),
+        headers = {},
+    },
+}
+local otherDevRes = nil
+assert(GameAlgo.SubmitScore("reg_board", 50, { userId = "dev-user-2" }, function(err, res) assert(err == nil); otherDevRes = res end) == true)
+assert(otherDevRes.deduped == nil)
+assert(#requests == beforeDedupReqs + 2)
+
+-- dedupTtlMs expires after 90_000ms
+now = now + 90001
+nextResponse = {
+    response = {
+        status = 200,
+        body = cjson.encode({
+            ok = true,
+            boardKey = "reg_board",
+            env = "test",
+            playerId = "dev-user-1",
+            sortOrder = "desc",
+            updateStrategy = "best",
+            accepted = true,
+            updated = true,
+            dedupTtlMs = 60000,
+            primaryPeriod = { periodType = "season", periodKey = "s1", score = 40, rank = 1, totalPlayers = 1, updated = true },
+            periods = { { periodType = "all_time", periodKey = "all", endsAt = cjson.null, score = 100, updated = false } },
+        }),
+        headers = {},
+    },
+}
+local expiredTtlRes = nil
+assert(GameAlgo.SubmitScore("reg_board", 40, function(err, res) assert(err == nil); expiredTtlRes = res end) == true)
+assert(expiredTtlRes.deduped == nil)
+assert(#requests == beforeDedupReqs + 3)
+
+-- Stale in-flight response from game A is ignored after re-Init to game B (lifecycleGeneration)
+local deferredComplete = nil
+local asyncTransport = {
+    Request = function(req, complete)
+        deferredComplete = complete
+    end,
+}
+GameAlgo.Init({
+    baseUrl = "https://sdk.example.test",
+    gameKey = "ga_live_game_A",
+    userId = "u-game-a",
+    sessionId = "sess-a",
+    experimentIntegrationVersion = 1,
+    transport = asyncTransport,
+    nowMs = function() return now end,
+    autoFetch = false,
+    preloadConfigFiles = false,
+    logger = function() end,
+})
+local staleCallbackFired = false
+assert(GameAlgo.SubmitScore("shared_board", 999, function()
+    staleCallbackFired = true
+end) == true)
+assert(deferredComplete ~= nil)
+
+-- Re-init to game B before game A's response returns
+GameAlgo.Init({
+    baseUrl = "https://sdk.example.test",
+    gameKey = "ga_live_game_B",
+    userId = "u-game-a",
+    sessionId = "sess-b",
+    experimentIntegrationVersion = 1,
+    transport = transport,
+    nowMs = function() return now end,
+    autoFetch = false,
+    preloadConfigFiles = false,
+    logger = function() end,
+})
+-- Now game A's stale HTTP response arrives
+deferredComplete(nil, {
+    status = 200,
+    body = cjson.encode({
+        ok = true,
+        boardKey = "shared_board",
+        env = "live",
+        playerId = "u-game-a",
+        sortOrder = "desc",
+        updateStrategy = "best",
+        accepted = true,
+        updated = true,
+        dedupTtlMs = 300000,
+        primaryPeriod = { periodType = "all_time", periodKey = "all", score = 999, rank = 1, totalPlayers = 1, updated = true },
+        periods = { { periodType = "all_time", periodKey = "all", endsAt = cjson.null, score = 999, updated = true } },
+    }),
+    headers = {},
+})
+assert(staleCallbackFired == false, "stale leaderboard callback from previous Init must be ignored")
+-- And game B's submit MUST NOT be deduped by game A's stale response!
+local reqsBeforeGameB = #requests
+nextResponse = {
+    response = {
+        status = 200,
+        body = cjson.encode({
+            ok = true,
+            boardKey = "shared_board",
+            env = "live",
+            playerId = "u-game-a",
+            sortOrder = "desc",
+            updateStrategy = "best",
+            accepted = true,
+            updated = true,
+            dedupTtlMs = 300000,
+            primaryPeriod = { periodType = "all_time", periodKey = "all", score = 10, rank = 1, totalPlayers = 1, updated = true },
+            periods = { { periodType = "all_time", periodKey = "all", endsAt = cjson.null, score = 10, updated = true } },
+        }),
+        headers = {},
+    },
+}
+local gameBRes = nil
+assert(GameAlgo.SubmitScore("shared_board", 10, function(err, res) assert(err == nil); gameBRes = res end) == true)
+assert(gameBRes.deduped == nil)
+assert(#requests == reqsBeforeGameB + 1, "game B submit must not be polluted by game A stale response")
 
 print("Lua leaderboard SDK tests passed")

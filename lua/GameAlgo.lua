@@ -5047,8 +5047,32 @@ function adFunnel_.leaderboard.isFiniteNumber(v)
     return type(v) == "number" and v == v and v ~= math.huge and v ~= -math.huge
 end
 
+function adFunnel_.leaderboard.clonePrimary(primary)
+    if type(primary) ~= "table" then return nil end
+    local copy = {}
+    for k, v in pairs(primary) do copy[k] = v end
+    copy.updated = false
+    return copy
+end
+
+function adFunnel_.leaderboard.clonePeriods(periods)
+    if type(periods) ~= "table" then return {} end
+    local copy = {}
+    for i, item in ipairs(periods) do
+        if type(item) == "table" then
+            local entry = {}
+            for k, v in pairs(item) do entry[k] = v end
+            entry.updated = false
+            copy[i] = entry
+        end
+    end
+    return copy
+end
+
 function adFunnel_.leaderboard.dispatchHttp(method, path, bodyTable, callback, onSuccess)
+    local generation = state_.lifecycleGeneration
     return httpRequest(method, path, bodyTable, function(err, decoded, response)
+        if generation ~= state_.lifecycleGeneration then return end
         if err then
             safeCallback(callback, tostring(err), decoded, response)
             return
@@ -5097,30 +5121,31 @@ function GameAlgo.SubmitScore(boardKey, score, options, callback)
     local isDebug = options.isDebug
     if isDebug == nil then isDebug = state_.isDebug == true end
     local env = isDebug and "test" or "live"
-    local playerKey = tostring(accountUserId or userId or "")
-    local cacheKey = key .. "\0" .. env .. "\0" .. playerKey
+    local cacheKey = key .. "\0" .. env .. "\0" .. tostring(userId or "") .. "\0" .. tostring(accountUserId or "")
 
     -- Local best-score deduplication avoids redundant HTTP traffic when score does not improve.
     if options.force ~= true and options.displayName == nil and options.metadata == nil then
         local cached = state_.leaderboardBestCache[cacheKey]
-        if cached and cached.updateStrategy == "best" then
+        if cached and cached.updateStrategy == "best" and cached.expiresAtMs ~= nil then
             local now = clockMs()
-            local validWindow = cached.expiresAtMs == nil or now < cached.expiresAtMs
+            local validWindow = now < cached.expiresAtMs
+            local periodMatches = (options.returnPeriod == nil or options.returnPeriod == "")
+                or (type(cached.primaryPeriod) == "table" and cached.primaryPeriod.periodType == options.returnPeriod)
             local improved = (cached.sortOrder == "asc" and score < cached.score)
                 or (cached.sortOrder ~= "asc" and score > cached.score)
-            if validWindow and not improved then
+            if validWindow and periodMatches and not improved then
                 safeCallback(callback, nil, {
                     ok = true,
                     boardKey = key,
-                    env = env,
+                    env = cached.env or env,
                     playerId = cached.playerId,
                     sortOrder = cached.sortOrder,
                     updateStrategy = "best",
                     accepted = true,
                     updated = false,
                     deduped = true,
-                    primaryPeriod = cached.primaryPeriod,
-                    periods = cached.periods,
+                    primaryPeriod = adFunnel_.leaderboard.clonePrimary(cached.primaryPeriod),
+                    periods = adFunnel_.leaderboard.clonePeriods(cached.periods),
                 }, { status = 200, localOnly = true })
                 return true
             end
@@ -5173,22 +5198,27 @@ function GameAlgo.SubmitScore(boardKey, score, options, callback)
             end
         end
         local expiresAtMs = nil
-        if hasTimedPeriod then
-            if now >= 1577836800000 and minEndsAtMs ~= nil then
-                expiresAtMs = minEndsAtMs
-            else
-                expiresAtMs = now + 60000
+        if adFunnel_.leaderboard.isFiniteNumber(decoded.dedupTtlMs) then
+            if decoded.dedupTtlMs > 0 then
+                expiresAtMs = now + math.min(decoded.dedupTtlMs, 300000)
             end
+        elseif hasTimedPeriod and now >= 1577836800000 and minEndsAtMs ~= nil and minEndsAtMs > now then
+            expiresAtMs = math.min(minEndsAtMs, now + 60000)
         end
-        state_.leaderboardBestCache[cacheKey] = {
-            score = dedupScore,
-            sortOrder = decoded.sortOrder or "desc",
-            updateStrategy = "best",
-            playerId = decoded.playerId,
-            primaryPeriod = primary,
-            periods = decoded.periods,
-            expiresAtMs = expiresAtMs,
-        }
+        if expiresAtMs ~= nil and expiresAtMs > now then
+            state_.leaderboardBestCache[cacheKey] = {
+                score = dedupScore,
+                sortOrder = decoded.sortOrder or "desc",
+                env = decoded.env or env,
+                updateStrategy = "best",
+                playerId = decoded.playerId,
+                primaryPeriod = primary,
+                periods = decoded.periods,
+                expiresAtMs = expiresAtMs,
+            }
+        else
+            state_.leaderboardBestCache[cacheKey] = nil
+        end
     end)
     return true
 end

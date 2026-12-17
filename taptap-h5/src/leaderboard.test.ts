@@ -131,7 +131,7 @@ test("TapTap H5 SDK submitScore, best local deduplication, period rollover, getL
     period: { periodType: "weekly", periodKey: "2026-W52", startsAt: "2026-12-20T16:00:00.000Z", endsAt: "2026-12-27T16:00:00.000Z", isCurrent: true },
     totalPlayers: 1,
     maxExactRank: 10000,
-    entries: [{ rank: 1, playerId: "tap_user_99", score: 100, displayName: "H5选手", metadata: {}, achievedAt: "2026-12-20T16:00:01.000Z" }],
+    entries: [{ rank: 1, score: 100, displayName: "H5选手", metadata: {}, achievedAt: "2026-12-20T16:00:01.000Z", isMe: true }],
     me: { playerId: "tap_user_99", rank: 1, score: 100, displayName: "H5选手", metadata: {}, percentile: 1, achievedAt: "2026-12-20T16:00:01.000Z" },
     around: [],
   }));
@@ -195,4 +195,207 @@ test("TapTap H5 SDK submitScore, best local deduplication, period rollover, getL
   assert.equal(calls.length, callsAfterFirst + 1);
 
   client.close();
+});
+
+test("TapTap H5 leaderboard review regressions: device_only isolation, dedupTtlMs, returnPeriod, env, userId non-mutation, setDebug/accountUserId sync, close, timeout, and no URLSearchParams", async () => {
+  let now = Date.parse("2026-12-16T08:00:00.000Z");
+  const calls: Array<{ url: string; method: string; body?: Record<string, unknown> }> = [];
+  const queue: GameAlgoHttpResponse[] = [];
+  const store = new Map<string, string>();
+  const storage = {
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => { store.set(k, v); },
+    removeItem: (k: string) => { store.delete(k); },
+  };
+
+  const client = new GamePropelTapTapH5Client({
+    baseUrl: "https://game-algo-sdk.dictapis.cn",
+    gameKey: "ga_test_h5_lb_reg",
+    userId: "dev_A",
+    accountUserId: "shared_acc",
+    storage,
+    experimentIntegrationVersion: 1,
+    autoLifecycle: false,
+    autoSessionLifecycle: false,
+    autoSessionHeartbeat: false,
+    autoUrlAttribution: false,
+    now: () => now,
+    fetchImpl: async (url: string, init?: GameAlgoHttpRequest) => {
+      if (url.includes("/v1/config")) {
+        return jsonResp(200, {
+          configVersion: "cfg-1",
+          contextId: "ctx-1",
+          gameId: "g-1",
+          environment: "test",
+          ttlSeconds: 60,
+          serverTime: new Date(now).toISOString(),
+          experiments: [],
+          configFiles: [],
+        });
+      }
+      calls.push({
+        url,
+        method: init?.method ?? "GET",
+        body: init?.body ? JSON.parse(init.body) : undefined,
+      });
+      const next = queue.shift();
+      if (!next) throw new Error(`Unexpected fetch to ${url}`);
+      return next;
+    },
+  });
+  await client.waitForReady();
+
+  // 1. device_only board: dev_A submits 100 (ga_test_ server returns env="test" + dedupTtlMs=120_000)
+  queue.push(jsonResp(200, {
+    ok: true,
+    boardKey: "dev_only",
+    env: "test",
+    playerId: "dev_A",
+    sortOrder: "desc",
+    updateStrategy: "best",
+    accepted: true,
+    updated: true,
+    dedupTtlMs: 120_000,
+    primaryPeriod: { periodType: "all_time", periodKey: "all", score: 100, rank: 1, totalPlayers: 1, percentile: 1, updated: true },
+    periods: [{ periodType: "all_time", periodKey: "all", endsAt: null, score: 100, updated: true }],
+  }));
+  await client.submitScore("dev_only", 100);
+  assert.equal(calls.length, 1);
+
+  // 2. Dedup hit preserves server env="test" and resets nested primaryPeriod.updated & periods[*].updated to false
+  const dedupA = await client.submitScore("dev_only", 80);
+  assert.equal(dedupA.deduped, true);
+  assert.equal(dedupA.env, "test");
+  assert.equal(dedupA.primaryPeriod?.updated, false);
+  assert.equal(dedupA.periods[0].updated, false);
+  assert.equal(calls.length, 1);
+
+  // 3. Different returnPeriod ("weekly" != cached "all_time") bypasses local dedup
+  queue.push(jsonResp(200, {
+    ok: true,
+    boardKey: "dev_only",
+    env: "test",
+    playerId: "dev_A",
+    sortOrder: "desc",
+    updateStrategy: "best",
+    accepted: true,
+    updated: false,
+    dedupTtlMs: 120_000,
+    primaryPeriod: { periodType: "weekly", periodKey: "2026-W51", score: 100, rank: 1, totalPlayers: 1, percentile: 1, updated: false },
+    periods: [{ periodType: "all_time", periodKey: "all", endsAt: null, score: 100, updated: false }],
+  }));
+  const diffPeriod = await client.submitScore("dev_only", 80, { returnPeriod: "weekly" });
+  assert.equal(diffPeriod.deduped, undefined);
+  assert.equal(diffPeriod.primaryPeriod?.periodType, "weekly");
+  assert.equal(calls.length, 2);
+
+  // 4. Different userId ("dev_B") sharing same accountUserId MUST NOT hit dev_A's dedup cache,
+  // AND passing explicit userId MUST NOT mutate the client's persisted userIdentity!
+  queue.push(jsonResp(200, {
+    ok: true,
+    boardKey: "dev_only",
+    env: "test",
+    playerId: "dev_B",
+    sortOrder: "desc",
+    updateStrategy: "best",
+    accepted: true,
+    updated: true,
+    dedupTtlMs: 120_000,
+    primaryPeriod: { periodType: "all_time", periodKey: "all", score: 50, rank: 2, totalPlayers: 2, percentile: 0.5, updated: true },
+    periods: [{ periodType: "all_time", periodKey: "all", endsAt: null, score: 50, updated: true }],
+  }));
+  const subB = await client.submitScore("dev_only", 50, { userId: "dev_B" });
+  assert.equal(subB.deduped, undefined);
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2].body?.userId, "dev_B");
+  assert.equal((await client.userIdentity()).userId, "dev_A");
+
+  // 5. dedupTtlMs expires after 120_000ms (prevents dropping new-season scores)
+  now += 120_001;
+  queue.push(jsonResp(200, {
+    ok: true,
+    boardKey: "dev_only",
+    env: "test",
+    playerId: "dev_A",
+    sortOrder: "desc",
+    updateStrategy: "best",
+    accepted: true,
+    updated: true,
+    dedupTtlMs: 60_000,
+    primaryPeriod: { periodType: "season", periodKey: "s1", score: 40, rank: 1, totalPlayers: 1, percentile: 1, updated: true },
+    periods: [{ periodType: "all_time", periodKey: "all", endsAt: null, score: 100, updated: false }],
+  }));
+  const afterTtl = await client.submitScore("dev_only", 40);
+  assert.equal(afterTtl.deduped, undefined);
+  assert.equal(calls.length, 4);
+
+  // 6. Untimed response WITHOUT dedupTtlMs (older server) is NOT cached infinitely
+  queue.push(jsonResp(200, {
+    ok: true,
+    boardKey: "legacy_all_time",
+    env: "test",
+    playerId: "dev_A",
+    sortOrder: "desc",
+    updateStrategy: "best",
+    accepted: true,
+    updated: true,
+    primaryPeriod: { periodType: "all_time", periodKey: "all", score: 500, rank: 1, totalPlayers: 1, percentile: 1, updated: true },
+    periods: [{ periodType: "all_time", periodKey: "all", endsAt: null, score: 500, updated: true }],
+  }));
+  await client.submitScore("legacy_all_time", 500);
+  queue.push(jsonResp(200, {
+    ok: true,
+    boardKey: "legacy_all_time",
+    env: "test",
+    playerId: "dev_A",
+    sortOrder: "desc",
+    updateStrategy: "best",
+    accepted: true,
+    updated: false,
+    primaryPeriod: { periodType: "all_time", periodKey: "all", score: 500, rank: 1, totalPlayers: 1, percentile: 1, updated: false },
+    periods: [{ periodType: "all_time", periodKey: "all", endsAt: null, score: 500, updated: false }],
+  }));
+  const legacySecond = await client.submitScore("legacy_all_time", 100);
+  assert.equal(legacySecond.deduped, undefined);
+
+  // 7. tracker.setDebug(true) & fetchConfig({ accountUserId }) dynamically propagate to leaderboard calls,
+  // and getLeaderboard/getMyRank work even when globalThis.URLSearchParams is absent (WeChat/Douyin VM).
+  client.tracker.setDebug(true);
+  await client.fetchConfig({ accountUserId: "new_acc_777", forceRefresh: true });
+  const savedURLSearchParams = globalThis.URLSearchParams;
+  try {
+    (globalThis as any).URLSearchParams = undefined;
+    queue.push(jsonResp(200, {
+      board: { boardKey: "dev_only", name: "D", status: "active", unit: "", sortOrder: "desc", updateStrategy: "best", periods: ["all_time"], scoreScale: 0 },
+      env: "test",
+      period: { periodType: "all_time", periodKey: "all", startsAt: null, endsAt: null, isCurrent: true },
+      totalPlayers: 1,
+      maxExactRank: 10000,
+      entries: [],
+      me: null,
+      around: [],
+    }));
+    await client.getLeaderboard("dev_only", { limit: 10 });
+    const lastCall = calls[calls.length - 1];
+    assert.match(lastCall.url, /accountUserId=new_acc_777/);
+    assert.match(lastCall.url, /isDebug=true/);
+    assert.match(lastCall.url, /userId=dev_A/);
+  } finally {
+    (globalThis as any).URLSearchParams = savedURLSearchParams;
+  }
+
+  // 8. close() rejects subsequent leaderboard calls with client_closed
+  client.close();
+  await assert.rejects(
+    () => client.submitScore("dev_only", 10),
+    (err: any) => err?.code === "client_closed",
+  );
+  await assert.rejects(
+    () => client.getLeaderboard("dev_only"),
+    (err: any) => err?.code === "client_closed",
+  );
+  await assert.rejects(
+    () => client.getMyRank("dev_only"),
+    (err: any) => err?.code === "client_closed",
+  );
 });
