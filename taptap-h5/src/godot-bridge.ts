@@ -491,9 +491,14 @@ export function createGodotTapTapH5Bridge(deps: GodotBridgeDeps = {}): GodotTapT
         const payload = isPlainObject(args.payload) ? (args.payload as Record<string, JsonValue>) : {};
         return await new Promise<Record<string, unknown>>((resolve) => {
           let settled = false;
-          const finish = (outcome: Record<string, unknown>): void => {
+          const finish = (
+            eventName: "reward_ad_closed" | "reward_ad_error",
+            eventPayload: Record<string, unknown>,
+            outcome: Record<string, unknown>,
+          ): void => {
             if (settled) return;
             settled = true;
+            emitEvent(eventName, eventPayload);
             resolve(outcome);
           };
           void active.showRewardVideoAd(
@@ -507,8 +512,7 @@ export function createGodotTapTapH5Bridge(deps: GodotBridgeDeps = {}): GodotTapT
                   isEnded: Boolean(result?.isEnded),
                   result: safeJsonClone(result ?? {}),
                 };
-                emitEvent("reward_ad_closed", { adPlacementId, adUnitId, ...outcome });
-                finish(outcome);
+                finish("reward_ad_closed", { adPlacementId, adUnitId, ...outcome }, outcome);
               },
               onError: (...values: unknown[]) => {
                 const err = serializeError(values[0] ?? "Rewarded video ad failed", "ad_error");
@@ -517,8 +521,7 @@ export function createGodotTapTapH5Bridge(deps: GodotBridgeDeps = {}): GodotTapT
                   isEnded: false,
                   error: err,
                 };
-                emitEvent("reward_ad_error", { adPlacementId, adUnitId, error: err });
-                finish(outcome);
+                finish("reward_ad_error", { adPlacementId, adUnitId, error: err }, outcome);
               },
             },
             payload,
@@ -529,8 +532,7 @@ export function createGodotTapTapH5Bridge(deps: GodotBridgeDeps = {}): GodotTapT
               isEnded: false,
               error: err,
             };
-            emitEvent("reward_ad_error", { adPlacementId, adUnitId, error: err });
-            finish(outcome);
+            finish("reward_ad_error", { adPlacementId, adUnitId, error: err }, outcome);
           });
         });
       }

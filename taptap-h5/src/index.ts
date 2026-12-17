@@ -104,10 +104,14 @@ export class GameAlgoWebClient extends GameAlgoRestClient {
   private readonly onVisibilityChange: () => void;
   private readonly onPageHide: () => void;
   private readonly onPageShow: () => void;
+  private readonly onWindowBlur: () => void;
+  private readonly onWindowFocus: () => void;
+  private readonly onUserInteraction: (event?: Event) => void;
   private readonly onTapHide: () => void;
   private readonly onLoad: () => void;
   private readonly onOnline: () => void;
   private readonly autoSessionLifecycle: boolean;
+  private windowBlurredForAd = false;
   private endedSessionId?: string;
   private tapLifecycle?: TapLifecycle;
   private tapHideAttached = false;
@@ -188,6 +192,10 @@ export class GameAlgoWebClient extends GameAlgoRestClient {
         if (details.errorCode !== undefined) failPayload.errorCode = details.errorCode;
         if (details.errorMessage !== undefined) failPayload.errorMessage = details.errorMessage;
         if (details.adElapsedMs !== undefined) failPayload.adElapsedMs = details.adElapsedMs;
+        if (details.busyPhase !== undefined) failPayload.busyPhase = details.busyPhase;
+        if (details.lockAgeMs !== undefined) failPayload.lockAgeMs = details.lockAgeMs;
+        if (details.sawBackground !== undefined) failPayload.sawBackground = details.sawBackground;
+        if (details.sawForeground !== undefined) failPayload.sawForeground = details.sawForeground;
         return this.tracker.trackAdFail(id, reason, failPayload);
       },
     });
@@ -213,6 +221,7 @@ export class GameAlgoWebClient extends GameAlgoRestClient {
         this.rewardVideos.notifyBackground();
         this.endSessionAndFlush("visibility_hidden");
       } else if (this.documentTarget?.visibilityState === "visible") {
+        this.windowBlurredForAd = false;
         this.rewardVideos.notifyForeground();
         this.resumeSession();
       }
@@ -224,9 +233,29 @@ export class GameAlgoWebClient extends GameAlgoRestClient {
     this.onPageShow = () => {
       this.attachTapLifecycle();
       if (!this.documentTarget || this.documentTarget.visibilityState === "visible") {
+        this.windowBlurredForAd = false;
         this.rewardVideos.notifyForeground();
         this.resumeSession();
       }
+    };
+    // Native fullscreen ad overlays in some Android WebViews blur/focus the window
+    // without dispatching visibilitychange/tap.onShow. Pair blur -> focus strictly for
+    // reward ad lock recovery without affecting session lifecycle.
+    this.onWindowBlur = () => {
+      this.windowBlurredForAd = true;
+      this.rewardVideos.notifyBackground();
+    };
+    this.onWindowFocus = () => {
+      if (!this.windowBlurredForAd) return;
+      this.windowBlurredForAd = false;
+      if (!this.documentTarget || this.documentTarget.visibilityState !== "hidden") {
+        this.rewardVideos.notifyForeground();
+      }
+    };
+    this.onUserInteraction = (event?: Event) => {
+      if (!event?.isTrusted) return;
+      if (this.documentTarget && this.documentTarget.visibilityState === "hidden") return;
+      this.rewardVideos.notifyUserInteraction();
     };
     this.onTapHide = () => {
       this.rewardVideos.notifyBackground();
@@ -505,8 +534,14 @@ export class GameAlgoWebClient extends GameAlgoRestClient {
     this.stopTapDbContextLinkDiscovery();
     this.tapDbContextLinkProperties = undefined;
     this.documentTarget?.removeEventListener("visibilitychange", this.onVisibilityChange);
+    this.documentTarget?.removeEventListener("pointerdown", this.onUserInteraction, true);
+    this.documentTarget?.removeEventListener("touchstart", this.onUserInteraction, true);
+    this.documentTarget?.removeEventListener("click", this.onUserInteraction, true);
+    this.documentTarget?.removeEventListener("keydown", this.onUserInteraction, true);
     this.lifecycleTarget?.removeEventListener("pagehide", this.onPageHide);
     this.lifecycleTarget?.removeEventListener("pageshow", this.onPageShow);
+    this.lifecycleTarget?.removeEventListener("blur", this.onWindowBlur);
+    this.lifecycleTarget?.removeEventListener("focus", this.onWindowFocus);
     this.lifecycleTarget?.removeEventListener("online", this.onOnline);
     this.lifecycleTarget?.removeEventListener("load", this.onLoad);
     if (this.tapDiscoveryTimer) clearInterval(this.tapDiscoveryTimer);
@@ -519,8 +554,14 @@ export class GameAlgoWebClient extends GameAlgoRestClient {
 
   private attachLifecycle(): void {
     this.documentTarget?.addEventListener("visibilitychange", this.onVisibilityChange);
+    this.documentTarget?.addEventListener("pointerdown", this.onUserInteraction, { capture: true, passive: true });
+    this.documentTarget?.addEventListener("touchstart", this.onUserInteraction, { capture: true, passive: true });
+    this.documentTarget?.addEventListener("click", this.onUserInteraction, { capture: true, passive: true });
+    this.documentTarget?.addEventListener("keydown", this.onUserInteraction, { capture: true, passive: true });
     this.lifecycleTarget?.addEventListener("pagehide", this.onPageHide);
     this.lifecycleTarget?.addEventListener("pageshow", this.onPageShow);
+    this.lifecycleTarget?.addEventListener("blur", this.onWindowBlur);
+    this.lifecycleTarget?.addEventListener("focus", this.onWindowFocus);
     this.lifecycleTarget?.addEventListener("online", this.onOnline);
     this.lifecycleTarget?.addEventListener("load", this.onLoad);
     if (!this.attachTapLifecycle() && this.lifecycleTarget) {

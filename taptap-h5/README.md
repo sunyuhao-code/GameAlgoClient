@@ -256,19 +256,33 @@ receive all original arguments. Only the game decides whether to grant rewards.
 The default native singleton is shared, including its playback lock across
 WebClients. Normal close keeps the instance and removes only this playback's
 listeners/context. Different GameAlgo placements can reuse one native unit.
-Changing native units is allowed only while idle; loading/playing conflicts
+Changing native units is allowed while idle or when only an automatic background
+preload is in flight; active playback or explicit foreground load conflicts
 reject as busy, without queuing another ad. If the host drops `onClose` after
 `show()` resolves (for example after jumping to an external app), a subsequent
-`show()` automatically recovers once the game has returned to foreground for at
-least 5 seconds (or 120 seconds have elapsed since `show()` resolved): it
-retires the orphaned native instance, invalidates its retained callbacks without
-fabricating `ad_view` or rewards, logs a diagnostic notice, and lets the new
-request proceed. If `show()` itself never settles after opening/backgrounding,
-the next explicit request can recover after 120 seconds from the native show call;
-the short 5-second foreground grace applies once the native show Promise has resolved.
-Native `1003` errors retire the instance immediately, including an `onError`
-received while the native show Promise is still pending. Queued callbacks from
-that retired instance cannot report an exposure or invoke game reward callbacks.
+`show()` automatically recovers once any of the following holds:
+- the game has returned to foreground (via `visibilitychange`, `pageshow`, `tap.onShow`,
+  or paired `window.blur -> focus`) for at least 5 seconds;
+- no foreground return was observed, at least 15 seconds have elapsed since `show()`
+  resolved, the page is visible, and a fresh `isTrusted` user interaction
+  (`pointerdown` / `touchstart` / `click` / `keydown` within 2 seconds) occurred after
+  the 15-second mark; or
+- 120 seconds have elapsed since `show()` resolved.
+
+When recovering an orphaned playback, the SDK retires the stale native instance,
+invalidates its retained callbacks without fabricating `ad_view` or rewards,
+emits an `ad_fail` (`reason="ad_stale"`), delivers a single terminal `onError`
+(`errCode="ad_stale"`) to unblock the old caller/bridge, logs a diagnostic notice,
+and lets the new request proceed. If `show()` itself never settles after opening/backgrounding,
+the next explicit request recovers after 15 seconds in foreground (or 15 seconds +
+fresh visible `isTrusted` interaction when `focus`/`onShow` was also dropped, or 120 seconds
+hard ceiling).
+Native `1003` errors are split by message: bare `1003` or explicit busy/already-showing
+errors retire the instance immediately without blind retry (including via `onError`
+while `show()` is pending), whereas retryable `1003` errors (such as `ad expired or invalid`)
+destroy and recreate the native instance cleanly for one reload-and-retry attempt.
+Queued callbacks from a retired instance cannot report an exposure or invoke game
+reward callbacks.
 Automatic preparation keeps only the
 current native unit warm and never switches away from another handle. A native
 onLoad that already marked the next ad ready prevents a redundant SDK load. Hosts

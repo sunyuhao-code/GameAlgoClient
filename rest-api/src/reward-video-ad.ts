@@ -13,28 +13,46 @@ export type NativeRewardVideoAd = {
 };
 export type RewardVideoHost = { createRewardedVideoAd: (options: { adUnitId: string }) => NativeRewardVideoAd };
 type LoadResult = { ok: true } | { ok: false; values: unknown[] };
+export type RewardVideoBusyPhase = "load" | "show_pending" | "show_resolved" | "unit_switch";
+export type RewardVideoBusyDiagnostics = {
+  busyPhase: RewardVideoBusyPhase;
+  lockAgeMs?: number;
+  sawBackground?: boolean;
+  sawForeground?: boolean;
+};
 type LoadOperation = {
   promise: Promise<LoadResult>;
   resolve: (value: LoadResult) => void;
   reject: (error: unknown) => void;
   background: boolean;
+  startedAt: number;
   timer?: ReturnType<typeof setTimeout>;
 };
 type ActivePlayback = {
   owner: RewardVideoAdPool;
   lease: RewardVideoPlayback;
+  startedAt: number;
   showStartedAt?: number;
   showResolvedAt?: number;
   backgroundedDuringShow?: boolean;
   foregroundReturnedAt?: number;
-  recoverStale?: () => void;
+  lastTrustedInteractionAt?: number;
+  recoverStale?: (reason: string) => void;
   cancelShowWait?: () => void;
+  rejectShowWait?: (reason: unknown) => void;
 };
 const hostSlots = new WeakMap<RewardVideoHost, RewardVideoSlot>();
 const PRELOAD_LOAD_TIMEOUT_MS = 30_000;
 export const DEFAULT_SHOW_LOAD_TIMEOUT_MS = 15_000;
 export const STALE_FOREGROUND_GRACE_MS = 5_000;
+export const STALE_PENDING_SHOW_FOREGROUND_GRACE_MS = 15_000;
+export const STALE_INTERACTION_GRACE_MS = 15_000;
+export const TRUSTED_INTERACTION_WINDOW_MS = 2_000;
 export const STALE_PLAYBACK_HARD_TIMEOUT_MS = 120_000;
+
+function createBusyError(busyDiagnostics: RewardVideoBusyDiagnostics): Error {
+  return Object.assign(new Error("Host rewarded ad is busy"), { busyDiagnostics });
+}
 
 export type RewardVideoLoadOptions = {
   timeoutMs?: number;
@@ -48,9 +66,12 @@ export type RewardVideoPlayback = {
   load: (options?: RewardVideoLoadOptions) => Promise<LoadResult>;
   acceptClose: (trackId: string | undefined) => boolean;
   consume: () => void;
-  markShowStarted: (recoverStale: () => void) => void;
+  recreate: () => NativeRewardVideoAd;
+  markShowStarted: (recoverStale: (reason: string) => void) => void;
   waitShow: (showResult: unknown, options?: RewardVideoLoadOptions) => Promise<void>;
-  markShowResolved: (recoverStale: () => void) => void;
+  failShowWait: (reason: unknown) => void;
+  isBackgroundedDuringShow: () => boolean;
+  markShowResolved: (recoverStale: (reason: string) => void) => void;
   finish: (reusable: boolean, prepareNext?: boolean) => void;
 };
 
@@ -131,6 +152,7 @@ export class RewardVideoAdPool {
           slot.playback.backgroundedDuringShow = true;
         }
         slot.playback.foregroundReturnedAt = undefined;
+        slot.playback.lastTrustedInteractionAt = undefined;
       }
     }
   }
@@ -139,15 +161,32 @@ export class RewardVideoAdPool {
     if (this.closed) return;
     const now = this.safeNow();
     for (const slot of this.activeSlots()) {
-      if (slot.playback && slot.playback.foregroundReturnedAt === undefined) {
+      if (slot.playback && slot.playback.backgroundedDuringShow && slot.playback.foregroundReturnedAt === undefined) {
         slot.playback.foregroundReturnedAt = now;
       }
     }
   }
 
+  /**
+   * Record a verified user interaction (e.g. DOM `isTrusted` pointer/touch/key event)
+   * while the game view is visible. Used strictly as a fallback signal when a host drops
+   * onClose without firing any background/foreground lifecycle event.
+   */
+  notifyUserInteraction(): void {
+    if (this.closed) return;
+    const now = this.safeNow();
+    for (const slot of this.activeSlots()) {
+      if (slot.playback) {
+        slot.playback.lastTrustedInteractionAt = now;
+      }
+    }
+  }
+
   begin(adUnitId: string): RewardVideoPlayback {
-    const slot = this.acquire(adUnitId, true);
-    if (slot.playback) throw new Error("Host rewarded ad is busy");
+    let slot = this.acquire(adUnitId, true);
+    if (slot.playback) {
+      throw createBusyError(this.describeBusy(slot, false));
+    }
     const playback: RewardVideoPlayback = {
       ad: slot.ad,
       get ready() { return slot.ready; },
@@ -168,7 +207,29 @@ export class RewardVideoAdPool {
           slot.playback.showResolvedAt = undefined;
           slot.playback.foregroundReturnedAt = undefined;
           slot.playback.backgroundedDuringShow = false;
+          slot.playback.lastTrustedInteractionAt = undefined;
         }
+      },
+      recreate: () => {
+        if (this.closed) throw new Error("GameAlgo client is closed");
+        const active = slot.playback;
+        if (active?.lease !== playback) throw new Error("Host rewarded ad lease is no longer active");
+        const host = slot.host;
+        const owners = new Set(slot.owners);
+        const cancelShowWait = active.cancelShowWait;
+        slot.playback = undefined;
+        cancelShowWait?.();
+        slot.destroy();
+        const fresh = new RewardVideoSlot(host, adUnitId, () => this.safeNow());
+        hostSlots.set(host, fresh);
+        for (const owner of owners) {
+          fresh.owners.add(owner);
+          owner.slots.add(fresh);
+        }
+        fresh.playback = { owner: this, lease: playback, startedAt: active.startedAt };
+        slot = fresh;
+        playback.ad = fresh.ad;
+        return fresh.ad;
       },
       markShowStarted: (recoverStale) => {
         if (slot.playback?.lease !== playback) return;
@@ -198,6 +259,11 @@ export class RewardVideoAdPool {
         const timeoutMs = options?.timeoutMs ?? DEFAULT_SHOW_LOAD_TIMEOUT_MS;
         return this.waitShowPromise(slot, playback, promise, timeoutMs, options?.signal);
       },
+      failShowWait: (reason) => {
+        if (slot.playback?.lease !== playback) return;
+        slot.playback.rejectShowWait?.(reason);
+      },
+      isBackgroundedDuringShow: () => Boolean(slot.playback?.lease === playback && slot.playback.backgroundedDuringShow),
       markShowResolved: (recoverStale) => {
         if (slot.playback?.lease !== playback) return;
         slot.playback.showResolvedAt = this.safeNow();
@@ -217,7 +283,7 @@ export class RewardVideoAdPool {
         } else if (prepareNext) slot.prepare();
       },
     };
-    slot.playback = { owner: this, lease: playback };
+    slot.playback = { owner: this, lease: playback, startedAt: this.safeNow() };
     return playback;
   }
 
@@ -291,6 +357,7 @@ export class RewardVideoAdPool {
         signal?.removeEventListener("abort", onAbort);
         if (slot.playback?.lease === playback && slot.playback.cancelShowWait === cancelWait) {
           slot.playback.cancelShowWait = undefined;
+          slot.playback.rejectShowWait = undefined;
         }
       };
       const settleResolve = () => {
@@ -322,6 +389,7 @@ export class RewardVideoAdPool {
       signal?.addEventListener("abort", onAbort, { once: true });
       if (slot.playback?.lease === playback) {
         slot.playback.cancelShowWait = cancelWait;
+        slot.playback.rejectShowWait = settleReject;
       }
       timer = setTimeout(() => {
         if (settled) return;
@@ -357,6 +425,41 @@ export class RewardVideoAdPool {
     return result;
   }
 
+  private describeBusy(slot: RewardVideoSlot, unitSwitch: boolean): RewardVideoBusyDiagnostics {
+    const now = this.safeNow();
+    const active = slot.playback;
+    if (active) {
+      const busyPhase: RewardVideoBusyPhase = unitSwitch
+        ? "unit_switch"
+        : active.showResolvedAt !== undefined
+          ? "show_resolved"
+          : active.showStartedAt !== undefined
+            ? "show_pending"
+            : "load";
+      return {
+        busyPhase,
+        lockAgeMs: Math.max(0, Math.round(now - active.startedAt)),
+        sawBackground: Boolean(active.backgroundedDuringShow),
+        sawForeground: active.foregroundReturnedAt !== undefined,
+      };
+    }
+    return {
+      busyPhase: unitSwitch ? "unit_switch" : "load",
+      ...(slot.loading ? { lockAgeMs: Math.max(0, Math.round(now - slot.loading.startedAt)) } : {}),
+      sawBackground: false,
+      sawForeground: false,
+    };
+  }
+
+  private hasFreshPostGraceInteraction(active: ActivePlayback, baseAt: number, now: number): boolean {
+    const interactionAt = active.lastTrustedInteractionAt;
+    return now - baseAt >= STALE_INTERACTION_GRACE_MS
+      && interactionAt !== undefined
+      && interactionAt >= baseAt + STALE_INTERACTION_GRACE_MS
+      && now - interactionAt >= 0
+      && now - interactionAt <= TRUSTED_INTERACTION_WINDOW_MS;
+  }
+
   private tryRecoverStalePlayback(slot: RewardVideoSlot): boolean {
     const active = slot.playback;
     if (!active) return false;
@@ -365,23 +468,45 @@ export class RewardVideoAdPool {
     if (active.showResolvedAt !== undefined) {
       const sinceShowMs = now - active.showResolvedAt;
       const sinceForegroundMs = active.foregroundReturnedAt !== undefined ? now - active.foregroundReturnedAt : undefined;
-      reason = sinceForegroundMs !== undefined && sinceForegroundMs >= STALE_FOREGROUND_GRACE_MS
-        ? `foreground_grace(${Math.round(sinceForegroundMs)}ms)`
-        : sinceShowMs >= STALE_PLAYBACK_HARD_TIMEOUT_MS
-          ? `hard_timeout(${Math.round(sinceShowMs)}ms)`
-          : undefined;
+      if (sinceForegroundMs !== undefined) {
+        // Once foreground return is observed, strictly respect the 5s foreground grace
+        // so an immediate user tap cannot evict an ad whose onClose is still in transit.
+        if (sinceForegroundMs >= STALE_FOREGROUND_GRACE_MS) {
+          reason = `foreground_grace(${Math.round(sinceForegroundMs)}ms)`;
+        } else if (sinceShowMs >= STALE_PLAYBACK_HARD_TIMEOUT_MS) {
+          reason = `hard_timeout(${Math.round(sinceShowMs)}ms)`;
+        }
+      } else if (this.hasFreshPostGraceInteraction(active, active.showResolvedAt, now)) {
+        reason = `interaction_grace(${Math.round(sinceShowMs)}ms)`;
+      } else if (sinceShowMs >= STALE_PLAYBACK_HARD_TIMEOUT_MS) {
+        reason = `hard_timeout(${Math.round(sinceShowMs)}ms)`;
+      }
     } else if (active.showStartedAt !== undefined) {
-      // Unresolved show() is not retired by short foreground grace, but a permanently
-      // pending show() still self-heals once the 120s hard ceiling elapses.
+      // Unresolved show() does not retire on the short 5s resolved-show grace,
+      // but if the host backgrounded during show() and returned to foreground without
+      // ever settling show() or firing onClose, self-heal after 15s instead of waiting 120s.
+      // If the host dropped focus/foreground altogether, a fresh visible trusted interaction
+      // past 15s from showStartedAt also self-heals instead of hanging for 120s.
       const sinceStartedMs = now - active.showStartedAt;
-      if (sinceStartedMs >= STALE_PLAYBACK_HARD_TIMEOUT_MS) {
+      const sinceForegroundMs = active.backgroundedDuringShow && active.foregroundReturnedAt !== undefined
+        ? now - active.foregroundReturnedAt
+        : undefined;
+      if (sinceForegroundMs !== undefined) {
+        if (sinceForegroundMs >= STALE_PENDING_SHOW_FOREGROUND_GRACE_MS) {
+          reason = `show_pending_foreground_grace(${Math.round(sinceForegroundMs)}ms)`;
+        } else if (sinceStartedMs >= STALE_PLAYBACK_HARD_TIMEOUT_MS) {
+          reason = `show_pending_hard_timeout(${Math.round(sinceStartedMs)}ms)`;
+        }
+      } else if (this.hasFreshPostGraceInteraction(active, active.showStartedAt, now)) {
+        reason = `show_pending_interaction_grace(${Math.round(sinceStartedMs)}ms)`;
+      } else if (sinceStartedMs >= STALE_PLAYBACK_HARD_TIMEOUT_MS) {
         reason = `show_pending_hard_timeout(${Math.round(sinceStartedMs)}ms)`;
       }
     }
     if (!reason) return false;
     this.log(`stale playback recovered reason=${reason}`);
     if (active.recoverStale) {
-      try { active.recoverStale(); } catch { /* Ensure orphaned lock is always released. */ }
+      try { active.recoverStale(reason); } catch { /* Ensure orphaned lock is always released. */ }
     }
     if (slot.playback === active) {
       slot.playback = undefined;
@@ -402,13 +527,17 @@ export class RewardVideoAdPool {
       }
     }
     if (slot && slot.adUnitId !== adUnitId) {
-      if (slot.playback || slot.loading) throw new Error("Host rewarded ad is busy");
+      // Only active playback or an explicit foreground load blocks switching units.
+      // An automatic background preload can be safely retired when the user requests another unit.
+      if (slot.playback || (slot.loading && !slot.loading.background)) {
+        throw createBusyError(this.describeBusy(slot, true));
+      }
       if (!slot.ad.destroy) throw new Error("Host host cannot switch rewarded ad units without destroy");
       slot.destroy();
       slot = undefined;
     }
     if (!slot) {
-      slot = new RewardVideoSlot(host, adUnitId);
+      slot = new RewardVideoSlot(host, adUnitId, () => this.safeNow());
       hostSlots.set(host, slot);
     }
     slot.owners.add(this);
@@ -418,8 +547,9 @@ export class RewardVideoAdPool {
 }
 
 class RewardVideoSlot {
-  private readonly host: RewardVideoHost;
+  readonly host: RewardVideoHost;
   readonly adUnitId: string;
+  private readonly nowProvider: () => number;
   readonly owners = new Set<RewardVideoAdPool>();
   readonly ad: NativeRewardVideoAd;
   ready = false;
@@ -444,9 +574,10 @@ class RewardVideoSlot {
     }
   };
 
-  constructor(host: RewardVideoHost, adUnitId: string) {
+  constructor(host: RewardVideoHost, adUnitId: string, nowProvider: () => number = Date.now) {
     this.host = host;
     this.adUnitId = adUnitId;
+    this.nowProvider = nowProvider;
     this.ad = host.createRewardedVideoAd({ adUnitId });
     try {
       if (typeof this.ad?.onClose !== "function" || typeof this.ad.show !== "function") {
@@ -492,7 +623,7 @@ class RewardVideoSlot {
       return this.loading.promise;
     }
     const operation: LoadOperation = {
-      promise: undefined!, resolve: undefined!, reject: undefined!, background: requireReady,
+      promise: undefined!, resolve: undefined!, reject: undefined!, background: requireReady, startedAt: this.nowProvider(),
     };
     operation.promise = new Promise<LoadResult>((resolve, reject) => {
       operation.resolve = resolve;
