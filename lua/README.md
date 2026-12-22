@@ -4,7 +4,7 @@
 
 > **行为变更提示（`2.4.2-lua`+）：** `TrackAdPlacement` 与 `ShowRewardVideoAd` 在传入非法或未登记格式的 `adPlacementId` 时，不再直接返回 `false` 阻断展示或上报，而是照常执行并携带兜底诊断字段（`adPlacementUnregistered = true`、`invalidAdPlacementId`；`placement` 优先保留调用方传入值或截断后的非法 ID，仅为空时回退 `"未登记广告位"`），由服务端保留归因并提示修复；依赖返回值拦截非法广告位 ID 的调用方请改为在接入校验阶段核对。
 
-> **Maker 内置版边界提醒：** 当前 TapTap Maker 线上内置的 `urhox-libs 1.0.115` 对应 **`2.2.0-lua`**，**暂未包含**上述 `2.3.0-lua`+ 新增接口与能力（`SetPage` / `SetSessionState` / `ClearSessionState`、`snapshotSeq` / `sessionSeq` / `previousPage`、`TrackAdOffer`、自动 `ad_fail` / `ad_view.rewarded`、`Performance.lua` 等）。使用 `require("urhox-libs.GameAlgo")` 时请先确认实际版本与导出函数，缺失的新接口直接跳过（严禁降级手调 `TrackEvent("ad_offer")` / `Track("ad_offer")` 或自造 `ad_fail`），或直接以 [Maker 内置 SDK 指南](https://gamegrowth.dirichlet.cn/dashboard/docs/index.html?topic=maker-builtin-sdk) 为准。
+> **Maker 内置版说明：** 当前 TapTap Maker 线上内置的 `urhox-libs 1.0.127` 已同步至 **`2.7.0-lua`**，完整包含上述全部核心能力与可选性能监控模块。快速核对项目实际安装的内置版本请查看 `.cache/packages/urhox-libs/current/urhox-libs/GameAlgo/GameAlgo.lua`（注意只读 kit 参考副本 `/workspace/urhox-libs/GameAlgo/GameAlgo.lua` 可能仍停留在旧版 `2.2.0-lua`，请以 `.cache/packages/urhox-libs/current/` 为准）；若老项目固定在 `< 1.0.127` 旧版，缺失的新接口按能力探测跳过即可（严禁降级手调 `TrackEvent("ad_offer")` / `Track("ad_offer")` 或自造 `ad_fail`），详细接入见 [Maker 内置 SDK 指南](https://gamegrowth.dirichlet.cn/dashboard/docs/index.html?topic=maker-builtin-sdk)。
 
 GameGrowth 原名 GamePropel / GameAlgo，现有 `GameAlgo*` API、模块名和安装路径继续兼容。
 
@@ -19,7 +19,7 @@ local GameAlgo = require("urhox-libs.GameAlgo")
 ```
 
 - 已有项目从 `scripts/sdk/` 迁移到内置库时，请删除或移除旧 `scripts/sdk/` 副本，避免双实例或旧版模块混用。
-- 当前 Maker 线上内置库版本为 `urhox-libs 1.0.115`（`2.2.0-lua`），后续由 Maker 侧按上游发布节点同步升级；快速核对本地版本可执行 `rg 'local SDK_VERSION|function GameAlgo\.' .cache/packages/urhox-libs/current/urhox-libs/GameAlgo.lua`。若业务明确必须立即使用内置库尚未同步的上游新版特性（如 `2.3.0-lua`+ `SetPage` / `SetSessionState`、`2.5.0-lua`+ `TrackAdOffer` 与自动 `ad_fail` / `rewarded`、`2.6.0-lua`+ 可选性能监控与经济监控）或做发版前测试，再使用下方方式二引入。
+- 当前 Maker 线上内置库版本为 `urhox-libs 1.0.127`（`2.7.0-lua`），已包含 `SetPage` / `SetSessionState`、`TrackAdOffer` + 自动 `ad_fail` / `ad_view.rewarded`、`TrackCurrency` 经济监控及可选性能监控模块；快速核对本地版本可执行 `rg 'local SDK_VERSION|function GameAlgo\.' .cache/packages/urhox-libs/current/urhox-libs/GameAlgo/GameAlgo.lua`（勿以只读 kit 副本 `/workspace/urhox-libs/GameAlgo/GameAlgo.lua` 判断）。仅在旧项目锁定低版本 `urhox-libs` 或做上游开发版预测试时，再使用下方方式二引入。
 
 ### 方式二：项目内引入 / 覆盖新版（`scripts/sdk/`）
 
