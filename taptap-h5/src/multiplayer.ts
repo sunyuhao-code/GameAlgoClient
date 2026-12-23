@@ -702,10 +702,11 @@ type RoomEventMap = {
   inputAcknowledged: { sequence: number };
   state: MultiplayerRoomState;
   event: { type: string; payload: Record<string, unknown> };
-  peerChanged: { type: string; seat: number };
+  peerChanged: { type: string; seat: number; reason?: string };
   phase: { phase: string };
   paused: { reason?: string };
   resumed: undefined;
+  expiring: { remainingMs: number };
   becomeHost: Record<string, unknown> | undefined;
   closed: { reason: string };
   error: Error;
@@ -757,7 +758,30 @@ export class MultiplayerRoom {
   private pendingHostState?: Record<string, unknown>;
   private hostStateTimer?: ReturnType<typeof setTimeout>;
   private lastHostStateSentAt = 0;
+  private canHostPreference?: boolean;
   private lifecycleAttached = false;
+  private readonly onPageHide = (event?: Event): void => {
+    clearTimeout(this.visibilityYieldTimer);
+    this.visibilityYieldTimer = undefined;
+    if (this.closed || this.socket?.readyState !== 1) return;
+    const persisted = Boolean((event as { persisted?: unknown } | undefined)?.persisted);
+    if (persisted) {
+      if (!this.isHost || this.phase !== "active") return;
+      if (!this.roster.some((member) => member.seat !== this.seat && member.connected && member.canHost)) return;
+      try {
+        this.yieldHost();
+      } catch {
+        // Best-effort handoff before bfcache suspend.
+      }
+      return;
+    }
+    try {
+      if (this.isHost && this.pendingHostState) this.flushHostState();
+      this.sendControl({ type: "leave" });
+    } catch {
+      // Best-effort instant leave during page teardown.
+    }
+  };
   private readonly onVisibilityChange = (): void => {
     if (typeof document === "undefined") return;
     if (document.visibilityState !== "hidden") {
@@ -868,14 +892,33 @@ export class MultiplayerRoom {
     this.sendControl({ type: "host_yield", hostEpoch: this.hostEpoch });
   }
 
-  close(reason = "host_closed"): void {
-    if (this.isHost && this.socket?.readyState === 1) this.sendControl({ type: "close_room", hostEpoch: this.hostEpoch, reason });
-    this.disconnect({ reconnect: false, reason });
+  setHostEligibility(canHost: boolean): void {
+    this.canHostPreference = canHost === true;
+    this.roster = this.roster.map((member) => member.seat === this.seat ? { ...member, canHost: this.canHostPreference! } : member);
+    if (this.socket?.readyState !== 1) return;
+    this.sendControl({ type: "host_eligibility", canHost: this.canHostPreference });
+    if (!this.canHostPreference && this.isHost && this.phase === "active"
+      && this.roster.some((member) => member.seat !== this.seat && member.connected && member.canHost)) {
+      this.yieldHost();
+    }
   }
 
-  disconnect(options: { reconnect?: boolean; reason?: string } = {}): void {
+  close(reason = "host_closed"): void {
+    if (this.isHost && this.socket?.readyState === 1) this.sendControl({ type: "close_room", hostEpoch: this.hostEpoch, reason });
+    this.disconnect({ reconnect: false, reason, skipLeaveMessage: true });
+  }
+
+  disconnect(options: { reconnect?: boolean; reason?: string; skipLeaveMessage?: boolean } = {}): void {
     this.reconnectEnabled = options.reconnect === true;
     if (!this.reconnectEnabled) {
+      if (!options.skipLeaveMessage && !this.closed && this.socket?.readyState === 1) {
+        try {
+          if (this.isHost && this.pendingHostState) this.flushHostState();
+          this.sendControl({ type: "leave" });
+        } catch {
+          // Best-effort leave notification before closing socket.
+        }
+      }
       this.closed = true;
       this.detachLifecycle();
     }
@@ -892,6 +935,7 @@ export class MultiplayerRoom {
   onPhase(listener: (value: RoomEventMap["phase"]) => void): () => void { return this.on("phase", listener); }
   onPaused(listener: (value: RoomEventMap["paused"]) => void): () => void { return this.on("paused", listener); }
   onResumed(listener: () => void): () => void { return this.on("resumed", listener); }
+  onExpiring(listener: (value: RoomEventMap["expiring"]) => void): () => void { return this.on("expiring", listener); }
   onBecomeHost(listener: (hostState: Record<string, unknown> | undefined) => void | Promise<void>): () => void { return this.on("becomeHost", listener); }
   onClosed(listener: (value: RoomEventMap["closed"]) => void): () => void { return this.on("closed", listener); }
   onError(listener: (error: Error) => void): () => void { return this.on("error", listener); }
@@ -1027,12 +1071,24 @@ export class MultiplayerRoom {
       return this.emit("error", multiplayerError(code, "room_active", retryableMultiplayerCode(code)));
     }
     if (message.type === "peer_joined" || message.type === "peer_disconnected" || message.type === "peer_reconnected" || message.type === "peer_ready") {
+      const reason = typeof message.reason === "string" ? message.reason : undefined;
       if (message.type !== "peer_ready") {
         const seat = Number(message.seat);
         const connected = message.type !== "peer_disconnected";
-        this.roster = this.roster.map((member) => member.seat === seat ? { ...member, connected } : member);
+        this.roster = this.roster.map((member) => member.seat === seat
+          ? { ...member, connected, ...(reason === "left" ? { canHost: false } : {}) }
+          : member);
       }
-      return this.emit("peerChanged", { type: String(message.type), seat: Number(message.seat) });
+      return this.emit("peerChanged", {
+        type: String(message.type),
+        seat: Number(message.seat),
+        ...(reason ? { reason } : {}),
+      });
+    }
+    if (message.type === "room_expiring") {
+      const remainingMs = Number(message.remainingMs);
+      if (Number.isFinite(remainingMs)) return this.emit("expiring", { remainingMs });
+      return;
     }
     if (message.type === "room_phase") {
       this.phase = String(message.phase);
@@ -1177,6 +1233,7 @@ export class MultiplayerRoom {
       type: "heartbeat",
       sentAt: Date.now(),
       foreground: typeof document === "undefined" || document.visibilityState !== "hidden",
+      ...(this.canHostPreference !== undefined ? { canHost: this.canHostPreference } : {}),
       ...(this.rttMs !== undefined ? { rttMs: this.rttMs } : {}),
     });
   }
@@ -1228,14 +1285,24 @@ export class MultiplayerRoom {
   }
 
   private attachLifecycle(): void {
-    if (this.lifecycleAttached || typeof document === "undefined") return;
-    document.addEventListener("visibilitychange", this.onVisibilityChange);
+    if (this.lifecycleAttached) return;
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", this.onVisibilityChange);
+    }
+    if (typeof window !== "undefined") {
+      window.addEventListener("pagehide", this.onPageHide);
+    }
     this.lifecycleAttached = true;
   }
 
   private detachLifecycle(): void {
-    if (!this.lifecycleAttached || typeof document === "undefined") return;
-    document.removeEventListener("visibilitychange", this.onVisibilityChange);
+    if (!this.lifecycleAttached) return;
+    if (typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", this.onVisibilityChange);
+    }
+    if (typeof window !== "undefined") {
+      window.removeEventListener("pagehide", this.onPageHide);
+    }
     this.lifecycleAttached = false;
   }
 

@@ -473,11 +473,11 @@ test("stale socket close does not disrupt active reconnected room and disconnect
   room.publishState({ sharedState: { score: 2 } }); // schedules stateTimer
   room.commitHostState({ score: 1 });
   room.commitHostState({ score: 2 }); // schedules hostStateTimer
-  const sentBeforeDisconnect = sockets[1].sent.length;
   room.disconnect({ reconnect: false });
+  const sentAfterDisconnect = sockets[1].sent.length;
 
   await new Promise((resolve) => setTimeout(resolve, 150));
-  assert.equal(sockets[1].sent.length, sentBeforeDisconnect, "cleared state timers must not fire after disconnect");
+  assert.equal(sockets[1].sent.length, sentAfterDisconnect, "cleared state timers must not fire after disconnect");
 });
 
 test("visibilitychange debounces host yield and skips when no other connected canHost peer exists", async () => {
@@ -724,6 +724,79 @@ test("room enforces relaxed payload limits (4KB sharedState, 2KB seatState, 16KB
   assert.equal(binaryFrames(socket, MultiplayerMessageType.sharedState).length, 1);
   assert.equal(binaryFrames(socket, MultiplayerMessageType.seatState).length, 1);
   assert.equal(binaryFrames(socket, MultiplayerMessageType.hostState).length, 1);
+});
+
+test("room disconnect({ reconnect: false }) flushes hostState and sends leave; setHostEligibility and onExpiring work", async (context) => {
+  const { room, socket } = await connectedRoom({
+    seat: 0,
+    hostSeat: 0,
+    roster: [
+      { seat: 0, connected: true, canHost: true },
+      { seat: 1, connected: true, canHost: true },
+    ],
+  });
+  context.after(() => room.disconnect({ reconnect: false }));
+
+  let expiringMs = -1;
+  room.onExpiring(({ remainingMs }) => { expiringMs = remainingMs; });
+  socket.receive(JSON.stringify({ type: "room_expiring", remainingMs: 60_000 }));
+  assert.equal(expiringMs, 60_000);
+
+  // setHostEligibility(false) while host with another connected canHost peer -> sends host_eligibility + host_yield
+  socket.sent.length = 0;
+  room.setHostEligibility(false);
+  const controlTypes = socket.sent
+    .filter((v): v is string => typeof v === "string")
+    .map((v) => JSON.parse(v));
+  assert.ok(controlTypes.some((m) => m.type === "host_eligibility" && m.canHost === false));
+  assert.ok(controlTypes.some((m) => m.type === "host_yield"));
+
+  // Explicit disconnect({ reconnect: false }) flushes throttled hostState and sends leave
+  room.commitHostState({ score: 10 });
+  room.commitHostState({ score: 20 }); // throttled in pendingHostState
+  socket.sent.length = 0;
+  room.disconnect({ reconnect: false });
+  assert.equal(binaryFrames(socket, MultiplayerMessageType.hostState).length, 1, "must flush pendingHostState before leave");
+  assert.ok(
+    socket.sent.some((v) => typeof v === "string" && JSON.parse(v).type === "leave"),
+    "must send leave control message before closing",
+  );
+});
+
+test("window pagehide sends immediate leave on unload and host_yield on bfcache persist", async () => {
+  const winListeners = new Map<string, Set<(event?: unknown) => void>>();
+  const previousWindow = (globalThis as { window?: unknown }).window;
+  (globalThis as { window?: unknown }).window = {
+    addEventListener(type: string, fn: (event?: unknown) => void) {
+      let set = winListeners.get(type);
+      if (!set) { set = new Set(); winListeners.set(type, set); }
+      set.add(fn);
+    },
+    removeEventListener(type: string, fn: (event?: unknown) => void) {
+      winListeners.get(type)?.delete(fn);
+    },
+  };
+  try {
+    const { room, socket } = await connectedRoom({
+      seat: 0,
+      hostSeat: 0,
+      roster: [
+        { seat: 0, connected: true, canHost: true },
+        { seat: 1, connected: true, canHost: true },
+      ],
+    });
+    socket.sent.length = 0;
+    for (const fn of winListeners.get("pagehide") ?? []) fn({ persisted: true });
+    assert.ok(socket.sent.some((v) => typeof v === "string" && JSON.parse(v).type === "host_yield"));
+
+    socket.sent.length = 0;
+    for (const fn of winListeners.get("pagehide") ?? []) fn({ persisted: false });
+    assert.ok(socket.sent.some((v) => typeof v === "string" && JSON.parse(v).type === "leave"));
+    room.disconnect({ reconnect: false });
+  } finally {
+    if (previousWindow === undefined) delete (globalThis as { window?: unknown }).window;
+    else (globalThis as { window?: unknown }).window = previousWindow;
+  }
 });
 
 async function connectedRoom(input: {
