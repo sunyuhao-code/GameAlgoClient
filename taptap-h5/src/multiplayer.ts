@@ -140,15 +140,17 @@ export type GameAlgoMatchmakingClientOptions = {
   apiBaseUrl: string;
   gameKey: string;
   controllerUrl?: string;
-  fetchImpl: typeof fetch;
+  fetchImpl?: typeof fetch;
   socketFactory?: MultiplayerSocketFactory;
   identity: (userId?: string, sessionId?: string) => Promise<{ userId: string; sessionId: string }>;
 };
 
 export class GameAlgoMatchmakingClient {
-  private readonly options: GameAlgoMatchmakingClientOptions;
+  private readonly options: GameAlgoMatchmakingClientOptions & { fetchImpl: typeof fetch };
 
-  constructor(options: GameAlgoMatchmakingClientOptions) { this.options = options; }
+  constructor(options: GameAlgoMatchmakingClientOptions) {
+    this.options = { ...options, fetchImpl: options.fetchImpl ?? defaultFetchImpl() };
+  }
 
   join(options: MatchJoinOptions): MatchHandle {
     return new MatchHandle(this.options, options);
@@ -750,6 +752,7 @@ export class MultiplayerRoom {
   private reconnectTimer?: ReturnType<typeof setTimeout>;
   private heartbeatTimer?: ReturnType<typeof setInterval>;
   private visibilityYieldTimer?: ReturnType<typeof setTimeout>;
+  private hostYieldPending = false;
   private pendingHostRecovery = false;
   private readonly lastReliableInputSequenceBySeat = new Map<number, number>();
   private reliableInputQueue?: MultiplayerInputQueue;
@@ -869,6 +872,7 @@ export class MultiplayerRoom {
 
   publishState(value: { sharedState: Record<string, unknown>; seatStates?: Record<number, Record<string, unknown>> }): void {
     this.requireHost();
+    if (this.hostYieldPending) return;
     this.pendingState = value;
     const wait = Math.max(0, 100 - (Date.now() - this.lastStateSentAt));
     if (wait === 0) this.flushState();
@@ -877,6 +881,7 @@ export class MultiplayerRoom {
 
   commitHostState(value: Record<string, unknown>): void {
     this.requireHost();
+    if (this.hostYieldPending) return;
     this.pendingHostState = value;
     const wait = Math.max(0, 500 - (Date.now() - this.lastHostStateSentAt));
     if (wait === 0) this.flushHostState();
@@ -885,6 +890,7 @@ export class MultiplayerRoom {
 
   sendEvent(type: string, payload: Record<string, unknown>, options: { to?: "all" | { seat: number } } = {}): void {
     this.requireHost();
+    if (this.hostYieldPending) return;
     const target = typeof options.to === "object" ? options.to.seat : NO_TARGET_SEAT;
     this.sendFrame(MultiplayerMessageType.gameEvent, this.protocol.encodeEvent(type, payload), target, 512);
   }
@@ -892,6 +898,10 @@ export class MultiplayerRoom {
   yieldHost(): void {
     this.requireHost();
     if (this.pendingHostState) this.flushHostState();
+    clearTimeout(this.stateTimer);
+    this.stateTimer = undefined;
+    this.pendingState = undefined;
+    this.hostYieldPending = true;
     this.sendControl({ type: "host_yield", hostEpoch: this.hostEpoch });
   }
 
@@ -1059,6 +1069,7 @@ export class MultiplayerRoom {
       })
       : [];
     this.isHost = this.seat === this.hostSeat;
+    this.hostYieldPending = false;
     this.sessionToken = String(message.sessionToken);
     this.reconnectStartedAt = undefined;
     this.reconnectAttempt = 0;
@@ -1071,6 +1082,9 @@ export class MultiplayerRoom {
     }
     if (message.type === "error") {
       const code = String(message.code || "multiplayer_error");
+      if (this.hostYieldPending && (code === "no_host_candidate" || code === "host_state_unavailable" || code === "not_host" || code === "stale_host_epoch")) {
+        this.hostYieldPending = false;
+      }
       return this.emit("error", multiplayerError(code, "room_active", retryableMultiplayerCode(code)));
     }
     if (message.type === "peer_joined" || message.type === "peer_disconnected" || message.type === "peer_reconnected" || message.type === "peer_ready") {
@@ -1103,6 +1117,7 @@ export class MultiplayerRoom {
       this.hostSeat = Number(message.hostSeat);
       this.hostEpoch = Number(message.hostEpoch);
       this.isHost = this.seat === this.hostSeat;
+      this.hostYieldPending = false;
       this.startHeartbeat();
       return;
     }
@@ -1110,11 +1125,13 @@ export class MultiplayerRoom {
       this.hostSeat = Number(message.hostSeat);
       this.hostEpoch = Number(message.hostEpoch);
       this.isHost = this.seat === this.hostSeat;
+      this.hostYieldPending = false;
       this.startHeartbeat();
       return;
     }
     if (message.type === "become_host") {
       this.isHost = true;
+      this.hostYieldPending = false;
       this.hostSeat = this.seat;
       this.hostEpoch = Number(message.hostEpoch);
       this.pendingHostRecovery = message.recovery === true;
@@ -1143,7 +1160,7 @@ export class MultiplayerRoom {
       return this.emitState(frame.stateRevision);
     }
     if (frame.type === MultiplayerMessageType.inputBatch) {
-      if (!this.isHost || frame.hostEpoch !== this.hostEpoch) return;
+      if (!this.isHost || this.hostYieldPending || frame.hostEpoch !== this.hostEpoch) return;
       const reliable = (frame.flags & RELIABLE_INPUT_FLAG) !== 0;
       const previous = this.lastReliableInputSequenceBySeat.get(frame.targetSeat) ?? 0;
       if (!reliable || frame.sequence > previous) {
@@ -1174,7 +1191,7 @@ export class MultiplayerRoom {
   }
 
   private flushState(): void {
-    if (!this.pendingState || !this.isHost || this.closed) return;
+    if (!this.pendingState || !this.isHost || this.hostYieldPending || this.closed) return;
     clearTimeout(this.stateTimer);
     this.stateTimer = undefined;
     const state = this.pendingState;
@@ -1188,7 +1205,7 @@ export class MultiplayerRoom {
   }
 
   private flushHostState(): void {
-    if (!this.pendingHostState || !this.isHost || this.closed) return;
+    if (!this.pendingHostState || !this.isHost || this.hostYieldPending || this.closed) return;
     clearTimeout(this.hostStateTimer);
     this.hostStateTimer = undefined;
     const state = this.pendingHostState;
@@ -1460,6 +1477,12 @@ export class MultiplayerInputQueue {
   }
 }
 
+function defaultFetchImpl(): typeof fetch {
+  const fetchImpl = globalThis.fetch?.bind(globalThis);
+  if (!fetchImpl) throw new Error("fetchImpl is required");
+  return fetchImpl;
+}
+
 function defaultSocketFactory(url: string): WebSocket {
   if (typeof WebSocket === "undefined") throw new Error("WebSocket is required");
   return new WebSocket(url);
@@ -1483,7 +1506,8 @@ async function controllerCredentials(
     return { accessToken: options.accessToken, controllerUrl: explicitControllerUrl };
   }
   const url = apiUrl(client.apiBaseUrl, "/v1/multiplayer/access-token");
-  const response = await client.fetchImpl(url, {
+  const fetchImpl = client.fetchImpl ?? defaultFetchImpl();
+  const response = await fetchImpl(url, {
     method: "POST",
     headers: { "content-type": "application/json", "X-GameAlgo-Key": client.gameKey },
     body: JSON.stringify({ userId: identity.userId, sessionId: identity.sessionId, region: options.region }),

@@ -754,14 +754,16 @@ test("room disconnect({ reconnect: false }) flushes hostState and sends leave; s
   assert.ok(controlTypes.some((m) => m.type === "host_eligibility" && m.canHost === false));
   assert.ok(controlTypes.some((m) => m.type === "host_yield"));
 
-  // Explicit disconnect({ reconnect: false }) flushes throttled hostState and sends leave
-  room.commitHostState({ score: 10 });
-  room.commitHostState({ score: 20 }); // throttled in pendingHostState
-  socket.sent.length = 0;
-  room.disconnect({ reconnect: false });
-  assert.equal(binaryFrames(socket, MultiplayerMessageType.hostState).length, 1, "must flush pendingHostState before leave");
+  // Explicit disconnect({ reconnect: false }) on an active host flushes throttled hostState and sends leave
+  const { room: activeHostRoom, socket: activeHostSocket } = await connectedRoom({ seat: 0, hostSeat: 0 });
+  context.after(() => activeHostRoom.disconnect({ reconnect: false }));
+  activeHostRoom.commitHostState({ score: 10 });
+  activeHostRoom.commitHostState({ score: 20 }); // throttled in pendingHostState
+  activeHostSocket.sent.length = 0;
+  activeHostRoom.disconnect({ reconnect: false });
+  assert.equal(binaryFrames(activeHostSocket, MultiplayerMessageType.hostState).length, 1, "must flush pendingHostState before leave");
   assert.ok(
-    socket.sent.some((v) => typeof v === "string" && JSON.parse(v).type === "leave"),
+    activeHostSocket.sent.some((v) => typeof v === "string" && JSON.parse(v).type === "leave"),
     "must send leave control message before closing",
   );
 });
@@ -800,6 +802,39 @@ test("window pagehide sends immediate leave on unload and host_yield on bfcache 
     if (previousWindow === undefined) delete (globalThis as { window?: unknown }).window;
     else (globalThis as { window?: unknown }).window = previousWindow;
   }
+});
+
+test("yieldHost suppresses in-flight host writes until migration resolves and recovers on no_host_candidate; MatchmakingClient defaults fetchImpl", async (context) => {
+  const defaultClient = new GameAlgoMatchmakingClient({
+    apiBaseUrl: "https://api.test",
+    gameKey: "ga_test_key",
+    identity: async () => ({ userId: "u1", sessionId: "s1" }),
+  });
+  assert.ok(defaultClient);
+
+  const { room, socket } = await connectedRoom({
+    seat: 0,
+    hostSeat: 0,
+    roster: [
+      { seat: 0, userId: "u0", connected: true, canHost: true },
+      { seat: 1, userId: "u1", connected: true, canHost: true },
+    ],
+  });
+  context.after(() => room.disconnect({ reconnect: false, skipLeaveMessage: true }));
+
+  room.publishState({ sharedState: { score: 1 } });
+  room.publishState({ sharedState: { score: 2 } });
+  room.yieldHost();
+  const sentRightAfterYield = socket.sent.length;
+
+  room.publishState({ sharedState: { score: 3 } });
+  room.commitHostState({ score: 3 });
+  await new Promise((r) => setTimeout(r, 130));
+  assert.equal(socket.sent.length, sentRightAfterYield, "no host frames should be sent while host_yield is in flight");
+
+  socket.receive(JSON.stringify({ type: "error", code: "no_host_candidate" }));
+  room.publishState({ sharedState: { score: 4 } });
+  assert.ok(socket.sent.length > sentRightAfterYield, "host should resume publishing after no_host_candidate");
 });
 
 async function connectedRoom(input: {
