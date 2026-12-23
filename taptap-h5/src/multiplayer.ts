@@ -194,6 +194,7 @@ export class LobbyHandle {
   private finished = false;
   private readySettled = false;
   private currentLobbyId?: string;
+  private currentSnapshot?: LobbySnapshot;
   private credentials?: { accessToken: string; controllerUrl: string };
   private connectionAttempt = 0;
   private reconnectStartedAt?: number;
@@ -232,6 +233,7 @@ export class LobbyHandle {
     void this.connect();
   }
 
+  get snapshot(): LobbySnapshot | undefined { return this.currentSnapshot; }
   waitForLobby(): Promise<LobbySnapshot> { return this.lobbyPromise; }
   waitForMatched(): Promise<MatchedRoom> { return this.matchedPromise; }
 
@@ -424,6 +426,7 @@ export class LobbyHandle {
       const lobby = message.lobby as LobbySnapshot;
       if (!lobby?.lobbyId) return this.fail(multiplayerError("invalid_lobby_snapshot", "lobby", false));
       this.currentLobbyId = lobby.lobbyId;
+      this.currentSnapshot = lobby;
       this.connectionAttempt = 0;
       this.reconnectStartedAt = undefined;
       if (!this.readySettled) {

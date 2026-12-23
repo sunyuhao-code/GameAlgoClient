@@ -260,6 +260,7 @@ test("lobby handles create, start and resolve the existing matched room contract
   assert.equal(create.type, "create_lobby");
   assert.equal(create.queueId, "custom_duel");
   assert.deepEqual(create.metadata, { map: "small" });
+  assert.equal(handle.snapshot, undefined);
 
   sockets[0].receive(JSON.stringify({
     type: "lobby_snapshot",
@@ -284,6 +285,8 @@ test("lobby handles create, start and resolve the existing matched room contract
     },
   }));
   assert.equal((await handle.waitForLobby()).roomCode, "ABC123");
+  assert.equal(handle.snapshot?.roomCode, "ABC123");
+  assert.equal(handle.snapshot?.members.length, 1);
 
   handle.kick("member-b");
   assert.deepEqual(JSON.parse(String(sockets[0].sent.at(-1))), { type: "lobby_kick", memberId: "member-b" });
