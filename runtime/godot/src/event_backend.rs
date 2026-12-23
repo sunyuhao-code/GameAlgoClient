@@ -18,9 +18,14 @@ const LIFECYCLE_FLUSH_TIMEOUT_MS: i64 = 10_000;
 const RESULT_HISTORY_LIMIT: usize = 16;
 const SESSION_END_REENTRY_WINDOW: Duration = Duration::from_secs(1);
 
+/// Lock ordering: ALWAYS acquire `write_lock` before `inner`.
+/// `inner` MUST NEVER be held across any disk I/O or network I/O so main-thread
+/// readers and 1-second duration samplers (`sample_duration_at`) never stall on
+/// slow storage `sync_all()` or journal compaction.
 #[derive(Clone)]
 pub(crate) struct EventBackend {
     inner: Arc<Mutex<Inner>>,
+    write_lock: Arc<Mutex<()>>,
 }
 
 #[derive(Clone)]
@@ -51,6 +56,8 @@ struct Inner {
     results: VecDeque<(u64, String)>,
     last_error: String,
     session: Option<Session>,
+    last_persisted_session: Option<Session>,
+    committed_revision: u64,
     session_tracking: bool,
     foreground: bool,
     foreground_time_ms: u64,
@@ -150,6 +157,8 @@ impl EventBackend {
                 results: VecDeque::new(),
                 last_error: String::new(),
                 session: None,
+                last_persisted_session: None,
+                committed_revision: 0,
                 session_tracking: false,
                 foreground: true,
                 foreground_time_ms: 0,
@@ -159,6 +168,7 @@ impl EventBackend {
                 #[cfg(test)]
                 test_now: None,
             })),
+            write_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -185,6 +195,7 @@ impl EventBackend {
             if !path.is_absolute() {
                 return Err("native_event_path_not_absolute".to_string());
             }
+            let _write_guard = self.lock_write()?;
             let (queue, session, sequence, operations) = load_journal_state(&path)?;
             if queue.len() > queue_limit as usize {
                 return Err("native_event_queue_exceeds_limit".to_string());
@@ -208,7 +219,9 @@ impl EventBackend {
                 journal: Arc::new(Mutex::new(EventJournal::new(&queue, sequence, operations))),
             });
             inner.queue = queue;
+            inner.last_persisted_session = session.clone();
             inner.session = session;
+            inner.committed_revision = sequence;
             // Consent must be confirmed before recovery or lifecycle collection.
             inner.session_tracking = false;
             inner.foreground = true;
@@ -244,130 +257,244 @@ impl EventBackend {
             let mut event: Value = serde_json::from_str(event_json)
                 .map_err(|_| "invalid_native_event_json".to_string())?;
             let event_id = valid_event_id(&event)?;
-            let mut inner = self.lock()?;
-            let config = inner
-                .config
-                .clone()
-                .ok_or_else(|| "native_event_backend_unconfigured".to_string())?;
-            let previous_revision = config
-                .journal
-                .lock()
-                .map_err(|_| "native_event_lock_poisoned")?
-                .sequence;
-            if config
-                .journal
-                .lock()
-                .map_err(|_| "native_event_lock_poisoned")?
-                .committed
-                .contains_key(&event_id)
-            {
-                return Ok(
-                    json!({"ok":true,"duplicate":true,"previous":previous_revision,"revision":previous_revision,"removed":[]}),
-                );
+            let _write_guard = self.lock_write()?;
+
+            enum EnqueuePlan {
+                Duplicate {
+                    previous_revision: u64,
+                },
+                SuppressedSessionEnd {
+                    config: Config,
+                    previous_revision: u64,
+                    session: Option<Session>,
+                    marker_changed: bool,
+                },
+                AppendFast {
+                    config: Config,
+                    previous_revision: u64,
+                    event: Value,
+                    session: Option<Session>,
+                    is_session_end: bool,
+                },
+                ReplaceQueue {
+                    config: Config,
+                    previous_revision: u64,
+                    candidate: Vec<Value>,
+                    removed: Vec<String>,
+                    session: Option<Session>,
+                    event: Value,
+                    is_session_end: bool,
+                },
             }
-            if event["eventType"] == "session_end" && inner.suppress_session_end(&event) {
-                let mut session = inner.session.clone();
-                let mut marker_changed = false;
-                if let Some(session) = session.as_mut() {
-                    if event.get("sessionId") == session.event.get("sessionId") {
-                        marker_changed = session.open || !session.has_end;
-                        session.open = false;
-                        session.has_end = true;
-                    }
-                }
-                // Even a suppressed rapid background/terminate must close the
-                // marker durably, including when the first end is already ACKed.
-                if marker_changed {
-                    persist_incremental(&config, &inner.queue, session.as_ref())?;
-                }
-                inner.session = session;
-                let revision = config
-                    .journal
-                    .lock()
-                    .map_err(|_| "native_event_lock_poisoned")?
-                    .sequence;
-                return Ok(
-                    json!({"ok":true,"duplicate":true,"previous":previous_revision,"revision":revision,"removed":[]}),
-                );
-            }
-            if inner.queue.len() < config.queue_limit {
-                let mut session = inner.session.clone();
-                if event["eventType"] == "session_end" {
-                    if let Some(session) = session.as_mut() {
-                        if event.get("sessionId") == session.event.get("sessionId") {
-                            session.open = false;
-                            session.has_end = true;
-                            advance_enqueued_session_end_seq(session, &mut event);
-                        }
-                    }
-                }
-                persist_new_event(&config, &inner.queue, &event, session.as_ref())?;
-                if event["eventType"] == "session_end" {
-                    inner.remember_session_end(&event);
-                }
-                inner.queue.push(event);
-                inner.session = session;
-                let revision = config
-                    .journal
-                    .lock()
-                    .map_err(|_| "native_event_lock_poisoned")?
-                    .sequence;
-                return Ok(
-                    json!({"ok":true,"duplicate":false,"previous":previous_revision,"revision":revision,"removed":[]}),
-                );
-            }
-            let mut session = inner.session.clone();
-            if event.get("eventType").and_then(Value::as_str) == Some("session_end") {
-                if let Some(session) = session.as_mut() {
-                    if event.get("sessionId") == session.event.get("sessionId") {
-                        session.open = false;
-                        session.has_end = true;
-                        advance_enqueued_session_end_seq(session, &mut event);
-                    }
-                }
-            }
-            let mut candidate = inner.queue.clone();
-            candidate.push(event.clone());
-            while candidate.len() > config.queue_limit {
-                let removable = candidate.iter().position(|queued| {
-                    event_id_of(queued)
-                        .map(|id| !inner.active_event_ids.contains(id))
-                        .unwrap_or(false)
-                });
-                let Some(index) = removable else {
-                    return Err("native_event_queue_full".to_string());
-                };
-                if event_id_of(&candidate[index]) == Some(&event_id) {
-                    return Err("native_event_queue_full".to_string());
-                }
-                candidate.remove(index);
-            }
-            let removed: Vec<String> = if candidate.len() <= inner.queue.len() {
-                let retained: HashSet<_> = candidate.iter().filter_map(event_id_of).collect();
-                inner
+
+            let plan = {
+                let inner = self.lock()?;
+                let config = inner
+                    .config
+                    .clone()
+                    .ok_or_else(|| "native_event_backend_unconfigured".to_string())?;
+                let previous_revision = inner.committed_revision;
+                let duplicate = inner
                     .queue
                     .iter()
-                    .filter_map(event_id_of)
-                    .filter(|id| !retained.contains(id))
-                    .map(str::to_owned)
-                    .collect()
-            } else {
-                Vec::new()
+                    .any(|queued| event_id_of(queued) == Some(event_id.as_str()));
+                if duplicate {
+                    EnqueuePlan::Duplicate { previous_revision }
+                } else if event["eventType"] == "session_end" && inner.suppress_session_end(&event)
+                {
+                    let mut session = inner.session.clone();
+                    let mut marker_changed = false;
+                    if let Some(session) = session.as_mut() {
+                        if event.get("sessionId") == session.event.get("sessionId") {
+                            marker_changed = session.open || !session.has_end;
+                            session.open = false;
+                            session.has_end = true;
+                        }
+                    }
+                    EnqueuePlan::SuppressedSessionEnd {
+                        config,
+                        previous_revision,
+                        session,
+                        marker_changed,
+                    }
+                } else if inner.queue.len() < config.queue_limit {
+                    let is_session_end = event["eventType"] == "session_end";
+                    let mut session = inner.session.clone();
+                    if is_session_end {
+                        if let Some(session) = session.as_mut() {
+                            if event.get("sessionId") == session.event.get("sessionId") {
+                                session.open = false;
+                                session.has_end = true;
+                                advance_enqueued_session_end_seq(session, &mut event);
+                            }
+                        }
+                    }
+                    EnqueuePlan::AppendFast {
+                        config,
+                        previous_revision,
+                        event,
+                        session,
+                        is_session_end,
+                    }
+                } else {
+                    let is_session_end =
+                        event.get("eventType").and_then(Value::as_str) == Some("session_end");
+                    let mut session = inner.session.clone();
+                    if is_session_end {
+                        if let Some(session) = session.as_mut() {
+                            if event.get("sessionId") == session.event.get("sessionId") {
+                                session.open = false;
+                                session.has_end = true;
+                                advance_enqueued_session_end_seq(session, &mut event);
+                            }
+                        }
+                    }
+                    let mut candidate = inner.queue.clone();
+                    candidate.push(event.clone());
+                    while candidate.len() > config.queue_limit {
+                        let removable = candidate.iter().position(|queued| {
+                            event_id_of(queued)
+                                .map(|id| !inner.active_event_ids.contains(id))
+                                .unwrap_or(false)
+                        });
+                        let Some(index) = removable else {
+                            return Err("native_event_queue_full".to_string());
+                        };
+                        if event_id_of(&candidate[index]) == Some(&event_id) {
+                            return Err("native_event_queue_full".to_string());
+                        }
+                        candidate.remove(index);
+                    }
+                    let removed: Vec<String> = if candidate.len() <= inner.queue.len() {
+                        let retained: HashSet<_> =
+                            candidate.iter().filter_map(event_id_of).collect();
+                        inner
+                            .queue
+                            .iter()
+                            .filter_map(event_id_of)
+                            .filter(|id| !retained.contains(id))
+                            .map(str::to_owned)
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    EnqueuePlan::ReplaceQueue {
+                        config,
+                        previous_revision,
+                        candidate,
+                        removed,
+                        session,
+                        event,
+                        is_session_end,
+                    }
+                }
             };
-            persist_incremental(&config, &candidate, session.as_ref())?;
-            if event["eventType"] == "session_end" {
-                inner.remember_session_end(&event);
+
+            match plan {
+                EnqueuePlan::Duplicate { previous_revision } => Ok(
+                    json!({"ok":true,"duplicate":true,"previous":previous_revision,"revision":previous_revision,"removed":[]}),
+                ),
+                EnqueuePlan::SuppressedSessionEnd {
+                    config,
+                    previous_revision,
+                    session,
+                    marker_changed,
+                } => {
+                    // Even a suppressed rapid background/terminate must close the
+                    // marker durably, including when the first end is already ACKed.
+                    let revision = if marker_changed {
+                        persist_session_only(&config, session.as_ref(), || {
+                            self.inner
+                                .lock()
+                                .map(|inner| inner.queue.clone())
+                                .unwrap_or_default()
+                        })?
+                    } else {
+                        previous_revision
+                    };
+                    let mut inner = self.lock()?;
+                    if marker_changed {
+                        if let (Some(live), Some(updated)) =
+                            (inner.session.as_mut(), session.as_ref())
+                        {
+                            live.open = updated.open;
+                            live.has_end = updated.has_end;
+                        }
+                        inner.committed_revision = revision;
+                        inner.last_persisted_session = session;
+                    }
+                    Ok(
+                        json!({"ok":true,"duplicate":true,"previous":previous_revision,"revision":revision,"removed":[]}),
+                    )
+                }
+                EnqueuePlan::AppendFast {
+                    config,
+                    previous_revision,
+                    event,
+                    session,
+                    is_session_end,
+                } => {
+                    let revision =
+                        persist_new_event(&config, &event, session.as_ref(), || {
+                            let mut snapshot = self
+                                .inner
+                                .lock()
+                                .map(|inner| inner.queue.clone())
+                                .unwrap_or_default();
+                            snapshot.push(event.clone());
+                            snapshot
+                        })?;
+                    let mut inner = self.lock()?;
+                    if is_session_end {
+                        inner.remember_session_end(&event);
+                        if let (Some(live), Some(updated)) =
+                            (inner.session.as_mut(), session.as_ref())
+                        {
+                            if event.get("sessionId") == live.event.get("sessionId") {
+                                live.open = updated.open;
+                                live.has_end = updated.has_end;
+                                live.snapshot_seq = live.snapshot_seq.max(updated.snapshot_seq);
+                            }
+                        }
+                    }
+                    inner.queue.push(event);
+                    inner.committed_revision = revision;
+                    inner.last_persisted_session = session;
+                    Ok(
+                        json!({"ok":true,"duplicate":false,"previous":previous_revision,"revision":revision,"removed":[]}),
+                    )
+                }
+                EnqueuePlan::ReplaceQueue {
+                    config,
+                    previous_revision,
+                    candidate,
+                    removed,
+                    session,
+                    event,
+                    is_session_end,
+                } => {
+                    let revision = persist_incremental(&config, &candidate, session.as_ref())?;
+                    let mut inner = self.lock()?;
+                    if is_session_end {
+                        inner.remember_session_end(&event);
+                        if let (Some(live), Some(updated)) =
+                            (inner.session.as_mut(), session.as_ref())
+                        {
+                            if event.get("sessionId") == live.event.get("sessionId") {
+                                live.open = updated.open;
+                                live.has_end = updated.has_end;
+                                live.snapshot_seq = live.snapshot_seq.max(updated.snapshot_seq);
+                            }
+                        }
+                    }
+                    inner.queue = candidate;
+                    inner.committed_revision = revision;
+                    inner.last_persisted_session = session;
+                    Ok(
+                        json!({"ok":true,"duplicate":false,"previous":previous_revision,"revision":revision,"removed":removed}),
+                    )
+                }
             }
-            inner.queue = candidate;
-            inner.session = session;
-            let revision = config
-                .journal
-                .lock()
-                .map_err(|_| "native_event_lock_poisoned")?
-                .sequence;
-            Ok(
-                json!({"ok":true,"duplicate":false,"previous":previous_revision,"revision":revision,"removed":removed}),
-            )
         })()
     }
 
@@ -378,27 +505,34 @@ impl EventBackend {
             for event in &imported {
                 valid_event_id(event)?;
             }
-            let mut inner = self.lock()?;
-            let config = inner
-                .config
-                .clone()
-                .ok_or_else(|| "native_event_backend_unconfigured".to_string())?;
-            let mut candidate = inner.queue.clone();
-            let mut ids: HashSet<String> = candidate
-                .iter()
-                .filter_map(|event| event_id_of(event).map(str::to_owned))
-                .collect();
-            for event in imported {
-                let id = event_id_of(&event).unwrap_or_default().to_string();
-                if ids.insert(id) {
-                    candidate.push(event);
+            let _write_guard = self.lock_write()?;
+            let (config, candidate, session) = {
+                let inner = self.lock()?;
+                let config = inner
+                    .config
+                    .clone()
+                    .ok_or_else(|| "native_event_backend_unconfigured".to_string())?;
+                let mut candidate = inner.queue.clone();
+                let mut ids: HashSet<String> = candidate
+                    .iter()
+                    .filter_map(|event| event_id_of(event).map(str::to_owned))
+                    .collect();
+                for event in imported {
+                    let id = event_id_of(&event).unwrap_or_default().to_string();
+                    if ids.insert(id) {
+                        candidate.push(event);
+                    }
                 }
-            }
-            if candidate.len() > config.queue_limit {
-                candidate.drain(0..candidate.len() - config.queue_limit);
-            }
-            persist_incremental(&config, &candidate, inner.session.as_ref())?;
+                if candidate.len() > config.queue_limit {
+                    candidate.drain(0..candidate.len() - config.queue_limit);
+                }
+                (config, candidate, inner.session.clone())
+            };
+            let revision = persist_incremental(&config, &candidate, session.as_ref())?;
+            let mut inner = self.lock()?;
             inner.queue = candidate;
+            inner.committed_revision = revision;
+            inner.last_persisted_session = session;
             Ok(())
         })();
         self.record(result)
@@ -409,38 +543,49 @@ impl EventBackend {
             if session_id.is_empty() || context_id.is_empty() {
                 return Err("invalid_native_event_context".to_string());
             }
-            let mut inner = self.lock()?;
-            let config = inner
-                .config
-                .clone()
-                .ok_or_else(|| "native_event_backend_unconfigured".to_string())?;
-            let mut candidate = inner.queue.clone();
-            let mut changed = false;
-            for event in &mut candidate {
-                let Some(object) = event.as_object_mut() else {
-                    continue;
-                };
-                if object.get("sessionId").and_then(Value::as_str) == Some(session_id)
-                    && object.get("contextId").and_then(Value::as_str) == Some("")
-                {
-                    object.insert(
-                        "contextId".to_string(),
-                        Value::String(context_id.to_string()),
-                    );
-                    changed = true;
+            let _write_guard = self.lock_write()?;
+            let (config, candidate, session, changed) = {
+                let inner = self.lock()?;
+                let config = inner
+                    .config
+                    .clone()
+                    .ok_or_else(|| "native_event_backend_unconfigured".to_string())?;
+                let mut candidate = inner.queue.clone();
+                let mut changed = false;
+                for event in &mut candidate {
+                    let Some(object) = event.as_object_mut() else {
+                        continue;
+                    };
+                    if object.get("sessionId").and_then(Value::as_str) == Some(session_id)
+                        && object.get("contextId").and_then(Value::as_str) == Some("")
+                    {
+                        object.insert(
+                            "contextId".to_string(),
+                            Value::String(context_id.to_string()),
+                        );
+                        changed = true;
+                    }
                 }
-            }
-            let mut session = inner.session.clone();
-            if let Some(session) = session.as_mut() {
-                if session.event["sessionId"].as_str() == Some(session_id) {
-                    session.event["contextId"] = json!(context_id);
-                    changed = true;
+                let mut session = inner.session.clone();
+                if let Some(session) = session.as_mut() {
+                    if session.event["sessionId"].as_str() == Some(session_id) {
+                        session.event["contextId"] = json!(context_id);
+                        changed = true;
+                    }
                 }
-            }
+                (config, candidate, session, changed)
+            };
             if changed {
-                persist_incremental(&config, &candidate, session.as_ref())?;
+                let revision = persist_incremental(&config, &candidate, session.as_ref())?;
+                let mut inner = self.lock()?;
                 inner.queue = candidate;
-                inner.session = session;
+                if let Some(live) = inner.session.as_mut() {
+                    if live.event["sessionId"].as_str() == Some(session_id) {
+                        live.event["contextId"] = json!(context_id);
+                    }
+                }
+                inner.committed_revision = revision;
+                inner.last_persisted_session = session;
             }
             Ok(())
         })();
@@ -449,19 +594,25 @@ impl EventBackend {
 
     pub(crate) fn clear(&self) -> bool {
         let result = (|| {
-            let mut inner = self.lock()?;
-            let config = inner
-                .config
-                .clone()
-                .ok_or_else(|| "native_event_backend_unconfigured".to_string())?;
+            let _write_guard = self.lock_write()?;
+            let config = {
+                let inner = self.lock()?;
+                inner
+                    .config
+                    .clone()
+                    .ok_or_else(|| "native_event_backend_unconfigured".to_string())?
+            };
             remove_queue(&config.path)?;
             *config
                 .journal
                 .lock()
                 .map_err(|_| "native_event_lock_poisoned")? = EventJournal::new(&[], 0, 0);
+            let mut inner = self.lock()?;
             inner.generation = inner.generation.wrapping_add(1);
             inner.queue.clear();
             inner.session = None;
+            inner.last_persisted_session = None;
+            inner.committed_revision = 0;
             inner.session_tracking = false;
             inner.active_event_ids.clear();
             Ok(())
@@ -479,74 +630,94 @@ impl EventBackend {
             if event["eventType"] != "session_end" || started_at_ms <= 0 {
                 return Err("invalid_native_session".to_string());
             }
-            let mut inner = self.lock()?;
-            let config = inner
-                .config
-                .clone()
-                .ok_or_else(|| "native_event_backend_unconfigured".to_string())?;
-            if inner.session_tracking
-                && inner
-                    .session
-                    .as_ref()
-                    .is_some_and(|previous| previous.event["sessionId"] == event["sessionId"])
-            {
-                return Ok(());
-            }
-            let mut candidate = inner.queue.clone();
-            let mut closed_session = None;
-            if let Some(previous) = inner.session.as_ref() {
-                let reason = if !inner.session_tracking && previous.open {
-                    Some("process_restart")
-                } else if inner.session_tracking && !previous.has_end {
-                    Some("new_session")
-                } else {
-                    None
-                };
-                if let Some(reason) = reason {
-                    let mut ended = previous.clone();
-                    if reason == "new_session" {
-                        ended.last_seen_ms = started_at_ms as u64;
-                        ended.event["timestamp"] = event["timestamp"].clone();
-                        ended.event["createdLocalAt"] = event["createdLocalAt"].clone();
-                    }
-                    push_session_end(
-                        &inner,
-                        &config,
-                        &mut candidate,
-                        session_end(&ended, reason, reason == "process_restart"),
-                    )?;
-                    closed_session = Some((previous.event["sessionId"].clone(), reason));
+            let _write_guard = self.lock_write()?;
+            let (config, candidate, session, closed_session) = {
+                let inner = self.lock()?;
+                let config = inner
+                    .config
+                    .clone()
+                    .ok_or_else(|| "native_event_backend_unconfigured".to_string())?;
+                if inner.session_tracking
+                    && inner
+                        .session
+                        .as_ref()
+                        .is_some_and(|previous| previous.event["sessionId"] == event["sessionId"])
+                {
+                    return Ok(());
                 }
-            }
-            let session_seq = event
-                .get("payload")
-                .and_then(|p| p.get("sessionSeq"))
-                .and_then(Value::as_u64)
-                .and_then(|v| if v >= 1 { u32::try_from(v).ok() } else { None });
-            let session = Session {
-                event,
-                started_at_ms: started_at_ms as u64,
-                last_seen_ms: started_at_ms as u64,
-                open: inner.foreground,
-                has_end: false,
-                duration_ms: Some(0),
-                session_state: None,
-                page_entered_session_ms: None,
-                snapshot_seq: 0,
-                session_seq,
-                sample_at_ms: started_at_ms as u64,
-                sample_foreground: inner
-                    .session
-                    .as_ref()
-                    .filter(|_| inner.session_tracking)
-                    .map(|previous| previous.sample_foreground)
-                    .unwrap_or(inner.foreground),
-                foreground_start_ms: inner.foreground_time_ms,
+                let mut candidate = inner.queue.clone();
+                let mut closed_session = None;
+                if let Some(previous) = inner.session.as_ref() {
+                    let reason = if !inner.session_tracking && previous.open {
+                        Some("process_restart")
+                    } else if inner.session_tracking && !previous.has_end {
+                        Some("new_session")
+                    } else {
+                        None
+                    };
+                    if let Some(reason) = reason {
+                        let mut ended = previous.clone();
+                        if reason == "new_session" {
+                            ended.last_seen_ms = started_at_ms as u64;
+                            ended.event["timestamp"] = event["timestamp"].clone();
+                            ended.event["createdLocalAt"] = event["createdLocalAt"].clone();
+                        }
+                        push_session_end(
+                            &inner,
+                            &config,
+                            &mut candidate,
+                            session_end(&ended, reason, reason == "process_restart"),
+                        )?;
+                        closed_session = Some((previous.event["sessionId"].clone(), reason));
+                    }
+                }
+                let session_seq = event
+                    .get("payload")
+                    .and_then(|p| p.get("sessionSeq"))
+                    .and_then(Value::as_u64)
+                    .and_then(|v| if v >= 1 { u32::try_from(v).ok() } else { None });
+                let session = Session {
+                    event,
+                    started_at_ms: started_at_ms as u64,
+                    last_seen_ms: started_at_ms as u64,
+                    open: inner.foreground,
+                    has_end: false,
+                    duration_ms: Some(0),
+                    session_state: None,
+                    page_entered_session_ms: None,
+                    snapshot_seq: 0,
+                    session_seq,
+                    sample_at_ms: started_at_ms as u64,
+                    sample_foreground: inner
+                        .session
+                        .as_ref()
+                        .filter(|_| inner.session_tracking)
+                        .map(|previous| previous.sample_foreground)
+                        .unwrap_or(inner.foreground),
+                    foreground_start_ms: inner.foreground_time_ms,
+                };
+                (config, candidate, session, closed_session)
             };
-            persist_incremental(&config, &candidate, Some(&session))?;
-            inner.queue = candidate;
-            inner.session = Some(session);
-            inner.session_tracking = true;
+            let revision = persist_incremental(&config, &candidate, Some(&session))?;
+            {
+                let mut inner = self.lock()?;
+                let mut committed_session = session;
+                // Align with any live foreground ticks sampled while disk I/O ran.
+                committed_session.foreground_start_ms = inner.foreground_time_ms;
+                if inner.session_tracking {
+                    if let Some(live) = inner.session.as_ref() {
+                        committed_session.sample_foreground = live.sample_foreground;
+                        if live.sample_at_ms > committed_session.sample_at_ms {
+                            committed_session.sample_at_ms = live.sample_at_ms;
+                        }
+                    }
+                }
+                inner.queue = candidate;
+                inner.last_persisted_session = Some(committed_session.clone());
+                inner.session = Some(committed_session);
+                inner.committed_revision = revision;
+                inner.session_tracking = true;
+            }
             if let Some((session_id, reason)) = closed_session {
                 platform_support::log(&format!(
                     "[GameAlgoSDK] session_end persisted: sessionId={}, reason={reason}, estimated={}",
@@ -589,45 +760,67 @@ impl EventBackend {
                     }
                 }
             }
-            let mut inner = self.lock()?;
-            if !inner.session_tracking {
-                return Ok(());
-            }
-            let config = inner
-                .config
-                .clone()
-                .ok_or_else(|| "native_event_backend_unconfigured".to_string())?;
-            let Some(mut session) = inner.session.clone() else {
-                return Ok(());
-            };
-            let current_session_ms = inner
-                .foreground_time_ms
-                .saturating_sub(session.foreground_start_ms);
-            session.duration_ms = Some(session.duration_ms.unwrap_or(0).max(current_session_ms));
-            session.page_entered_session_ms =
-                if filtered.contains_key("currentPage") && page_entered_foreground_ms >= 0 {
-                    Some(
-                        (page_entered_foreground_ms as u64)
-                            .saturating_sub(session.foreground_start_ms),
-                    )
-                } else {
-                    None
+            let _write_guard = self.lock_write()?;
+            let (config, session) = {
+                let inner = self.lock()?;
+                if !inner.session_tracking {
+                    return Ok(());
+                }
+                let config = inner
+                    .config
+                    .clone()
+                    .ok_or_else(|| "native_event_backend_unconfigured".to_string())?;
+                let Some(mut session) = inner.session.clone() else {
+                    return Ok(());
                 };
-            session.session_state = if filtered.is_empty() {
-                None
-            } else {
-                Some(filtered)
+                let current_session_ms = inner
+                    .foreground_time_ms
+                    .saturating_sub(session.foreground_start_ms);
+                session.duration_ms = Some(session.duration_ms.unwrap_or(0).max(current_session_ms));
+                session.page_entered_session_ms =
+                    if filtered.contains_key("currentPage") && page_entered_foreground_ms >= 0 {
+                        Some(
+                            (page_entered_foreground_ms as u64)
+                                .saturating_sub(session.foreground_start_ms),
+                        )
+                    } else {
+                        None
+                    };
+                session.session_state = if filtered.is_empty() {
+                    None
+                } else {
+                    Some(filtered)
+                };
+                (config, session)
             };
-            persist_incremental(&config, &inner.queue, Some(&session))?;
-            inner.session = Some(session);
+            let revision = persist_session_only(&config, Some(&session), || {
+                self.inner
+                    .lock()
+                    .map(|inner| inner.queue.clone())
+                    .unwrap_or_default()
+            })?;
+            let mut inner = self.lock()?;
+            inner.committed_revision = revision;
+            inner.last_persisted_session = Some(session.clone());
+            if let Some(live) = inner.session.as_mut() {
+                let merged_duration = live
+                    .duration_ms
+                    .unwrap_or(0)
+                    .max(session.duration_ms.unwrap_or(0));
+                live.duration_ms = Some(merged_duration);
+                live.page_entered_session_ms = session.page_entered_session_ms;
+                live.session_state = session.session_state;
+            } else {
+                inner.session = Some(session);
+            }
             Ok(())
         })();
         self.record(result)
     }
 
-    /// Called directly from the platform UI thread, without entering Godot or
-    /// relying on SceneTree frames. Timestamps are supplied by the bridge so
-    /// local UTC offsets remain correct while the game is paused under an ad.
+    /// Runs on a dedicated serial background thread from the Android/iOS
+    /// lifecycle bridge (never blocking the platform UI thread on disk I/O),
+    /// and never holds `self.inner` across storage commits.
     #[cfg(any(target_os = "android", target_os = "ios", test))]
     pub(crate) fn lifecycle(
         &self,
@@ -642,72 +835,199 @@ impl EventBackend {
             if now_ms <= 0 || timestamp.is_empty() || created_local_at.is_empty() {
                 return Err("invalid_native_lifecycle_time".to_string());
             }
-            let mut inner = self.lock()?;
-            let changed = inner.foreground != foreground;
-            if !inner.session_tracking {
-                inner.foreground = foreground;
-                return Ok(());
+            let _write_guard = self.lock_write()?;
+
+            enum LifecyclePersist {
+                SessionOnly,
+                AppendFast(Value),
+                ReplaceQueue { candidate: Vec<Value>, end: Value },
             }
-            let config = inner
-                .config
-                .clone()
-                .ok_or_else(|| "native_event_backend_unconfigured".to_string())?;
-            let mut session = inner
-                .session
-                .clone()
-                .ok_or_else(|| "native_session_missing".to_string())?;
-            let mut foreground_time_ms = inner.foreground_time_ms;
-            sample_duration(
-                &mut session,
-                &mut foreground_time_ms,
-                foreground,
-                now_ms as u64,
-            );
-            session.last_seen_ms = now_ms as u64;
-            session.event["timestamp"] = json!(timestamp);
-            session.event["createdLocalAt"] = json!(created_local_at);
-            let mut candidate = inner.queue.clone();
-            let mut committed_end = None;
-            if changed && foreground {
-                if next_event_id.is_empty() {
-                    return Err("invalid_native_session_event_id".to_string());
+
+            let prepared = {
+                let mut inner = self.lock()?;
+                let changed = inner.foreground != foreground;
+                if !inner.session_tracking {
+                    inner.foreground = foreground;
+                    return Ok(());
                 }
-                session.event["eventId"] = json!(next_event_id);
-                session.open = true;
-            } else if changed {
-                let event = session_end(&session, "background", false);
-                if !inner.suppress_session_end(&event) {
-                    push_session_end(&inner, &config, &mut candidate, event.clone())?;
-                    session.snapshot_seq = session.snapshot_seq.saturating_add(1);
-                    committed_end = Some(event);
+                let config = inner
+                    .config
+                    .clone()
+                    .ok_or_else(|| "native_event_backend_unconfigured".to_string())?;
+                let mut session = inner
+                    .session
+                    .clone()
+                    .ok_or_else(|| "native_session_missing".to_string())?;
+                let mut foreground_time_ms = inner.foreground_time_ms;
+                sample_duration(
+                    &mut session,
+                    &mut foreground_time_ms,
+                    foreground,
+                    now_ms as u64,
+                );
+                session.last_seen_ms = now_ms as u64;
+                session.event["timestamp"] = json!(timestamp);
+                session.event["createdLocalAt"] = json!(created_local_at);
+
+                // Skip redundant disk writes when already backgrounded or when
+                // a periodic checkpoint has no durable changes to commit.
+                if !changed
+                    && (!foreground
+                        || inner
+                            .last_persisted_session
+                            .as_ref()
+                            .is_some_and(|saved| session_durable_eq(saved, &session)))
+                {
+                    inner.foreground_time_ms = inner.foreground_time_ms.max(foreground_time_ms);
+                    let total_foreground_ms = inner.foreground_time_ms;
+                    if let Some(live) = inner.session.as_mut() {
+                        if session.sample_at_ms >= live.sample_at_ms {
+                            live.sample_at_ms = session.sample_at_ms;
+                            live.sample_foreground = session.sample_foreground;
+                        }
+                        if foreground && session.last_seen_ms >= live.last_seen_ms {
+                            live.last_seen_ms = session.last_seen_ms;
+                            live.event["timestamp"] = session.event["timestamp"].clone();
+                            live.event["createdLocalAt"] =
+                                session.event["createdLocalAt"].clone();
+                        }
+                        let merged_duration = total_foreground_ms
+                            .saturating_sub(live.foreground_start_ms)
+                            .max(session.duration_ms.unwrap_or(0))
+                            .max(live.duration_ms.unwrap_or(0));
+                        live.duration_ms = Some(merged_duration);
+                    }
+                    return Ok(());
                 }
-                session.open = false;
-                session.has_end = true;
-            }
-            persist_incremental(&config, &candidate, Some(&session))?;
-            if let Some(event) = committed_end {
-                inner.remember_session_end(&event);
-            }
-            let has_bound_events = candidate.iter().any(|event| {
-                event
-                    .get("contextId")
-                    .and_then(Value::as_str)
-                    .is_some_and(|context| !context.is_empty())
-            });
-            inner.queue = candidate;
-            inner.session = Some(session);
-            inner.foreground = foreground;
-            inner.foreground_time_ms = foreground_time_ms;
+
+                let persist_mode = if changed && foreground {
+                    if next_event_id.is_empty() {
+                        return Err("invalid_native_session_event_id".to_string());
+                    }
+                    session.event["eventId"] = json!(next_event_id);
+                    session.open = true;
+                    LifecyclePersist::SessionOnly
+                } else if changed {
+                    let event = session_end(&session, "background", false);
+                    let mode = if !inner.suppress_session_end(&event) {
+                        session.snapshot_seq = session.snapshot_seq.saturating_add(1);
+                        let already_queued = inner
+                            .queue
+                            .iter()
+                            .any(|queued| event_id_of(queued) == event_id_of(&event));
+                        if already_queued {
+                            LifecyclePersist::SessionOnly
+                        } else if inner.queue.len() < config.queue_limit {
+                            LifecyclePersist::AppendFast(event)
+                        } else {
+                            let mut candidate = inner.queue.clone();
+                            push_session_end(&inner, &config, &mut candidate, event.clone())?;
+                            LifecyclePersist::ReplaceQueue {
+                                candidate,
+                                end: event,
+                            }
+                        }
+                    } else {
+                        LifecyclePersist::SessionOnly
+                    };
+                    session.open = false;
+                    session.has_end = true;
+                    mode
+                } else {
+                    LifecyclePersist::SessionOnly
+                };
+                (config, changed, session, foreground_time_ms, persist_mode)
+            };
+
+            let (config, changed, session, foreground_time_ms, persist_mode) = prepared;
+            let (revision, committed_end, replacement_queue) = match persist_mode {
+                LifecyclePersist::SessionOnly => {
+                    let revision = persist_session_only(&config, Some(&session), || {
+                        self.inner
+                            .lock()
+                            .map(|inner| inner.queue.clone())
+                            .unwrap_or_default()
+                    })?;
+                    (revision, None, None)
+                }
+                LifecyclePersist::AppendFast(event) => {
+                    let revision =
+                        persist_new_event(&config, &event, Some(&session), || {
+                            let mut snapshot = self
+                                .inner
+                                .lock()
+                                .map(|inner| inner.queue.clone())
+                                .unwrap_or_default();
+                            snapshot.push(event.clone());
+                            snapshot
+                        })?;
+                    (revision, Some(event), None)
+                }
+                LifecyclePersist::ReplaceQueue { candidate, end } => {
+                    let revision =
+                        persist_incremental(&config, &candidate, Some(&session))?;
+                    (revision, Some(end), Some(candidate))
+                }
+            };
+
             let backgrounded = changed && !foreground;
-            should_flush = backgrounded || (changed && foreground && has_bound_events);
+            let session_id_for_log = {
+                let mut inner = self.lock()?;
+                if let Some(candidate) = replacement_queue {
+                    inner.queue = candidate;
+                    if let Some(event) = committed_end.as_ref() {
+                        inner.remember_session_end(event);
+                    }
+                } else if let Some(event) = committed_end {
+                    inner.remember_session_end(&event);
+                    inner.queue.push(event);
+                }
+                let has_bound_events = inner.queue.iter().any(|event| {
+                    event
+                        .get("contextId")
+                        .and_then(Value::as_str)
+                        .is_some_and(|context| !context.is_empty())
+                });
+                inner.foreground = foreground;
+                inner.foreground_time_ms = inner.foreground_time_ms.max(foreground_time_ms);
+                let total_foreground_ms = inner.foreground_time_ms;
+                inner.committed_revision = revision;
+                inner.last_persisted_session = Some(session.clone());
+                if let Some(live) = inner.session.as_mut() {
+                    live.open = session.open;
+                    live.has_end = session.has_end;
+                    live.snapshot_seq = live.snapshot_seq.max(session.snapshot_seq);
+                    if changed && foreground {
+                        live.event["eventId"] = session.event["eventId"].clone();
+                    }
+                    if session.sample_at_ms >= live.sample_at_ms {
+                        live.sample_at_ms = session.sample_at_ms;
+                        live.sample_foreground = session.sample_foreground;
+                    }
+                    if session.last_seen_ms >= live.last_seen_ms {
+                        live.last_seen_ms = session.last_seen_ms;
+                        live.event["timestamp"] = session.event["timestamp"].clone();
+                        live.event["createdLocalAt"] = session.event["createdLocalAt"].clone();
+                    }
+                    let merged_duration = total_foreground_ms
+                        .saturating_sub(live.foreground_start_ms)
+                        .max(session.duration_ms.unwrap_or(0))
+                        .max(live.duration_ms.unwrap_or(0));
+                    live.duration_ms = Some(merged_duration);
+                } else {
+                    inner.session = Some(session);
+                }
+                should_flush = backgrounded || (changed && foreground && has_bound_events);
+                inner
+                    .session
+                    .as_ref()
+                    .and_then(|s| s.event["sessionId"].as_str())
+                    .unwrap_or_default()
+                    .to_owned()
+            };
             if backgrounded {
                 platform_support::log(&format!(
-                    "[GameAlgoSDK] session_end persisted: sessionId={}, reason=background",
-                    inner
-                        .session
-                        .as_ref()
-                        .and_then(|s| s.event["sessionId"].as_str())
-                        .unwrap_or_default()
+                    "[GameAlgoSDK] session_end persisted: sessionId={session_id_for_log}, reason=background"
                 ));
             }
             Ok(())
@@ -799,10 +1119,7 @@ impl EventBackend {
         let Ok(inner) = self.inner.lock() else {
             return String::new();
         };
-        let revision = inner
-            .config
-            .as_ref()
-            .and_then(|config| config.journal.lock().ok().map(|journal| journal.sequence));
+        let revision = inner.config.as_ref().map(|_| inner.committed_revision);
         json!({"revision":revision,"events":inner.queue}).to_string()
     }
 
@@ -867,12 +1184,13 @@ impl EventBackend {
         drop(inner);
 
         let shared = Arc::clone(&self.inner);
+        let write_lock = Arc::clone(&self.write_lock);
         let background_task = platform_support::begin_background_task(&platform);
         thread::Builder::new()
             .name("GameAlgoEventFlush".to_string())
             .spawn(move || {
                 let _background_task = background_task;
-                run_flush(shared, job_id, generation);
+                run_flush(shared, write_lock, job_id, generation);
             })
             .map(|_| job_id as i64)
             .unwrap_or_else(|_| {
@@ -907,6 +1225,12 @@ impl EventBackend {
             .map_err(|_| "native_event_lock_poisoned".to_string())
     }
 
+    fn lock_write(&self) -> Result<std::sync::MutexGuard<'_, ()>, String> {
+        self.write_lock
+            .lock()
+            .map_err(|_| "native_event_lock_poisoned".to_string())
+    }
+
     fn record(&self, result: Result<(), String>) -> bool {
         match result {
             Ok(()) => {
@@ -925,12 +1249,18 @@ impl EventBackend {
     }
 }
 
-fn run_flush(shared: Arc<Mutex<Inner>>, job_id: u64, generation: u64) {
-    run_flush_with_post(shared, job_id, generation, post_batch);
+fn run_flush(
+    shared: Arc<Mutex<Inner>>,
+    write_lock: Arc<Mutex<()>>,
+    job_id: u64,
+    generation: u64,
+) {
+    run_flush_with_post(shared, write_lock, job_id, generation, post_batch);
 }
 
 fn run_flush_with_post(
     shared: Arc<Mutex<Inner>>,
+    write_lock: Arc<Mutex<()>>,
     job_id: u64,
     generation: u64,
     mut post: impl FnMut(&Config, &[Value], Duration) -> Result<usize, String>,
@@ -939,6 +1269,9 @@ fn run_flush_with_post(
     let mut accepted_ids: Vec<String> = Vec::new();
     loop {
         let (config, batch, deadline) = {
+            let Ok(_write_guard) = write_lock.lock() else {
+                return;
+            };
             let mut inner = match shared.lock() {
                 Ok(inner) => inner,
                 Err(_) => return,
@@ -1046,51 +1379,69 @@ fn run_flush_with_post(
             .filter_map(|event| event_id_of(event).map(str::to_owned))
             .collect();
         let batch_ids: HashSet<String> = batch_ids_in_order.iter().cloned().collect();
-        let mut inner = match shared.lock() {
-            Ok(inner) => inner,
-            Err(_) => return,
+        let Ok(_write_guard) = write_lock.lock() else {
+            return;
         };
-        if inner.generation != generation {
-            inner.active_event_ids.clear();
-            finish(
-                &mut inner,
-                job_id,
-                accepted_total,
-                accepted_ids,
-                false,
-                false,
-                "flush_generation_changed",
-            );
-            return;
+        let (candidate, session) = {
+            let mut inner = match shared.lock() {
+                Ok(inner) => inner,
+                Err(_) => return,
+            };
+            if inner.generation != generation {
+                inner.active_event_ids.clear();
+                finish(
+                    &mut inner,
+                    job_id,
+                    accepted_total,
+                    accepted_ids,
+                    false,
+                    false,
+                    "flush_generation_changed",
+                );
+                return;
+            }
+            let candidate: Vec<Value> = inner
+                .queue
+                .iter()
+                .filter(|event| {
+                    event_id_of(event)
+                        .map(|id| !batch_ids.contains(id))
+                        .unwrap_or(true)
+                })
+                .cloned()
+                .collect();
+            (candidate, inner.session.clone())
+        };
+        match persist_incremental(&config, &candidate, session.as_ref()) {
+            Ok(revision) => {
+                let mut inner = match shared.lock() {
+                    Ok(inner) => inner,
+                    Err(_) => return,
+                };
+                inner.queue = candidate;
+                inner.active_event_ids.clear();
+                inner.committed_revision = revision;
+                inner.last_persisted_session = session;
+                accepted_total += accepted;
+                accepted_ids.extend(batch_ids_in_order);
+            }
+            Err(error) => {
+                if let Ok(mut inner) = shared.lock() {
+                    inner.active_event_ids.clear();
+                    accepted_ids.extend(batch_ids_in_order);
+                    finish(
+                        &mut inner,
+                        job_id,
+                        accepted_total + accepted,
+                        accepted_ids,
+                        false,
+                        false,
+                        &format!("server_acked_local_commit_failed:{error}"),
+                    );
+                }
+                return;
+            }
         }
-        let candidate: Vec<Value> = inner
-            .queue
-            .iter()
-            .filter(|event| {
-                event_id_of(event)
-                    .map(|id| !batch_ids.contains(id))
-                    .unwrap_or(true)
-            })
-            .cloned()
-            .collect();
-        if let Err(error) = persist_incremental(&config, &candidate, inner.session.as_ref()) {
-            inner.active_event_ids.clear();
-            accepted_ids.extend(batch_ids_in_order);
-            finish(
-                &mut inner,
-                job_id,
-                accepted_total + accepted,
-                accepted_ids,
-                false,
-                false,
-                &format!("server_acked_local_commit_failed:{error}"),
-            );
-            return;
-        }
-        inner.queue = candidate;
-        inner.active_event_ids.clear();
-        accepted_total += accepted;
-        accepted_ids.extend(batch_ids_in_order);
     }
 }
 
@@ -1594,11 +1945,25 @@ fn load_state(path: &Path) -> Result<(Vec<Value>, Option<Session>), String> {
     load_journal_state(path).map(|(events, session, _, _)| (events, session))
 }
 
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+fn session_durable_eq(a: &Session, b: &Session) -> bool {
+    a.started_at_ms == b.started_at_ms
+        && a.last_seen_ms == b.last_seen_ms
+        && a.open == b.open
+        && a.has_end == b.has_end
+        && a.duration_ms == b.duration_ms
+        && a.page_entered_session_ms == b.page_entered_session_ms
+        && a.snapshot_seq == b.snapshot_seq
+        && a.session_seq == b.session_seq
+        && a.session_state == b.session_state
+        && a.event == b.event
+}
+
 fn persist_incremental(
     config: &Config,
     queue: &[Value],
     session: Option<&Session>,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     if config.path.exists() && !config.path.is_file() {
         return Err("native_event_path_invalid".into());
     }
@@ -1624,8 +1989,30 @@ fn persist_incremental(
         .collect();
     append_operation(config, &mut journal, put, remove, session)?;
     journal.committed = current;
+    let revision = journal.sequence;
     compact_if_needed(config, &mut journal, queue, session);
-    Ok(())
+    Ok(revision)
+}
+
+fn persist_session_only(
+    config: &Config,
+    session: Option<&Session>,
+    queue_snapshot: impl FnOnce() -> Vec<Value>,
+) -> Result<u64, String> {
+    if config.path.exists() && !config.path.is_file() {
+        return Err("native_event_path_invalid".into());
+    }
+    let mut journal = config
+        .journal
+        .lock()
+        .map_err(|_| "native_event_lock_poisoned")?;
+    append_operation(config, &mut journal, Vec::new(), Vec::new(), session)?;
+    let revision = journal.sequence;
+    if journal.operations >= 256 {
+        let snapshot = queue_snapshot();
+        compact_if_needed(config, &mut journal, &snapshot, session);
+    }
+    Ok(revision)
 }
 
 fn append_operation(
@@ -1635,28 +2022,29 @@ fn append_operation(
     remove: Vec<String>,
     session: Option<&Session>,
 ) -> Result<(), String> {
-    journal.sequence += 1;
+    let next_sequence = journal.sequence + 1;
     let operation = JournalOperation {
-        sequence: journal.sequence,
+        sequence: next_sequence,
         put,
         remove,
         session: session.cloned(),
     };
     let bytes = serde_json::to_vec(&operation).map_err(|_| "native_event_encoding_failed")?;
     commit_bytes(
-        &journal_directory(&config.path).join(format!("{:020}.json", journal.sequence)),
+        &journal_directory(&config.path).join(format!("{:020}.json", next_sequence)),
         &bytes,
     )?;
+    journal.sequence = next_sequence;
     journal.operations += 1;
     Ok(())
 }
 
 fn persist_new_event(
     config: &Config,
-    queue: &[Value],
     event: &Value,
     session: Option<&Session>,
-) -> Result<(), String> {
+    queue_snapshot: impl FnOnce() -> Vec<Value>,
+) -> Result<u64, String> {
     if config.path.exists() && !config.path.is_file() {
         return Err("native_event_path_invalid".into());
     }
@@ -1675,12 +2063,12 @@ fn persist_new_event(
         valid_event_id(event)?,
         event["contextId"].as_str().unwrap_or_default().to_owned(),
     );
+    let revision = journal.sequence;
     if journal.operations >= 256 {
-        let mut snapshot = queue.to_vec();
-        snapshot.push(event.clone());
+        let snapshot = queue_snapshot();
         compact_if_needed(config, &mut journal, &snapshot, session);
     }
-    Ok(())
+    Ok(revision)
 }
 
 fn compact_if_needed(
@@ -1719,7 +2107,49 @@ fn persist_state(path: &Path, queue: &[Value], session: Option<&Session>) -> Res
     Ok(())
 }
 
+#[cfg(test)]
+type CommitBytesHook = Arc<dyn Fn(&Path) + Send + Sync>;
+
+#[cfg(test)]
+static COMMIT_BYTES_HOOKS: Mutex<Option<HashMap<PathBuf, CommitBytesHook>>> = Mutex::new(None);
+
+#[cfg(test)]
+struct CommitHookGuard(PathBuf);
+
+#[cfg(test)]
+impl CommitHookGuard {
+    fn install(dir: PathBuf, hook: CommitBytesHook) -> Self {
+        let mut guard = COMMIT_BYTES_HOOKS.lock().unwrap();
+        guard.get_or_insert_with(HashMap::new).insert(dir.clone(), hook);
+        Self(dir)
+    }
+}
+
+#[cfg(test)]
+impl Drop for CommitHookGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = COMMIT_BYTES_HOOKS.lock() {
+            if let Some(map) = guard.as_mut() {
+                map.remove(&self.0);
+            }
+        }
+    }
+}
+
 fn commit_bytes(path: &Path, encoded: &[u8]) -> Result<(), String> {
+    #[cfg(test)]
+    {
+        let matched = COMMIT_BYTES_HOOKS.lock().ok().and_then(|guard| {
+            guard.as_ref().and_then(|map| {
+                map.iter()
+                    .find(|(dir, _)| path.starts_with(dir))
+                    .map(|(_, hook)| Arc::clone(hook))
+            })
+        });
+        if let Some(hook) = matched {
+            hook(path);
+        }
+    }
     let parent = path
         .parent()
         .ok_or_else(|| "native_event_path_invalid".to_string())?;
@@ -1957,7 +2387,13 @@ mod tests {
         post: impl FnMut(&Config, &[Value], Duration) -> Result<usize, String>,
     ) -> Value {
         let (job_id, generation) = reserve_test_flush(backend);
-        run_flush_with_post(Arc::clone(&backend.inner), job_id, generation, post);
+        run_flush_with_post(
+            Arc::clone(&backend.inner),
+            Arc::clone(&backend.write_lock),
+            job_id,
+            generation,
+            post,
+        );
         serde_json::from_str(&backend.result_json(i64::try_from(job_id).unwrap())).unwrap()
     }
 
@@ -2287,6 +2723,7 @@ mod tests {
         assert_eq!(backend.pending_count(), 1);
         run_flush_with_post(
             Arc::clone(&backend.inner),
+            Arc::clone(&backend.write_lock),
             job_id,
             generation,
             |_, batch, _| Ok(batch.len()),
@@ -2445,6 +2882,7 @@ mod tests {
         heartbeat(&backend, false, 2000, "unused");
         run_flush_with_post(
             Arc::clone(&backend.inner),
+            Arc::clone(&backend.write_lock),
             job_id,
             generation,
             |_, batch, _| {
@@ -3027,6 +3465,7 @@ mod tests {
         // Fail the background flush so the bound session_end stays queued.
         run_flush_with_post(
             Arc::clone(&backend.inner),
+            Arc::clone(&backend.write_lock),
             job_id,
             generation,
             |_, _, _| Err("timeout".to_string()),
@@ -3058,6 +3497,7 @@ mod tests {
         }
         run_flush_with_post(
             Arc::clone(&backend.inner),
+            Arc::clone(&backend.write_lock),
             resume_job,
             resume_gen,
             |_, batch, _| Ok(batch.len()),
@@ -3376,6 +3816,207 @@ mod tests {
         assert_eq!(ends[0]["payload"]["sessionSeq"], json!(4));
         assert_eq!(ends[1]["payload"]["snapshotSeq"], json!(2));
         assert_eq!(ends[1]["payload"]["sessionSeq"], json!(4));
+        assert!(backend.clear());
+    }
+
+    #[test]
+    fn sample_and_readers_never_block_on_slow_disk_persistence_and_preserve_ticks() {
+        use std::sync::mpsc;
+
+        let path = temporary_path("slow-io-nonblocking");
+        let backend = configured(&path);
+        assert!(backend.start_session(
+            &session_event("se-slow", "s-slow", "c-slow").to_string(),
+            10_000
+        ));
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let entered_tx = Mutex::new(Some(entered_tx));
+        let release_rx = Mutex::new(release_rx);
+        let _hook = CommitHookGuard::install(
+            journal_directory(&path),
+            Arc::new(move |_written_path: &Path| {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                    let _ = release_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5));
+                }
+            }),
+        );
+
+        let writer_backend = backend.clone();
+        let writer = thread::spawn(move || {
+            assert!(writer_backend.lifecycle(
+                true,
+                11_000,
+                "2026-12-23T04:00:11.000Z",
+                "2026-12-23T12:00:11.000+08:00",
+                "unused"
+            ));
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("writer should reach commit_bytes");
+
+        // While writer is blocked inside commit_bytes (simulating slow eMMC sync_all),
+        // sampling and readers MUST return immediately without blocking on disk I/O.
+        let started = Instant::now();
+        backend.sample_duration_at(
+            true,
+            12_000,
+            "2026-12-23T04:00:12.000Z",
+            "2026-12-23T12:00:12.000+08:00",
+        );
+        backend.sample_duration_at(
+            true,
+            13_000,
+            "2026-12-23T04:00:13.000Z",
+            "2026-12-23T12:00:13.000+08:00",
+        );
+        assert_eq!(backend.pending_count(), 0);
+        assert_eq!(backend.duration_ms(), 2_000);
+        assert_eq!(backend.foreground_time_ms(), 2_000);
+        assert!(!backend.snapshot_state_json().is_empty());
+        assert_eq!(backend.snapshot_json(), "[]");
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "readers/samplers must not block on disk I/O, took {:?}",
+            started.elapsed()
+        );
+
+        let _ = release_tx.send(());
+        writer.join().unwrap();
+        drop(_hook);
+
+        // Committing the slower checkpoint must NOT clobber the newer ticks sampled
+        // while disk I/O was in flight.
+        assert_eq!(backend.duration_ms(), 2_000);
+        assert_eq!(backend.foreground_time_ms(), 2_000);
+        {
+            let inner = backend.lock().unwrap();
+            let session = inner.session.as_ref().unwrap();
+            assert_eq!(session.last_seen_ms, 13_000);
+            assert_eq!(session.event["timestamp"], json!("2026-12-23T04:00:13.000Z"));
+        }
+        assert!(backend.clear());
+    }
+
+    #[test]
+    fn duplicate_background_and_unchanged_foreground_checkpoint_skip_redundant_disk_writes() {
+        let path = temporary_path("skip-redundant-checkpoint");
+        let backend = configured(&path);
+        assert!(backend.start_session(
+            &session_event("se-dup", "s-dup", "c-dup").to_string(),
+            10_000
+        ));
+
+        heartbeat(&backend, true, 11_000, "unused");
+        let rev_after_first = serde_json::from_str::<Value>(&backend.snapshot_state_json()).unwrap()
+            ["revision"]
+            .as_u64()
+            .unwrap();
+        let bytes_after_first = durable_bytes(&path);
+
+        // Identical foreground checkpoint with no new elapsed time/state skips disk write.
+        heartbeat(&backend, true, 11_000, "unused");
+        let rev_after_repeat = serde_json::from_str::<Value>(&backend.snapshot_state_json())
+            .unwrap()["revision"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(rev_after_repeat, rev_after_first);
+        assert_eq!(durable_bytes(&path), bytes_after_first);
+
+        // Background transition writes once; duplicate background skips extra disk writes.
+        let (job_id, generation) = reserve_test_flush(&backend);
+        heartbeat(&backend, false, 12_000, "unused");
+        let rev_after_bg = serde_json::from_str::<Value>(&backend.snapshot_state_json()).unwrap()
+            ["revision"]
+            .as_u64()
+            .unwrap();
+        let bytes_after_bg = durable_bytes(&path);
+        assert!(rev_after_bg > rev_after_first);
+
+        heartbeat(&backend, false, 15_000, "unused");
+        let rev_after_bg_dup = serde_json::from_str::<Value>(&backend.snapshot_state_json())
+            .unwrap()["revision"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(rev_after_bg_dup, rev_after_bg);
+        assert_eq!(durable_bytes(&path), bytes_after_bg);
+        assert_eq!(backend.pending_count(), 1);
+
+        run_flush_with_post(
+            Arc::clone(&backend.inner),
+            Arc::clone(&backend.write_lock),
+            job_id,
+            generation,
+            |_, batch, _| Ok(batch.len()),
+        );
+        assert!(backend.clear());
+    }
+
+    #[test]
+    fn slow_flush_ack_persistence_does_not_block_duration_sampling() {
+        use std::sync::mpsc;
+
+        let path = temporary_path("slow-flush-ack");
+        let backend = configured(&path);
+        assert!(backend.start_session(
+            &session_event("se-flush", "s-flush", "c-flush").to_string(),
+            10_000
+        ));
+        assert!(backend.enqueue(&event("ev-1", "s-flush", "c-flush").to_string()));
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let entered_tx = Mutex::new(Some(entered_tx));
+        let release_rx = Mutex::new(release_rx);
+        let _hook = CommitHookGuard::install(
+            journal_directory(&path),
+            Arc::new(move |_written_path: &Path| {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                    let _ = release_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5));
+                }
+            }),
+        );
+
+        let (job_id, generation) = reserve_test_flush(&backend);
+        let flush_inner = Arc::clone(&backend.inner);
+        let flush_write_lock = Arc::clone(&backend.write_lock);
+        let flusher = thread::spawn(move || {
+            run_flush_with_post(flush_inner, flush_write_lock, job_id, generation, |_, b, _| {
+                Ok(b.len())
+            });
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("flusher should reach ACK commit_bytes");
+
+        let started = Instant::now();
+        backend.sample_duration_at(
+            true,
+            11_000,
+            "2026-12-23T04:00:11.000Z",
+            "2026-12-23T12:00:11.000+08:00",
+        );
+        assert_eq!(backend.duration_ms(), 1_000);
+        assert!(started.elapsed() < Duration::from_millis(200));
+
+        let _ = release_tx.send(());
+        flusher.join().unwrap();
+        drop(_hook);
+
+        assert_eq!(backend.pending_count(), 0);
+        assert_eq!(backend.duration_ms(), 1_000);
         assert!(backend.clear());
     }
 }

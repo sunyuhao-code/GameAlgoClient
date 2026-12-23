@@ -17,7 +17,6 @@ import android.os.PowerManager;
 import android.os.SystemClock;
 import java.io.File;
 import java.lang.ref.WeakReference;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Application-owned monitor; a full-screen ad Activity is part of this process. */
@@ -25,26 +24,21 @@ public final class GameAlgoAndroidLifecycle implements Application.ActivityLifec
     private static GameAlgoAndroidLifecycle instance;
     private final Application application;
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final CopyOnWriteArrayList<WeakReference<GameAlgoEventTracker>> trackers = new CopyOnWriteArrayList<>();
     private final PowerManager power;
     private final GameAlgoProcessVisibility visibility;
+    private final GameAlgoLifecycleDispatcher dispatcher;
     private final ActivityManager.RunningAppProcessInfo process = new ActivityManager.RunningAppProcessInfo();
     private long lastCheckpoint = System.currentTimeMillis();
     private final Runnable heartbeat = new Runnable() {
         @Override public void run() {
             long now = System.currentTimeMillis();
             boolean visible = visibility.isForeground();
-            boolean foreground = visible && currentForeground();
-            for (WeakReference<GameAlgoEventTracker> reference : trackers) {
-                GameAlgoEventTracker tracker = reference.get();
-                if (tracker == null) trackers.remove(reference);
-                else tracker.sampleSessionDuration(foreground, now);
-            }
+            dispatcher.dispatchHeartbeatSample(visible, now);
             if (now - lastCheckpoint >= 10_000L) {
                 lastCheckpoint = now;
-                if (visible) checkpoint(now);
+                if (visible) dispatcher.dispatchCheckpoint(now);
             }
-            if (!trackers.isEmpty()) main.postDelayed(this, 1000L);
+            if (dispatcher.hasTrackers()) main.postDelayed(this, 1000L);
         }
     };
 
@@ -61,23 +55,25 @@ public final class GameAlgoAndroidLifecycle implements Application.ActivityLifec
         AtomicBoolean detached = new AtomicBoolean();
         Runnable attach = () -> {
             if (detached.get()) return;
-            tracker.enableLifecycle(monitor.visibility.isForeground() || monitor.currentForeground());
-            monitor.trackers.add(reference);
+            monitor.dispatcher.attach(tracker, reference, monitor.visibility.isForeground(), detached);
             monitor.main.removeCallbacks(monitor.heartbeat);
             monitor.main.postDelayed(monitor.heartbeat, 1000L);
         };
         if (Looper.myLooper() == Looper.getMainLooper()) attach.run();
         else monitor.main.post(attach);
-        return () -> { detached.set(true); monitor.trackers.remove(reference); };
+        return () -> monitor.dispatcher.detach(reference, detached);
     }
     private GameAlgoAndroidLifecycle(Application application) {
         this.application = application;
         power = (PowerManager) application.getSystemService(Context.POWER_SERVICE);
+        dispatcher = new GameAlgoLifecycleDispatcher(this::currentForeground);
         visibility = new GameAlgoProcessVisibility(new GameAlgoProcessVisibility.Scheduler() {
             public void later(Runnable task, long delay) { main.postDelayed(task, delay); }
             public void cancel(Runnable task) { main.removeCallbacks(task); }
         }, foreground -> {
-            report(foreground);
+            long now = System.currentTimeMillis();
+            lastCheckpoint = now;
+            dispatcher.dispatchTransition(foreground, now, SystemClock.elapsedRealtime());
         });
         if (!interactive()) visibility.screenOff();
         application.registerActivityLifecycleCallbacks(this);
@@ -99,29 +95,8 @@ public final class GameAlgoAndroidLifecycle implements Application.ActivityLifec
                 || process.importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE);
     }
     private boolean interactive() { return power == null || power.isInteractive(); }
-    private void report(boolean foreground) {
-        long now = System.currentTimeMillis();
-        long monotonicNow = SystemClock.elapsedRealtime();
-        for (WeakReference<GameAlgoEventTracker> reference : trackers) {
-            GameAlgoEventTracker tracker = reference.get();
-            if (tracker == null) trackers.remove(reference);
-            else tracker.observeLifecycle(foreground, now, monotonicNow);
-        }
-    }
-    private void checkpoint(long now) {
-        for (WeakReference<GameAlgoEventTracker> reference : trackers) {
-            GameAlgoEventTracker tracker = reference.get();
-            if (tracker == null) trackers.remove(reference);
-            else tracker.checkpointLifecycle(now);
-        }
-    }
     private void sampleNow(boolean foreground) {
-        long now = System.currentTimeMillis();
-        for (WeakReference<GameAlgoEventTracker> reference : trackers) {
-            GameAlgoEventTracker tracker = reference.get();
-            if (tracker == null) trackers.remove(reference);
-            else tracker.sampleSessionDuration(foreground, now);
-        }
+        dispatcher.dispatchImmediateSample(foreground, System.currentTimeMillis());
     }
     @Override public void onActivityStarted(Activity activity) { visibility.started(activity); }
     @Override public void onActivityResumed(Activity activity) { visibility.resumed(activity, interactive()); }

@@ -28,6 +28,9 @@ final class GameAlgoLifecycleTest {
         backgroundSkipsRedundantSyncWrite();
         anonymousToExplicitUserOfflineRecoveryAcrossRestart();
         performanceTruncationPreservesCoreFieldsAndOccurredAt();
+        androidLifecycleDispatcherNeverBlocksCallerThreadAndPreservesOrder();
+        androidLifecycleDispatcherCoalescesCheckpointsAndSkipsStaleAfterBackground();
+        unchangedForegroundCheckpointSkipsRedundantJournalWrite();
     }
     private static void incrementalStorageKeepsOnlyChangedEventsAndRecoversCompaction() throws Exception {
         java.io.File directory = java.nio.file.Files.createTempDirectory("gamealgo-incremental-test").toFile();
@@ -531,6 +534,182 @@ final class GameAlgoLifecycleTest {
         java.io.File[] children = file.listFiles();
         if (children != null) for (java.io.File child : children) deleteTree(child);
         file.delete();
+    }
+
+    private static void androidLifecycleDispatcherNeverBlocksCallerThreadAndPreservesOrder() throws Exception {
+        long callerThreadId = Thread.currentThread().getId();
+        java.util.concurrent.CountDownLatch writeEntered = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch releaseWrite = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicBoolean sawCallerThreadIo = new java.util.concurrent.atomic.AtomicBoolean(false);
+        java.util.concurrent.atomic.AtomicInteger writes = new java.util.concurrent.atomic.AtomicInteger(0);
+        Map<String, String> values = new ConcurrentHashMap<>();
+
+        GameAlgoCacheStorage blockingStorage = new GameAlgoCacheStorage() {
+            @Override public String getItem(String key) {
+                if (Thread.currentThread().getId() == callerThreadId) sawCallerThreadIo.set(true);
+                return values.get(key);
+            }
+            @Override public void setItem(String key, String value) {
+                if (Thread.currentThread().getId() == callerThreadId) sawCallerThreadIo.set(true);
+                if (writes.incrementAndGet() == 1) {
+                    writeEntered.countDown();
+                    try {
+                        releaseWrite.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                values.put(key, value);
+            }
+            @Override public void removeItem(String key) {
+                if (Thread.currentThread().getId() == callerThreadId) sawCallerThreadIo.set(true);
+                values.remove(key);
+            }
+        };
+
+        List<GameAlgoEvent> uploaded = new CopyOnWriteArrayList<>();
+        java.util.concurrent.atomic.AtomicBoolean sawDurableBeforeUpload = new java.util.concurrent.atomic.AtomicBoolean(false);
+        GameAlgoHttpClient http = req -> {
+            try {
+                Map<String, Object> parsed = GameAlgoJson.asObject(
+                        GameAlgoJson.parse(new String(req.getBody(), java.nio.charset.StandardCharsets.UTF_8)), "batch");
+                String journal = values.get("queue:lifecycle");
+                List<?> rows = (List<?>) parsed.get("events");
+                for (Object row : rows) {
+                    GameAlgoEvent event = GameAlgoEvent.fromJson(GameAlgoJson.asObject(row, "event"));
+                    if (journal != null && journal.contains(event.getEventId())) {
+                        sawDurableBeforeUpload.set(true);
+                    }
+                    uploaded.add(event);
+                }
+                return new GameAlgoHttpResponse(200, Collections.emptyMap(),
+                        ("{\"ok\":true,\"accepted\":" + rows.size() + "}").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            } catch (GameAlgoException error) {
+                throw new IOException(error);
+            }
+        };
+
+        GameAlgoClient client = new GameAlgoClient("ga_live_local_dispatcher", "https://local.test", "test", null, 1, "android",
+                http, (script, input) -> null, null, null, null, false);
+        GameAlgoEventTracker tracker = new GameAlgoEventTracker(client, 100, 1000, 0, blockingStorage, "queue");
+        try {
+            tracker.identify("user", "s-async");
+            tracker.setContextId("ctx-async");
+            sawCallerThreadIo.set(false);
+
+            GameAlgoLifecycleDispatcher dispatcher = new GameAlgoLifecycleDispatcher(() -> true);
+            java.lang.ref.WeakReference<GameAlgoEventTracker> ref = new java.lang.ref.WeakReference<>(tracker);
+            java.util.concurrent.atomic.AtomicBoolean detached = new java.util.concurrent.atomic.AtomicBoolean(false);
+
+            long startedNanos = System.nanoTime();
+            dispatcher.attach(tracker, ref, true, detached);
+            check(writeEntered.await(5, java.util.concurrent.TimeUnit.SECONDS), "attach should start disk persistence on background thread");
+
+            // While the worker is blocked inside storage.setItem, caller-thread lifecycle
+            // dispatches MUST return immediately without blocking on I/O or tracker locks.
+            long dispatchStart = System.nanoTime();
+            dispatcher.dispatchHeartbeatSample(true, 11_000L);
+            dispatcher.dispatchCheckpoint(20_000L);
+            dispatcher.dispatchImmediateSample(true, 21_000L);
+            dispatcher.dispatchTransition(false, 22_000L, 22_000L);
+            long dispatchElapsedMs = (System.nanoTime() - dispatchStart) / 1_000_000L;
+            check(dispatchElapsedMs < 200L, "main-thread lifecycle dispatches must not block on slow disk I/O, took " + dispatchElapsedMs + "ms");
+
+            releaseWrite.countDown();
+            long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+            while (System.nanoTime() < deadline) {
+                boolean hasBg = false;
+                for (GameAlgoEvent event : uploaded) {
+                    if ("session_end".equals(event.getEventType()) && "background".equals(event.getPayload().get("reason"))) {
+                        hasBg = true;
+                        break;
+                    }
+                }
+                if (hasBg) break;
+                Thread.sleep(5);
+            }
+            check(uploaded.stream().anyMatch(e -> "session_end".equals(e.getEventType()) && "background".equals(e.getPayload().get("reason"))),
+                    "background session_end must persist durably and flush in FIFO order after attach");
+            check(sawDurableBeforeUpload.get(), "background session_end must be durable before upload");
+            check(!sawCallerThreadIo.get(), "lifecycle dispatcher must never perform storage I/O on caller thread");
+            long totalMs = (System.nanoTime() - startedNanos) / 1_000_000L;
+            check(totalMs < 5_000L, "async lifecycle flow completed cleanly");
+        } finally {
+            tracker.close();
+            client.tracker().close();
+        }
+    }
+
+    private static void androidLifecycleDispatcherCoalescesCheckpointsAndSkipsStaleAfterBackground() throws Exception {
+        List<Runnable> queued = new ArrayList<>();
+        GameAlgoLifecycleDispatcher dispatcher = new GameAlgoLifecycleDispatcher(queued::add, () -> true);
+        final int[] writes = { 0 };
+        GameAlgoJournalStorage countingStorage = new GameAlgoJournalStorage() {
+            final Map<String, String> values = new LinkedHashMap<>();
+            final List<String> ops = new ArrayList<>();
+            public String getItem(String key) { return values.get(key); }
+            public void setItem(String key, String value) { writes[0]++; values.put(key, value); }
+            public void removeItem(String key) { values.remove(key); ops.clear(); }
+            public List<String> readJournalRecords(String key) { return new ArrayList<>(ops); }
+            public void appendJournalRecord(String key, long sequence, String value) { writes[0]++; ops.add(value); }
+            public void compactJournal(String key, String value) { writes[0]++; values.put(key, value); ops.clear(); }
+        };
+        GameAlgoClient client = new GameAlgoClient("ga_live_local_coalesce", "https://local.test", "test", null, 1, "android",
+                req -> new GameAlgoHttpResponse(200, Collections.emptyMap(), "{\"ok\":true,\"accepted\":1}".getBytes(java.nio.charset.StandardCharsets.UTF_8)),
+                (script, input) -> null, null, null, null, false);
+        GameAlgoEventTracker tracker = new GameAlgoEventTracker(client, 100, 1000, 0, countingStorage, "queue");
+        try {
+            tracker.identify("user", "s-coalesce");
+            tracker.setContextId("ctx-coalesce");
+            java.lang.ref.WeakReference<GameAlgoEventTracker> ref = new java.lang.ref.WeakReference<>(tracker);
+            java.util.concurrent.atomic.AtomicBoolean detached = new java.util.concurrent.atomic.AtomicBoolean(false);
+            dispatcher.attach(tracker, ref, true, detached);
+            while (!queued.isEmpty()) queued.remove(0).run();
+
+            int afterAttach = writes[0];
+            // Burst 4 foreground checkpoints before the worker drains: must coalesce to 1 write.
+            dispatcher.dispatchCheckpoint(10_000L);
+            dispatcher.dispatchCheckpoint(20_000L);
+            dispatcher.dispatchCheckpoint(30_000L);
+            dispatcher.dispatchCheckpoint(40_000L);
+            check(queued.size() == 1, "queued checkpoints should coalesce into a single worker task");
+            while (!queued.isEmpty()) queued.remove(0).run();
+            check(writes[0] - afterAttach == 1, "coalesced foreground checkpoints should perform 1 write, got " + (writes[0] - afterAttach));
+
+            // Queue a foreground checkpoint, then transition to background before draining.
+            int beforeBg = writes[0];
+            dispatcher.dispatchCheckpoint(50_000L);
+            dispatcher.dispatchTransition(false, 51_000L, 51_000L);
+            while (!queued.isEmpty()) queued.remove(0).run();
+            check(writes[0] - beforeBg == 1, "stale pre-background checkpoint must be dropped, leaving 1 background write");
+        } finally {
+            tracker.close();
+            client.tracker().close();
+        }
+    }
+
+    private static void unchangedForegroundCheckpointSkipsRedundantJournalWrite() throws Exception {
+        final int[] writes = { 0 };
+        GameAlgoJournalStorage countingStorage = new GameAlgoJournalStorage() {
+            final Map<String, String> values = new LinkedHashMap<>();
+            final List<String> ops = new ArrayList<>();
+            public String getItem(String key) { return values.get(key); }
+            public void setItem(String key, String value) { writes[0]++; values.put(key, value); }
+            public void removeItem(String key) { values.remove(key); ops.clear(); }
+            public List<String> readJournalRecords(String key) { return new ArrayList<>(ops); }
+            public void appendJournalRecord(String key, long sequence, String value) { writes[0]++; ops.add(value); }
+            public void compactJournal(String key, String value) { writes[0]++; values.put(key, value); ops.clear(); }
+        };
+        GameAlgoLifecycleJournal journal = new GameAlgoLifecycleJournal(countingStorage, "journal", true, 1000);
+        journal.activate(template("s-noop", "ctx-noop", 1_000L), 1_000L, false, Collections.emptyList());
+        journal.checkpoint(11_000L);
+        int afterFirst = writes[0];
+        // Calling checkpoint again at the exact same timestamp with no state/duration change skips disk write.
+        journal.checkpoint(11_000L);
+        check(writes[0] == afterFirst, "unchanged foreground checkpoint should skip redundant journal write");
+        // Advancing time persists normally.
+        journal.checkpoint(21_000L);
+        check(writes[0] == afterFirst + 1, "advancing checkpoint timestamp must still persist");
     }
 
     private static final class Memory implements GameAlgoCacheStorage {
