@@ -16,40 +16,25 @@ import android.os.Looper;
 import android.os.PowerManager;
 import android.util.Log;
 
-import java.text.SimpleDateFormat;
-import java.util.Date;
-import java.util.Locale;
-import java.util.TimeZone;
-import java.util.UUID;
-
 /** Sends lifecycle changes straight to Rust, even while Godot has no frames. */
 public final class GameAlgoLifecycle implements Application.ActivityLifecycleCallbacks, ComponentCallbacks2 {
     private static GameAlgoLifecycle instance;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ProcessVisibility visibility;
     private final PowerManager powerManager;
-    private boolean nativeReady;
+    private final LifecycleDispatcher dispatcher;
+    private volatile boolean nativeReady;
     private final ActivityManager.RunningAppProcessInfo process = new ActivityManager.RunningAppProcessInfo();
     private long lastCheckpoint = System.currentTimeMillis();
-    private final Runnable retry = new Runnable() {
-        @Override public void run() { update(visibility.isForeground()); }
-    };
     private final Runnable heartbeat = new Runnable() {
         @Override public void run() {
             if (!nativeReady) return;
             long now = System.currentTimeMillis();
             boolean visible = visibility.isForeground();
-            boolean foreground = visible && currentForeground();
-            try {
-                nativeSample(foreground, now, timestamp(now, true), timestamp(now, false));
-            } catch (LinkageError error) {
-                nativeReady = false;
-                Log.e("GameAlgoSDK", "Duration bridge and GDExtension versions do not match", error);
-                return;
-            }
+            dispatcher.dispatchSample(visible, now);
             if (now - lastCheckpoint >= 10_000L) {
                 lastCheckpoint = now;
-                if (visible) update(true);
+                if (visible) dispatcher.dispatchCheckpoint(now);
             }
             main.postDelayed(this, 1000L);
         }
@@ -57,12 +42,42 @@ public final class GameAlgoLifecycle implements Application.ActivityLifecycleCal
 
     private GameAlgoLifecycle(Application application) {
         powerManager = (PowerManager) application.getSystemService(Context.POWER_SERVICE);
+        dispatcher = new LifecycleDispatcher(
+                new LifecycleDispatcher.NativeBridge() {
+                    @Override
+                    public void nativeSample(boolean foreground, long nowMs, String timestamp, String local) {
+                        GameAlgoLifecycle.nativeSample(foreground, nowMs, timestamp, local);
+                    }
+
+                    @Override
+                    public boolean nativeUpdate(
+                            boolean foreground,
+                            long nowMs,
+                            String timestamp,
+                            String createdLocalAt,
+                            String nextEventId) {
+                        return GameAlgoLifecycle.nativeUpdate(
+                                foreground, nowMs, timestamp, createdLocalAt, nextEventId);
+                    }
+                },
+                this::currentForeground,
+                System::currentTimeMillis,
+                (message, error) -> {
+                    if (error == null) Log.e("GameAlgoSDK", message);
+                    else Log.e("GameAlgoSDK", message, error);
+                },
+                () -> {
+                    nativeReady = false;
+                    main.post(() -> main.removeCallbacks(heartbeat));
+                });
         visibility = new ProcessVisibility(new ProcessVisibility.Scheduler() {
             public void postDelayed(Runnable task, long delayMs) { main.postDelayed(task, delayMs); }
             public void cancel(Runnable task) { main.removeCallbacks(task); }
         }, foreground -> {
             if (!nativeReady) return;
-            update(foreground);
+            long now = System.currentTimeMillis();
+            lastCheckpoint = now;
+            dispatcher.dispatchTransition(foreground, now);
         });
         if (!isInteractive()) visibility.screenOff();
         application.registerActivityLifecycleCallbacks(this);
@@ -109,36 +124,14 @@ public final class GameAlgoLifecycle implements Application.ActivityLifecycleCal
         initialize(activity.getApplication());
         instance.main.post(() -> {
             instance.nativeReady = true;
+            instance.dispatcher.reset();
             instance.main.removeCallbacks(instance.heartbeat);
-            instance.update(instance.visibility.isForeground());
+            long now = System.currentTimeMillis();
+            instance.lastCheckpoint = now;
+            instance.dispatcher.dispatchTransition(instance.visibility.isForeground(), now);
             instance.main.postDelayed(instance.heartbeat, 1000L);
         });
         return true;
-    }
-
-    private void update(boolean foreground) {
-        main.removeCallbacks(retry);
-        long now = System.currentTimeMillis();
-        SimpleDateFormat utc = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US);
-        utc.setTimeZone(TimeZone.getTimeZone("UTC"));
-        SimpleDateFormat local = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSXXX", Locale.US);
-        Date date = new Date(now);
-        try {
-            if (!nativeUpdate(foreground, now, utc.format(date), local.format(date), UUID.randomUUID().toString())) {
-                Log.e("GameAlgoSDK", "Lifecycle persistence failed; will retry");
-                main.postDelayed(retry, 100L);
-            }
-        } catch (LinkageError error) {
-            nativeReady = false;
-            main.removeCallbacks(heartbeat);
-            Log.e("GameAlgoSDK", "Lifecycle bridge and GDExtension versions do not match", error);
-        }
-    }
-
-    private static String timestamp(long now, boolean utc) {
-        SimpleDateFormat formatter = new SimpleDateFormat(utc ? "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'" : "yyyy-MM-dd'T'HH:mm:ss.SSSXXX", Locale.US);
-        if (utc) formatter.setTimeZone(TimeZone.getTimeZone("UTC"));
-        return formatter.format(new Date(now));
     }
 
     private static native void nativeSample(boolean foreground, long nowMs, String timestamp, String local);

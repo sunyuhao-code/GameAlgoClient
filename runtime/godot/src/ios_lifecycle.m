@@ -1,35 +1,51 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
+#import <stdatomic.h>
 
 extern int32_t gamealgo_godot_lifecycle_update(int32_t foreground, int64_t now_ms,
     const char *timestamp, const char *local, const char *next_event_id);
 
 extern void gamealgo_godot_duration_sample(int32_t foreground, int64_t now_ms, const char *timestamp, const char *local);
 
-static NSString *GameAlgoTimestamp(NSDate *date, BOOL local) {
+static NSDateFormatter *GameAlgoCreateFormatter(BOOL local) {
     NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
     formatter.locale = [[NSLocale alloc] initWithLocaleIdentifier:@"en_US_POSIX"];
     formatter.calendar = [[NSCalendar alloc] initWithCalendarIdentifier:NSCalendarIdentifierGregorian];
     formatter.timeZone = local ? NSTimeZone.localTimeZone : [NSTimeZone timeZoneForSecondsFromGMT:0];
     formatter.dateFormat = local ? @"yyyy-MM-dd'T'HH:mm:ss.SSSxxx" : @"yyyy-MM-dd'T'HH:mm:ss.SSS'Z'";
-    return [formatter stringFromDate:date];
+    return formatter;
 }
 
 @interface GameAlgoGodotLifecycle : NSObject
-@property(nonatomic) BOOL foreground;
+@property(atomic) BOOL foreground;
 @property(nonatomic, strong) NSTimer *heartbeat;
-@property(nonatomic, strong) NSTimer *retry;
 @property(nonatomic) NSTimeInterval lastCheckpoint;
-- (void)report;
+@property(nonatomic, strong) dispatch_queue_t ioQueue;
+@property(nonatomic, strong) NSDateFormatter *utcFormatter;
+@property(nonatomic, strong) NSDateFormatter *localFormatter;
+@property(nonatomic) NSInteger retryFailures;
+@property(nonatomic) uint64_t retryGeneration;
+- (void)reportSync;
 - (void)stop;
 @end
 
-@implementation GameAlgoGodotLifecycle
+@implementation GameAlgoGodotLifecycle {
+    atomic_bool _stopped;
+    atomic_bool _samplePending;
+    atomic_bool _checkpointPending;
+}
+
 - (instancetype)init {
     self = [super init];
     if (self) {
         _foreground = UIApplication.sharedApplication.applicationState != UIApplicationStateBackground;
         _lastCheckpoint = NSDate.date.timeIntervalSince1970;
+        _ioQueue = dispatch_queue_create("com.gamealgo.godot.lifecycle", DISPATCH_QUEUE_SERIAL);
+        _utcFormatter = GameAlgoCreateFormatter(NO);
+        _localFormatter = GameAlgoCreateFormatter(YES);
+        atomic_init(&_stopped, false);
+        atomic_init(&_samplePending, false);
+        atomic_init(&_checkpointPending, false);
         NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
         [center addObserver:self selector:@selector(background:) name:UIApplicationDidEnterBackgroundNotification object:nil];
         [center addObserver:self selector:@selector(foreground:) name:UIApplicationWillEnterForegroundNotification object:nil];
@@ -44,16 +60,17 @@ static NSString *GameAlgoTimestamp(NSDate *date, BOOL local) {
         _heartbeat = [NSTimer timerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *timer) {
             (void)timer;
             GameAlgoGodotLifecycle *observer = weakSelf;
-            if (!observer) return;
+            if (!observer || atomic_load(&observer->_stopped)) return;
             NSDate *date = NSDate.date;
             NSTimeInterval now = date.timeIntervalSince1970;
             BOOL foreground = UIApplication.sharedApplication.applicationState != UIApplicationStateBackground;
-            gamealgo_godot_duration_sample(foreground ? 1 : 0, (int64_t)(now * 1000.0),
-                GameAlgoTimestamp(date, NO).UTF8String, GameAlgoTimestamp(date, YES).UTF8String);
+            [observer dispatchSample:foreground date:date];
             if (now - observer.lastCheckpoint >= 10.0) {
                 observer.lastCheckpoint = now;
                 observer.foreground = foreground;
-                [observer report];
+                if (foreground) {
+                    [observer dispatchCheckpoint:date];
+                }
             }
         }];
         [NSRunLoop.mainRunLoop addTimer:_heartbeat forMode:NSRunLoopCommonModes];
@@ -61,16 +78,64 @@ static NSString *GameAlgoTimestamp(NSDate *date, BOOL local) {
     return self;
 }
 
+- (NSString *)formatUtcOnQueue:(NSDate *)date {
+    return [self.utcFormatter stringFromDate:date];
+}
+
+- (NSString *)formatLocalOnQueue:(NSDate *)date {
+    self.localFormatter.timeZone = NSTimeZone.localTimeZone;
+    return [self.localFormatter stringFromDate:date];
+}
+
+- (void)dispatchSample:(BOOL)foreground date:(NSDate *)date {
+    bool expected = false;
+    if (!atomic_compare_exchange_strong(&_samplePending, &expected, true)) {
+        return;
+    }
+    __weak GameAlgoGodotLifecycle *weakSelf = self;
+    dispatch_async(self.ioQueue, ^{
+        GameAlgoGodotLifecycle *observer = weakSelf;
+        if (!observer) return;
+        atomic_store(&observer->_samplePending, false);
+        if (atomic_load(&observer->_stopped)) return;
+        NSString *utc = [observer formatUtcOnQueue:date];
+        NSString *local = [observer formatLocalOnQueue:date];
+        gamealgo_godot_duration_sample(foreground ? 1 : 0, (int64_t)(date.timeIntervalSince1970 * 1000.0),
+            utc.UTF8String, local.UTF8String);
+    });
+}
+
+- (void)dispatchCheckpoint:(NSDate *)date {
+    bool expected = false;
+    if (!atomic_compare_exchange_strong(&_checkpointPending, &expected, true)) {
+        return;
+    }
+    __weak GameAlgoGodotLifecycle *weakSelf = self;
+    dispatch_async(self.ioQueue, ^{
+        GameAlgoGodotLifecycle *observer = weakSelf;
+        if (!observer) return;
+        atomic_store(&observer->_checkpointPending, false);
+        if (atomic_load(&observer->_stopped) || !observer.foreground) return;
+        observer.retryGeneration += 1;
+        uint64_t gen = observer.retryGeneration;
+        [observer executeUpdateOnQueue:YES date:date generation:gen];
+    });
+}
+
 - (void)foreground:(NSNotification *)notification {
+    (void)notification;
     self.foreground = YES;
-    [self report];
+    self.lastCheckpoint = NSDate.date.timeIntervalSince1970;
+    [self reportSync];
 }
 
 - (void)background:(NSNotification *)notification {
+    (void)notification;
     self.foreground = NO;
-    // Synchronous queue+marker commit, followed by the existing native flush
-    // with its bounded iOS background execution task. No Godot frame required.
-    [self report];
+    // Synchronous queue+marker commit on the serial I/O queue before iOS
+    // suspends or terminates the process, followed by the native flush with
+    // its bounded iOS background execution task. No Godot frame required.
+    [self reportSync];
 }
 
 - (void)sceneBackground:(NSNotification *)notification API_AVAILABLE(ios(13.0)) {
@@ -83,31 +148,50 @@ static NSString *GameAlgoTimestamp(NSDate *date, BOOL local) {
     [self background:notification];
 }
 
-- (void)report {
-    [self.retry invalidate];
-    self.retry = nil;
+- (void)reportSync {
+    BOOL foreground = self.foreground;
     NSDate *now = NSDate.date;
-    NSString *utc = GameAlgoTimestamp(now, NO);
-    NSString *local = GameAlgoTimestamp(now, YES);
+    dispatch_sync(self.ioQueue, ^{
+        if (atomic_load(&self->_stopped)) return;
+        self.retryGeneration += 1;
+        self.retryFailures = 0;
+        uint64_t gen = self.retryGeneration;
+        [self executeUpdateOnQueue:foreground date:now generation:gen];
+    });
+}
+
+- (void)executeUpdateOnQueue:(BOOL)foreground date:(NSDate *)date generation:(uint64_t)generation {
+    if (atomic_load(&_stopped) || self.retryGeneration != generation) return;
+    NSString *utc = [self formatUtcOnQueue:date];
+    NSString *local = [self formatLocalOnQueue:date];
     NSString *eventId = NSUUID.UUID.UUIDString.lowercaseString;
-    int32_t accepted = gamealgo_godot_lifecycle_update(self.foreground ? 1 : 0,
-        (int64_t)(now.timeIntervalSince1970 * 1000.0), utc.UTF8String, local.UTF8String, eventId.UTF8String);
-    if (!accepted) {
-        __weak GameAlgoGodotLifecycle *weakSelf = self;
-        self.retry = [NSTimer timerWithTimeInterval:0.1 repeats:NO block:^(NSTimer *timer) {
-            (void)timer;
-            [weakSelf report];
-        }];
-        [NSRunLoop.mainRunLoop addTimer:self.retry forMode:NSRunLoopCommonModes];
+    int32_t accepted = gamealgo_godot_lifecycle_update(foreground ? 1 : 0,
+        (int64_t)(date.timeIntervalSince1970 * 1000.0), utc.UTF8String, local.UTF8String, eventId.UTF8String);
+    if (accepted) {
+        self.retryFailures = 0;
+        return;
     }
+    self.retryFailures += 1;
+    NSInteger exponent = self.retryFailures - 1;
+    if (exponent > 6) exponent = 6;
+    double delaySeconds = 0.25 * (double)(1 << exponent);
+    if (delaySeconds > 10.0) delaySeconds = 10.0;
+    __weak GameAlgoGodotLifecycle *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delaySeconds * NSEC_PER_SEC)), self.ioQueue, ^{
+        GameAlgoGodotLifecycle *observer = weakSelf;
+        if (!observer || atomic_load(&observer->_stopped) || observer.retryGeneration != generation) return;
+        [observer executeUpdateOnQueue:observer.foreground date:NSDate.date generation:generation];
+    });
 }
 
 - (void)stop {
+    atomic_store(&_stopped, true);
     [NSNotificationCenter.defaultCenter removeObserver:self];
     [self.heartbeat invalidate];
-    [self.retry invalidate];
     self.heartbeat = nil;
-    self.retry = nil;
+    dispatch_sync(self.ioQueue, ^{
+        self.retryGeneration += 1;
+    });
 }
 @end
 
@@ -161,7 +245,7 @@ int32_t gamealgo_godot_lifecycle_install(void) {
         if (!observer) observer = [[GameAlgoGodotLifecycle alloc] init];
         // Reconfiguration replaces the Rust backend but not the observer.
         observer.foreground = UIApplication.sharedApplication.applicationState != UIApplicationStateBackground;
-        [observer report];
+        [observer reportSync];
     };
     if (NSThread.isMainThread) install();
     else dispatch_sync(dispatch_get_main_queue(), install);

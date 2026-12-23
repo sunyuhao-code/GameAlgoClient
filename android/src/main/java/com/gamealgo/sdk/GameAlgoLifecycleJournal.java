@@ -39,6 +39,9 @@ final class GameAlgoLifecycleJournal {
     private long sequence;
     private int operations;
     private long formattedAt = Long.MIN_VALUE;
+    private long lastPersistedDurationMs = Long.MIN_VALUE;
+    private long lastPersistedLastSeenMs = Long.MIN_VALUE;
+    private boolean sessionStateDirty;
 
     GameAlgoLifecycleJournal(GameAlgoCacheStorage storage, String key, boolean foreground, int queueLimit) {
         this.storage = storage;
@@ -292,6 +295,12 @@ final class GameAlgoLifecycleJournal {
                 emittedSnapshot = true;
             }
         }
+        long lastSeenMs = number("lastSeenMs");
+        if (!emittedSnapshot && durable && dirtyEvents.isEmpty() && removedEvents.isEmpty()
+                && !configsDirty && !sessionStateDirty
+                && lastPersistedDurationMs == durationMs && lastPersistedLastSeenMs == lastSeenMs) {
+            return false;
+        }
         persist();
         return emittedSnapshot;
     }
@@ -305,6 +314,7 @@ final class GameAlgoLifecycleJournal {
         } else {
             session.put("sessionState", new LinkedHashMap<>(snapshot));
         }
+        sessionStateDirty = true;
         if (persistNow) persist();
     }
 
@@ -483,7 +493,14 @@ final class GameAlgoLifecycleJournal {
                     catch (GameAlgoException ignored) { /* The incremental record is already committed. */ }
                 }
             } else storage.setItem(key, GameAlgoJson.stringify(snapshot()));
-            dirtyEvents.clear(); removedEvents.clear(); configsDirty = false;
+            dirtyEvents.clear(); removedEvents.clear(); configsDirty = false; sessionStateDirty = false;
+            if (session != null) {
+                lastPersistedDurationMs = number("durationMs");
+                lastPersistedLastSeenMs = number("lastSeenMs");
+            } else {
+                lastPersistedDurationMs = Long.MIN_VALUE;
+                lastPersistedLastSeenMs = Long.MIN_VALUE;
+            }
             durable = true;
         } catch (GameAlgoException ignored) { /* Retry all uncommitted changes on the next write. */ }
     }
