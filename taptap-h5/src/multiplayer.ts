@@ -851,7 +851,7 @@ export class MultiplayerRoom {
   commitHostState(value: Record<string, unknown>): void {
     this.requireHost();
     this.pendingHostState = value;
-    const wait = Math.max(0, 1000 - (Date.now() - this.lastHostStateSentAt));
+    const wait = Math.max(0, 500 - (Date.now() - this.lastHostStateSentAt));
     if (wait === 0) this.flushHostState();
     else if (!this.hostStateTimer) this.hostStateTimer = setTimeout(() => this.flushHostState(), wait);
   }
@@ -1122,9 +1122,9 @@ export class MultiplayerRoom {
     this.pendingState = undefined;
     this.lastStateSentAt = Date.now();
     this.stateRevision += 1;
-    this.sendFrame(MultiplayerMessageType.sharedState, this.protocol.encodeSharedState(state.sharedState), NO_TARGET_SEAT, 1024);
+    this.sendFrame(MultiplayerMessageType.sharedState, this.protocol.encodeSharedState(state.sharedState), NO_TARGET_SEAT, 4 * 1024);
     for (const [seat, value] of Object.entries(state.seatStates ?? {})) {
-      this.sendFrame(MultiplayerMessageType.seatState, this.protocol.encodeSeatState(value), Number(seat), 512);
+      this.sendFrame(MultiplayerMessageType.seatState, this.protocol.encodeSeatState(value), Number(seat), 2 * 1024);
     }
   }
 
@@ -1135,7 +1135,7 @@ export class MultiplayerRoom {
     const state = this.pendingHostState;
     this.pendingHostState = undefined;
     this.lastHostStateSentAt = Date.now();
-    this.sendFrame(MultiplayerMessageType.hostState, this.protocol.encodeHostState(state), NO_TARGET_SEAT, 8 * 1024);
+    this.sendFrame(MultiplayerMessageType.hostState, this.protocol.encodeHostState(state), NO_TARGET_SEAT, 16 * 1024);
   }
 
   private sendFrame(

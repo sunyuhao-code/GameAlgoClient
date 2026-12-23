@@ -687,6 +687,45 @@ test("MatchHandle sends periodic heartbeats, tracks rttMs from heartbeat_ack, an
   handle.cancel();
 });
 
+test("room enforces relaxed payload limits (4KB sharedState, 2KB seatState, 16KB hostState)", async (context) => {
+  const bigProtocol = defineMultiplayerProtocol({
+    id: "big-state-test",
+    version: 1,
+    roomInit: { seed: "u32" },
+    sharedState: { blob: { type: "bytes", maxBytes: 4096 } },
+    seatState: { blob: { type: "bytes", maxBytes: 2048 } },
+    hostState: { blob: { type: "bytes", maxBytes: 16384 } },
+    input: { actions: "u8" },
+  });
+  const socket = new FakeSocket();
+  const connecting = connectRoom("ws://relay.test/room", "ticket", bigProtocol, {
+    connectRetries: 0,
+    socketFactory: () => socket as unknown as WebSocket,
+  });
+  socket.open();
+  socket.receive(JSON.stringify({
+    type: "welcome",
+    roomId: "room-big",
+    seat: 0,
+    hostSeat: 0,
+    hostEpoch: 1,
+    phase: "active",
+    sessionToken: "sess-big",
+    roster: [{ seat: 0, connected: true, canHost: true }],
+  }));
+  const room = await connecting;
+  context.after(() => room.disconnect({ reconnect: false }));
+
+  room.publishState({
+    sharedState: { blob: new Uint8Array(3500) },
+    seatStates: { 0: { blob: new Uint8Array(1800) } },
+  });
+  room.commitHostState({ blob: new Uint8Array(14000) });
+  assert.equal(binaryFrames(socket, MultiplayerMessageType.sharedState).length, 1);
+  assert.equal(binaryFrames(socket, MultiplayerMessageType.seatState).length, 1);
+  assert.equal(binaryFrames(socket, MultiplayerMessageType.hostState).length, 1);
+});
+
 async function connectedRoom(input: {
   seat: number;
   hostSeat: number;
