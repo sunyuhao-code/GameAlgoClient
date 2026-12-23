@@ -392,10 +392,305 @@ test("matchmaking retries a transient controller connection with the same identi
   assert.equal(join.queueId, "casual_1v1");
 });
 
+test("room computes EWMA rttMs from heartbeat_ack, forwards rttMs in heartbeats, and parses roster userId/profile", async (context) => {
+  const { room, socket } = await connectedRoom({
+    seat: 0,
+    hostSeat: 0,
+    roster: [
+      { seat: 0, userId: "user-0", connected: true, canHost: true, profile: { name: "Alpha" } },
+      { seat: 1, userId: "user-1", connected: true, canHost: true, profile: { name: "Beta" } },
+    ],
+  });
+  context.after(() => room.disconnect({ reconnect: false }));
+
+  assert.equal(room.roster[0].userId, "user-0");
+  assert.deepEqual(room.roster[0].profile, { name: "Alpha" });
+  assert.equal(room.rttMs, undefined);
+
+  const firstHb = JSON.parse(String(socket.sent.find((v) => typeof v === "string" && JSON.parse(v).type === "heartbeat")));
+  socket.receive(JSON.stringify({ type: "heartbeat_ack", sentAt: Date.now() - 40 }));
+  assert.ok(room.rttMs !== undefined && room.rttMs >= 30 && room.rttMs <= 200, `expected initial rttMs ~40, got ${room.rttMs}`);
+  const firstRtt = room.rttMs!;
+  socket.receive(JSON.stringify({ type: "heartbeat_ack", sentAt: Date.now() - 100 }));
+  assert.ok(room.rttMs! > firstRtt && room.rttMs! < 120, `expected smoothed EWMA rttMs, got ${room.rttMs}`);
+
+  // Trigger an immediate heartbeat via host_changed and ensure rttMs is reported
+  socket.sent.length = 0;
+  assert.ok(typeof firstHb.sentAt === "number");
+  socket.receive(JSON.stringify({ type: "host_changed", hostSeat: 0, hostEpoch: 2 }));
+  const nextHb = JSON.parse(String(socket.sent.find((v) => typeof v === "string" && JSON.parse(v).type === "heartbeat")));
+  assert.equal(nextHb.rttMs, room.rttMs);
+});
+
+test("stale socket close does not disrupt active reconnected room and disconnect clears pending timers", async () => {
+  const sockets: FakeSocket[] = [];
+  const connecting = connectRoom("ws://relay.test/room", "ticket-1", protocol, {
+    connectRetries: 0,
+    reconnect: true,
+    reconnectWindowMs: 5_000,
+    socketFactory: () => {
+      const socket = new FakeSocket();
+      sockets.push(socket);
+      return socket as unknown as WebSocket;
+    },
+  });
+  await waitFor(() => sockets.length === 1);
+  sockets[0].open();
+  sockets[0].receive(JSON.stringify({
+    type: "welcome",
+    roomId: "room-stale",
+    seat: 0,
+    hostSeat: 0,
+    hostEpoch: 1,
+    phase: "active",
+    sessionToken: "sess-stale",
+    roster: [{ seat: 0, connected: true, canHost: true }],
+  }));
+  const room = await connecting;
+
+  // Simulate abnormal disconnect triggering reconnect
+  sockets[0].close(1006, "drop");
+  await waitFor(() => sockets.length === 2, 1_500);
+  sockets[1].open();
+  sockets[1].receive(JSON.stringify({
+    type: "welcome",
+    roomId: "room-stale",
+    seat: 0,
+    hostSeat: 0,
+    hostEpoch: 1,
+    phase: "active",
+    sessionToken: "sess-stale",
+    roster: [{ seat: 0, connected: true, canHost: true }],
+  }));
+
+  // Schedule throttled state & hostState timers, then fire stale close on sockets[0] (must be ignored)
+  let closedEvents = 0;
+  room.onClosed(() => { closedEvents += 1; });
+  sockets[0].dispatchCloseForTest(1006, "late_close");
+  assert.equal(closedEvents, 0);
+
+  room.publishState({ sharedState: { score: 1 } });
+  room.publishState({ sharedState: { score: 2 } }); // schedules stateTimer
+  room.commitHostState({ score: 1 });
+  room.commitHostState({ score: 2 }); // schedules hostStateTimer
+  const sentBeforeDisconnect = sockets[1].sent.length;
+  room.disconnect({ reconnect: false });
+
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(sockets[1].sent.length, sentBeforeDisconnect, "cleared state timers must not fire after disconnect");
+});
+
+test("visibilitychange debounces host yield and skips when no other connected canHost peer exists", async () => {
+  const docListeners = new Map<string, Set<() => void>>();
+  let visibilityState = "visible";
+  const previousDocument = (globalThis as { document?: unknown }).document;
+  (globalThis as { document?: unknown }).document = {
+    get visibilityState() { return visibilityState; },
+    addEventListener(type: string, fn: () => void) {
+      let set = docListeners.get(type);
+      if (!set) { set = new Set(); docListeners.set(type, set); }
+      set.add(fn);
+    },
+    removeEventListener(type: string, fn: () => void) {
+      docListeners.get(type)?.delete(fn);
+    },
+  };
+  const triggerVisibility = (next: string) => {
+    visibilityState = next;
+    for (const fn of docListeners.get("visibilitychange") ?? []) fn();
+  };
+
+  try {
+    // 1. Debounce cancels yield if user returns to visible quickly
+    const s1 = new FakeSocket();
+    const p1 = connectRoom("ws://relay.test/room", "t1", protocol, {
+      connectRetries: 0,
+      hostYieldDelayMs: 60,
+      socketFactory: () => s1 as unknown as WebSocket,
+    });
+    s1.open();
+    s1.receive(JSON.stringify({
+      type: "welcome",
+      roomId: "room-vis",
+      seat: 0,
+      hostSeat: 0,
+      hostEpoch: 1,
+      phase: "active",
+      sessionToken: "sess-vis",
+      roster: [
+        { seat: 0, connected: true, canHost: true },
+        { seat: 1, connected: true, canHost: true },
+      ],
+    }));
+    const room1 = await p1;
+    s1.sent.length = 0;
+
+    triggerVisibility("hidden");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    triggerVisibility("visible");
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    assert.equal(
+      s1.sent.some((v) => typeof v === "string" && JSON.parse(v).type === "host_yield"),
+      false,
+      "quick hide->show must cancel debounced host_yield",
+    );
+
+    // Stay hidden past hostYieldDelayMs -> yields host
+    triggerVisibility("hidden");
+    await waitFor(() => s1.sent.some((v) => typeof v === "string" && JSON.parse(v).type === "host_yield"), 500);
+    room1.disconnect({ reconnect: false });
+
+    // 2. No other connected canHost peer -> skips host_yield even when hidden
+    visibilityState = "visible";
+    const s2 = new FakeSocket();
+    const p2 = connectRoom("ws://relay.test/room", "t2", protocol, {
+      connectRetries: 0,
+      hostYieldDelayMs: 20,
+      socketFactory: () => s2 as unknown as WebSocket,
+    });
+    s2.open();
+    s2.receive(JSON.stringify({
+      type: "welcome",
+      roomId: "room-vis-2",
+      seat: 0,
+      hostSeat: 0,
+      hostEpoch: 1,
+      phase: "active",
+      sessionToken: "sess-vis-2",
+      roster: [
+        { seat: 0, connected: true, canHost: true },
+        { seat: 1, connected: true, canHost: false },
+      ],
+    }));
+    const room2 = await p2;
+    s2.sent.length = 0;
+    triggerVisibility("hidden");
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(
+      s2.sent.some((v) => typeof v === "string" && JSON.parse(v).type === "host_yield"),
+      false,
+      "must not yieldHost when no other connected canHost peer exists",
+    );
+    room2.disconnect({ reconnect: false });
+  } finally {
+    if (previousDocument === undefined) delete (globalThis as { document?: unknown }).document;
+    else (globalThis as { document?: unknown }).document = previousDocument;
+  }
+});
+
+test("LobbyHandle retries initial connect, auto-rejoins on abnormal close, sends heartbeats and forwards profile", async () => {
+  const sockets: FakeSocket[] = [];
+  const matchmaking = new GameAlgoMatchmakingClient({
+    apiBaseUrl: "https://api.test",
+    gameKey: "ga_live_test",
+    fetchImpl: fetch,
+    identity: async () => ({ userId: "user-a", sessionId: "session-a" }),
+    socketFactory: () => {
+      const socket = new FakeSocket();
+      sockets.push(socket);
+      return socket as unknown as WebSocket;
+    },
+  });
+  const handle = matchmaking.createLobby({
+    accessToken: "access-token",
+    controllerUrl: "ws://controller.test/match",
+    queueId: "custom_duel",
+    protocolHash: protocol.hash,
+    profile: { nick: "LeaderA" },
+    connectionRetries: 1,
+    retryDelayMs: 50,
+    lobbyReconnectWindowMs: 2_000,
+    heartbeatIntervalMs: 50,
+  });
+
+  // First connect attempt fails -> retries cleanly
+  await waitFor(() => sockets.length === 1);
+  sockets[0].error();
+  await waitFor(() => sockets.length === 2);
+  sockets[1].open();
+  const createMsg = JSON.parse(String(sockets[1].sent[0]));
+  assert.equal(createMsg.type, "create_lobby");
+  assert.deepEqual(createMsg.profile, { nick: "LeaderA" });
+
+  // Wait for heartbeat & reply with heartbeat_ack
+  await waitFor(() => sockets[1].sent.some((v) => typeof v === "string" && JSON.parse(v).type === "heartbeat"), 500);
+  sockets[1].receive(JSON.stringify({ type: "heartbeat_ack", sentAt: Date.now() - 35 }));
+  assert.ok(handle.rttMs !== undefined && handle.rttMs >= 25);
+
+  const snapshot = {
+    lobbyId: "lobby-rejoin",
+    roomCode: "REJOIN",
+    queueId: "custom_duel",
+    protocolHash: protocol.hash,
+    visibility: "unlisted",
+    launchMode: "direct",
+    state: "open",
+    minPlayers: 2,
+    maxPlayers: 2,
+    playerCount: 1,
+    metadata: {},
+    createdAt: new Date().toISOString(),
+    expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    selfMemberId: "member-a",
+    leaderMemberId: "member-a",
+    isLeader: true,
+    members: [{ memberId: "member-a", userId: "user-a", isLeader: true, canHost: true, connected: true, profile: { nick: "LeaderA" } }],
+  };
+  sockets[1].receive(JSON.stringify({ type: "lobby_snapshot", lobby: snapshot }));
+  const initial = await handle.waitForLobby();
+  assert.equal(initial.lobbyId, "lobby-rejoin");
+  assert.deepEqual(initial.members[0].profile, { nick: "LeaderA" });
+
+  // Abnormal disconnect inside lobby -> auto-rejoins with type: join_lobby and lobbyId
+  sockets[1].close(1006, "network_drop");
+  await waitFor(() => sockets.length === 3, 1_500);
+  sockets[2].open();
+  const rejoinMsg = JSON.parse(String(sockets[2].sent[0]));
+  assert.equal(rejoinMsg.type, "join_lobby");
+  assert.equal(rejoinMsg.lobbyId, "lobby-rejoin");
+  assert.deepEqual(rejoinMsg.profile, { nick: "LeaderA" });
+
+  sockets[2].receive(JSON.stringify({ type: "lobby_snapshot", lobby: snapshot }));
+  handle.leave();
+});
+
+test("MatchHandle sends periodic heartbeats, tracks rttMs from heartbeat_ack, and forwards profile", async () => {
+  const sockets: FakeSocket[] = [];
+  const matchmaking = new GameAlgoMatchmakingClient({
+    apiBaseUrl: "https://api.test",
+    gameKey: "ga_live_test",
+    fetchImpl: fetch,
+    identity: async () => ({ userId: "user-a", sessionId: "session-a" }),
+    socketFactory: () => {
+      const socket = new FakeSocket();
+      sockets.push(socket);
+      return socket as unknown as WebSocket;
+    },
+  });
+  const handle = matchmaking.join({
+    accessToken: "access-token",
+    controllerUrl: "ws://controller.test/match",
+    queueId: "casual_1v1",
+    protocolHash: protocol.hash,
+    profile: { badge: "vip" },
+    heartbeatIntervalMs: 50,
+  });
+
+  await waitFor(() => sockets.length === 1);
+  sockets[0].open();
+  const joinMsg = JSON.parse(String(sockets[0].sent[0]));
+  assert.deepEqual(joinMsg.profile, { badge: "vip" });
+
+  await waitFor(() => sockets[0].sent.some((v) => typeof v === "string" && JSON.parse(v).type === "heartbeat"), 500);
+  sockets[0].receive(JSON.stringify({ type: "heartbeat_ack", sentAt: Date.now() - 50 }));
+  assert.ok(handle.rttMs !== undefined && handle.rttMs >= 40);
+  handle.cancel();
+});
+
 async function connectedRoom(input: {
   seat: number;
   hostSeat: number;
-  roster?: Array<{ seat: number; connected: boolean; canHost: boolean; teamIndex?: number }>;
+  roster?: Array<{ seat: number; userId?: string; connected: boolean; canHost: boolean; teamIndex?: number; profile?: Record<string, string | number | boolean> }>;
 }): Promise<{ room: MultiplayerRoom; socket: FakeSocket }> {
   const socket = new FakeSocket();
   const connecting = connectRoom("ws://relay.test/room", "ticket", protocol, {
@@ -459,6 +754,10 @@ class FakeSocket {
   close(code = 1000, reason = ""): void {
     if (this.readyState === 3) return;
     this.readyState = 3;
+    this.dispatch("close", { code, reason });
+  }
+
+  dispatchCloseForTest(code = 1006, reason = ""): void {
     this.dispatch("close", { code, reason });
   }
 

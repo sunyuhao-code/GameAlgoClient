@@ -29,6 +29,8 @@ export class GameAlgoMultiplayerError extends Error {
   }
 }
 
+export type PlayerProfile = Record<string, string | number | boolean>;
+
 export type MatchJoinOptions = {
   accessToken?: string;
   controllerUrl?: string;
@@ -42,9 +44,11 @@ export type MatchJoinOptions = {
   foreground?: boolean;
   rttMs?: number;
   deviceScore?: number;
+  profile?: PlayerProfile;
   connectionRetries?: number;
   connectionTimeoutMs?: number;
   retryDelayMs?: number;
+  heartbeatIntervalMs?: number;
 };
 
 export type MatchedRoom = {
@@ -79,7 +83,14 @@ export type LobbySnapshot = LobbySummary & {
   selfMemberId: string;
   leaderMemberId: string;
   isLeader: boolean;
-  members: Array<{ memberId: string; userId: string; isLeader: boolean; canHost: boolean }>;
+  members: Array<{
+    memberId: string;
+    userId: string;
+    isLeader: boolean;
+    canHost: boolean;
+    connected?: boolean;
+    profile?: PlayerProfile;
+  }>;
 };
 
 type LobbyAuthOptions = {
@@ -91,6 +102,8 @@ type LobbyAuthOptions = {
   connectionRetries?: number;
   connectionTimeoutMs?: number;
   retryDelayMs?: number;
+  lobbyReconnectWindowMs?: number;
+  heartbeatIntervalMs?: number;
 };
 
 type LobbyMemberOptions = LobbyAuthOptions & {
@@ -100,6 +113,7 @@ type LobbyMemberOptions = LobbyAuthOptions & {
   foreground?: boolean;
   rttMs?: number;
   deviceScore?: number;
+  profile?: PlayerProfile;
 };
 
 export type LobbyListOptions = LobbyAuthOptions & {
@@ -174,10 +188,18 @@ type LobbyHandleRequest = ({ type: "create_lobby" } & CreateLobbyOptions)
   | ({ type: "join_lobby" } & JoinLobbyOptions);
 
 export class LobbyHandle {
+  rttMs?: number;
   private socket?: WebSocket;
   private cancelled = false;
   private finished = false;
   private readySettled = false;
+  private currentLobbyId?: string;
+  private credentials?: { accessToken: string; controllerUrl: string };
+  private connectionAttempt = 0;
+  private reconnectStartedAt?: number;
+  private retryTimer?: ReturnType<typeof setTimeout>;
+  private connectionTimer?: ReturnType<typeof setTimeout>;
+  private heartbeatTimer?: ReturnType<typeof setInterval>;
   private readonly changedListeners = new Set<(lobby: LobbySnapshot) => void>();
   private readonly matchedListeners = new Set<(match: MatchedRoom) => void>();
   private readonly errorListeners = new Set<(error: Error) => void>();
@@ -196,6 +218,7 @@ export class LobbyHandle {
   ) {
     this.client = client;
     this.request = request;
+    this.rttMs = request.rttMs;
     this.lobbyPromise = new Promise<LobbySnapshot>((resolve, reject) => {
       this.resolveLobby = resolve;
       this.rejectLobby = reject;
@@ -239,6 +262,7 @@ export class LobbyHandle {
     if (this.cancelled || this.finished) return;
     this.cancelled = true;
     this.finished = true;
+    this.clearTimers();
     if (this.socket?.readyState === 1) this.socket.send(JSON.stringify({ type: "cancel" }));
     this.socket?.close(1000, "lobby_left");
     const error = multiplayerError("lobby_left", "lobby", false);
@@ -249,23 +273,83 @@ export class LobbyHandle {
   private async connect(): Promise<void> {
     try {
       const identity = await this.client.identity(this.request.userId, this.request.sessionId);
-      const credentials = await retryOperation(
+      this.credentials = await retryOperation(
         () => controllerCredentials(this.client, this.request, identity),
         boundedInteger(this.request.connectionRetries, 2, 0, 5),
         boundedInteger(this.request.retryDelayMs, 250, 50, 5_000),
         () => this.cancelled,
       );
-      if (this.cancelled) return;
-      const socket = (this.client.socketFactory ?? defaultSocketFactory)(credentials.controllerUrl);
-      this.socket = socket;
-      const timeout = setTimeout(() => {
-        this.fail(multiplayerError("lobby_connection_timeout", "lobby", true));
-      }, boundedInteger(this.request.connectionTimeoutMs, 8_000, 1_000, 30_000));
-      socket.addEventListener("open", () => {
-        clearTimeout(timeout);
+      if (this.cancelled || this.finished) return;
+      this.openLobbySocket();
+    } catch (error) {
+      this.fail(asMultiplayerError(error, "lobby", "lobby_connection_failed", true));
+    }
+  }
+
+  private openLobbySocket(): void {
+    if (this.cancelled || this.finished || !this.credentials) return;
+    const socket = (this.client.socketFactory ?? defaultSocketFactory)(this.credentials.controllerUrl);
+    this.socket = socket;
+    let attemptFinished = false;
+    const failAttempt = (error: GameAlgoMultiplayerError): void => {
+      if (attemptFinished || this.cancelled || this.finished || this.socket !== socket) return;
+      attemptFinished = true;
+      clearTimeout(this.connectionTimer);
+      this.connectionTimer = undefined;
+      this.stopHeartbeat();
+      this.socket = undefined;
+      socket.close(1000, "lobby_retry");
+      if (!error.retryable) {
+        this.fail(error);
+        return;
+      }
+      if (this.readySettled && this.currentLobbyId) {
+        const startedAt = this.reconnectStartedAt ?? Date.now();
+        this.reconnectStartedAt = startedAt;
+        const reconnectWindowMs = boundedInteger(this.request.lobbyReconnectWindowMs, 10_000, 0, 60_000);
+        if (reconnectWindowMs > 0 && Date.now() - startedAt < reconnectWindowMs) {
+          const delayMs = Math.min(2_000, boundedInteger(this.request.retryDelayMs, 250, 50, 5_000) * 2 ** this.connectionAttempt);
+          this.connectionAttempt += 1;
+          this.retryTimer = setTimeout(() => this.openLobbySocket(), delayMs);
+          return;
+        }
+        this.fail(error);
+        return;
+      }
+      const retries = boundedInteger(this.request.connectionRetries, 2, 0, 5);
+      if (this.connectionAttempt < retries) {
+        const delayMs = Math.min(5_000, boundedInteger(this.request.retryDelayMs, 250, 50, 5_000) * 2 ** this.connectionAttempt);
+        this.connectionAttempt += 1;
+        this.retryTimer = setTimeout(() => this.openLobbySocket(), delayMs);
+        return;
+      }
+      this.fail(error);
+    };
+    this.connectionTimer = setTimeout(
+      () => failAttempt(multiplayerError("lobby_connection_timeout", "lobby", true)),
+      boundedInteger(this.request.connectionTimeoutMs, 8_000, 1_000, 30_000),
+    );
+    socket.addEventListener("open", () => {
+      if (this.socket !== socket || this.cancelled || this.finished) return;
+      clearTimeout(this.connectionTimer);
+      this.connectionTimer = undefined;
+      if (this.readySettled && this.currentLobbyId) {
+        socket.send(JSON.stringify({
+          type: "join_lobby",
+          accessToken: this.credentials!.accessToken,
+          lobbyId: this.currentLobbyId,
+          protocolHash: this.request.protocolHash,
+          rating: this.request.rating,
+          canHost: this.request.canHost !== false,
+          foreground: this.request.foreground !== false,
+          rttMs: this.rttMs ?? this.request.rttMs,
+          deviceScore: this.request.deviceScore,
+          profile: this.request.profile,
+        }));
+      } else {
         socket.send(JSON.stringify({
           type: this.request.type,
-          accessToken: credentials.accessToken,
+          accessToken: this.credentials!.accessToken,
           queueId: "queueId" in this.request ? this.request.queueId : undefined,
           lobbyId: "lobbyId" in this.request ? this.request.lobbyId : undefined,
           roomCode: "roomCode" in this.request ? this.request.roomCode : undefined,
@@ -275,21 +359,54 @@ export class LobbyHandle {
           rating: this.request.rating,
           canHost: this.request.canHost !== false,
           foreground: this.request.foreground !== false,
-          rttMs: this.request.rttMs,
+          rttMs: this.rttMs ?? this.request.rttMs,
           deviceScore: this.request.deviceScore,
+          profile: this.request.profile,
         }));
-      });
-      socket.addEventListener("message", (event) => this.onMessage(String(event.data)));
-      socket.addEventListener("error", () => this.fail(multiplayerError("lobby_connection_failed", "lobby", true)));
-      socket.addEventListener("close", (event) => {
-        clearTimeout(timeout);
-        if (!this.cancelled && !this.finished && event.code !== 1000) {
-          this.fail(multiplayerError(event.reason || "lobby_connection_closed", "lobby", true));
-        }
-      });
-    } catch (error) {
-      this.fail(asMultiplayerError(error, "lobby", "lobby_connection_failed", true));
-    }
+      }
+      this.startHeartbeat(socket);
+    });
+    socket.addEventListener("message", (event) => {
+      if (this.socket === socket) this.onMessage(String(event.data));
+    });
+    socket.addEventListener("error", () => {
+      if (this.socket === socket) failAttempt(multiplayerError("lobby_connection_failed", "lobby", true));
+    });
+    socket.addEventListener("close", (event) => {
+      if (this.socket !== socket) return;
+      clearTimeout(this.connectionTimer);
+      this.connectionTimer = undefined;
+      this.stopHeartbeat();
+      if (!this.cancelled && !this.finished && event.code !== 1000) {
+        failAttempt(multiplayerError(event.reason || "lobby_connection_closed", "lobby", true));
+      }
+    });
+  }
+
+  private startHeartbeat(socket: WebSocket): void {
+    this.stopHeartbeat();
+    const intervalMs = boundedInteger(this.request.heartbeatIntervalMs, 10_000, 50, 30_000);
+    this.heartbeatTimer = setInterval(() => {
+      if (this.socket !== socket || socket.readyState !== 1) return;
+      socket.send(JSON.stringify({
+        type: "heartbeat",
+        sentAt: Date.now(),
+        ...(this.rttMs !== undefined ? { rttMs: this.rttMs } : {}),
+      }));
+    }, intervalMs);
+  }
+
+  private stopHeartbeat(): void {
+    clearInterval(this.heartbeatTimer);
+    this.heartbeatTimer = undefined;
+  }
+
+  private clearTimers(): void {
+    clearTimeout(this.retryTimer);
+    clearTimeout(this.connectionTimer);
+    this.stopHeartbeat();
+    this.retryTimer = undefined;
+    this.connectionTimer = undefined;
   }
 
   private onMessage(raw: string): void {
@@ -299,9 +416,16 @@ export class LobbyHandle {
     } catch (error) {
       return this.fail(multiplayerError("invalid_lobby_message", "lobby", false, error));
     }
+    if (message.type === "heartbeat_ack") {
+      this.rttMs = updateRttEwma(this.rttMs, message.sentAt);
+      return;
+    }
     if (message.type === "lobby_snapshot") {
       const lobby = message.lobby as LobbySnapshot;
       if (!lobby?.lobbyId) return this.fail(multiplayerError("invalid_lobby_snapshot", "lobby", false));
+      this.currentLobbyId = lobby.lobbyId;
+      this.connectionAttempt = 0;
+      this.reconnectStartedAt = undefined;
       if (!this.readySettled) {
         this.readySettled = true;
         this.resolveLobby(lobby);
@@ -313,6 +437,7 @@ export class LobbyHandle {
       const match = message as unknown as MatchedRoom;
       if (!match.ticket || !match.relayUrl) return this.fail(multiplayerError("invalid_matched_message", "lobby", false));
       this.finished = true;
+      this.clearTimers();
       this.resolveMatched(match);
       for (const listener of this.matchedListeners) listener(match);
       this.socket?.close(1000, "matched");
@@ -341,6 +466,7 @@ export class LobbyHandle {
   private fail(error: Error): void {
     if (this.finished) return;
     this.finished = true;
+    this.clearTimers();
     this.socket?.close(1000, "lobby_failed");
     if (!this.readySettled) this.rejectLobby(error);
     this.rejectMatched(error);
@@ -349,12 +475,14 @@ export class LobbyHandle {
 }
 
 export class MatchHandle {
+  rttMs?: number;
   private socket?: WebSocket;
   private cancelled = false;
   private finished = false;
   private connectionAttempt = 0;
   private retryTimer?: ReturnType<typeof setTimeout>;
   private connectionTimer?: ReturnType<typeof setTimeout>;
+  private heartbeatTimer?: ReturnType<typeof setInterval>;
   private credentials?: { accessToken: string; controllerUrl: string };
   private readonly matchedListeners = new Set<(match: MatchedRoom) => void>();
   private readonly errorListeners = new Set<(error: Error) => void>();
@@ -367,6 +495,7 @@ export class MatchHandle {
   constructor(client: GameAlgoMatchmakingClientOptions, options: MatchJoinOptions) {
     this.client = client;
     this.options = options;
+    this.rttMs = options.rttMs;
     this.matchedPromise = new Promise<MatchedRoom>((resolve, reject) => {
       this.resolveMatched = resolve;
       this.rejectMatched = reject;
@@ -426,6 +555,9 @@ export class MatchHandle {
       if (attemptFinished || this.cancelled || this.finished || this.socket !== socket) return;
       attemptFinished = true;
       clearTimeout(this.connectionTimer);
+      this.connectionTimer = undefined;
+      this.stopHeartbeat();
+      this.socket = undefined;
       socket.close(1000, "match_retry");
       const retries = boundedInteger(this.options.connectionRetries, 2, 0, 5);
       if (error.retryable && this.connectionAttempt < retries) {
@@ -440,7 +572,9 @@ export class MatchHandle {
       multiplayerError("match_connection_timeout", "match", true),
     ), boundedInteger(this.options.connectionTimeoutMs, 8_000, 1_000, 30_000));
     socket.addEventListener("open", () => {
+      if (this.socket !== socket || this.cancelled || this.finished) return;
       clearTimeout(this.connectionTimer);
+      this.connectionTimer = undefined;
       socket.send(JSON.stringify({
         type: "join",
         accessToken: this.credentials!.accessToken,
@@ -449,19 +583,43 @@ export class MatchHandle {
         rating: this.options.rating,
         canHost: this.options.canHost !== false,
         foreground: this.options.foreground !== false,
-        rttMs: this.options.rttMs,
+        rttMs: this.rttMs ?? this.options.rttMs,
         deviceScore: this.options.deviceScore,
+        profile: this.options.profile,
       }));
+      this.startHeartbeat(socket);
     });
     socket.addEventListener("message", (event) => {
       if (this.socket === socket) this.onMessage(String(event.data));
     });
-    socket.addEventListener("error", () => failAttempt(multiplayerError("match_connection_failed", "match", true)));
+    socket.addEventListener("error", () => {
+      if (this.socket === socket) failAttempt(multiplayerError("match_connection_failed", "match", true));
+    });
     socket.addEventListener("close", (event) => {
+      if (this.socket !== socket) return;
+      this.stopHeartbeat();
       if (!this.cancelled && !this.finished && event.code !== 1000) {
         failAttempt(multiplayerError(event.reason || "match_connection_closed", "match", true));
       }
     });
+  }
+
+  private startHeartbeat(socket: WebSocket): void {
+    this.stopHeartbeat();
+    const intervalMs = boundedInteger(this.options.heartbeatIntervalMs, 10_000, 50, 30_000);
+    this.heartbeatTimer = setInterval(() => {
+      if (this.socket !== socket || socket.readyState !== 1) return;
+      socket.send(JSON.stringify({
+        type: "heartbeat",
+        sentAt: Date.now(),
+        ...(this.rttMs !== undefined ? { rttMs: this.rttMs } : {}),
+      }));
+    }, intervalMs);
+  }
+
+  private stopHeartbeat(): void {
+    clearInterval(this.heartbeatTimer);
+    this.heartbeatTimer = undefined;
   }
 
   private async issueAccessToken(identity: { userId: string; sessionId: string }): Promise<{ accessToken: string; controllerUrl: string }> {
@@ -474,6 +632,10 @@ export class MatchHandle {
       message = JSON.parse(raw) as Record<string, unknown>;
     } catch {
       return this.fail(multiplayerError("invalid_match_message", "match", false));
+    }
+    if (message.type === "heartbeat_ack") {
+      this.rttMs = updateRttEwma(this.rttMs, message.sentAt);
+      return;
     }
     if (message.type === "matched") {
       const match = message as unknown as MatchedRoom;
@@ -503,6 +665,7 @@ export class MatchHandle {
   private clearConnectionTimers(): void {
     clearTimeout(this.retryTimer);
     clearTimeout(this.connectionTimer);
+    this.stopHeartbeat();
     this.retryTimer = undefined;
     this.connectionTimer = undefined;
   }
@@ -515,6 +678,7 @@ export type ConnectRoomOptions = {
   connectRetries?: number;
   connectTimeoutMs?: number;
   retryDelayMs?: number;
+  hostYieldDelayMs?: number;
 };
 
 export type MultiplayerRoomState = {
@@ -525,9 +689,11 @@ export type MultiplayerRoomState = {
 
 export type MultiplayerRoomMember = {
   seat: number;
+  userId?: string;
   connected: boolean;
   canHost: boolean;
   teamIndex?: number;
+  profile?: PlayerProfile;
 };
 
 type RoomEventMap = {
@@ -563,6 +729,7 @@ export class MultiplayerRoom {
   hostEpoch = 0;
   phase = "connecting";
   teamIndex?: number;
+  rttMs?: number;
   roster: MultiplayerRoomMember[] = [];
   readonly protocolId: string;
   readonly protocolVersion: number;
@@ -576,7 +743,9 @@ export class MultiplayerRoom {
   private reconnectEnabled: boolean;
   private reconnectStartedAt?: number;
   private reconnectAttempt = 0;
+  private reconnectTimer?: ReturnType<typeof setTimeout>;
   private heartbeatTimer?: ReturnType<typeof setInterval>;
+  private visibilityYieldTimer?: ReturnType<typeof setTimeout>;
   private pendingHostRecovery = false;
   private readonly lastReliableInputSequenceBySeat = new Map<number, number>();
   private reliableInputQueue?: MultiplayerInputQueue;
@@ -590,13 +759,28 @@ export class MultiplayerRoom {
   private lastHostStateSentAt = 0;
   private lifecycleAttached = false;
   private readonly onVisibilityChange = (): void => {
-    if (typeof document === "undefined" || document.visibilityState !== "hidden") return;
-    if (!this.isHost || this.phase !== "active" || this.socket?.readyState !== 1) return;
-    try {
-      this.yieldHost();
-    } catch (error) {
-      this.emit("error", asError(error));
+    if (typeof document === "undefined") return;
+    if (document.visibilityState !== "hidden") {
+      clearTimeout(this.visibilityYieldTimer);
+      this.visibilityYieldTimer = undefined;
+      return;
     }
+    if (!this.isHost || this.phase !== "active" || this.socket?.readyState !== 1) return;
+    if (this.visibilityYieldTimer) return;
+    const attemptYield = (): void => {
+      this.visibilityYieldTimer = undefined;
+      if (typeof document === "undefined" || document.visibilityState !== "hidden") return;
+      if (!this.isHost || this.phase !== "active" || this.socket?.readyState !== 1) return;
+      if (!this.roster.some((member) => member.seat !== this.seat && member.connected && member.canHost)) return;
+      try {
+        this.yieldHost();
+      } catch (error) {
+        this.emit("error", asError(error));
+      }
+    };
+    const delayMs = boundedInteger(this.options.hostYieldDelayMs, 1_500, 0, 10_000);
+    if (delayMs === 0) attemptYield();
+    else this.visibilityYieldTimer = setTimeout(attemptYield, delayMs);
   };
   private readonly listeners = new Map<keyof RoomEventMap, Set<(value: never) => unknown>>();
   private readonly relayUrl: string;
@@ -680,6 +864,7 @@ export class MultiplayerRoom {
 
   yieldHost(): void {
     this.requireHost();
+    if (this.pendingHostState) this.flushHostState();
     this.sendControl({ type: "host_yield", hostEpoch: this.hostEpoch });
   }
 
@@ -694,8 +879,8 @@ export class MultiplayerRoom {
       this.closed = true;
       this.detachLifecycle();
     }
+    this.clearTimers(!this.reconnectEnabled);
     this.socket?.close(1000, options.reason ?? "client_disconnect");
-    this.stopHeartbeat();
   }
 
   onInitialized(listener: (value: Record<string, unknown>) => void): () => void { return this.on("initialized", listener); }
@@ -745,8 +930,12 @@ export class MultiplayerRoom {
       const connectionTimer = setTimeout(() => rejectJoin(
         multiplayerError("room_connection_timeout", "room_join", true),
       ), boundedInteger(this.options.connectTimeoutMs, 8_000, 1_000, 30_000));
-      socket.addEventListener("open", () => socket.send(JSON.stringify(authentication)));
+      socket.addEventListener("open", () => {
+        if (this.socket !== socket) return;
+        socket.send(JSON.stringify(authentication));
+      });
       socket.addEventListener("message", (event) => {
+        if (this.socket !== socket) return;
         if (typeof event.data === "string") {
           let message: Record<string, unknown>;
           try {
@@ -772,21 +961,28 @@ export class MultiplayerRoom {
           return;
         }
         const data = event.data instanceof ArrayBuffer ? event.data : event.data instanceof Blob ? event.data.arrayBuffer() : Promise.resolve(event.data as ArrayBuffer);
-        void Promise.resolve(data).then((buffer) => this.onBinary(buffer)).catch((error) => this.emit("error", asError(error)));
+        void Promise.resolve(data).then((buffer) => {
+          if (this.socket === socket) return this.onBinary(buffer);
+        }).catch((error) => this.emit("error", asError(error)));
       });
       socket.addEventListener("error", () => {
+        if (this.socket !== socket) return;
         if (!welcomed) rejectJoin(multiplayerError("room_connection_failed", "room_join", true));
         else this.emit("error", multiplayerError("room_connection_failed", "room_active", true));
       });
       socket.addEventListener("close", (event) => {
         clearTimeout(connectionTimer);
+        if (this.socket !== socket) return;
         this.stopHeartbeat();
         if (!welcomed) {
           rejectJoin(multiplayerError(event.reason || "room_connection_closed", "room_join", true));
           return;
         }
         if (!this.closed && this.reconnectEnabled && this.sessionToken) this.scheduleReconnect();
-        else if (!this.closed) this.emit("closed", { reason: event.reason || "connection_closed" });
+        else if (!this.closed) {
+          this.clearTimers(true);
+          this.emit("closed", { reason: event.reason || "connection_closed" });
+        }
       });
     });
   }
@@ -805,9 +1001,13 @@ export class MultiplayerRoom {
         if (!Number.isSafeInteger(item.seat)) return [];
         return [{
           seat: Number(item.seat),
+          ...(typeof item.userId === "string" && item.userId ? { userId: item.userId } : {}),
           connected: item.connected === true,
           canHost: item.canHost === true,
           ...(Number.isSafeInteger(item.teamIndex) ? { teamIndex: Number(item.teamIndex) } : {}),
+          ...(item.profile && typeof item.profile === "object" && !Array.isArray(item.profile)
+            ? { profile: item.profile as PlayerProfile }
+            : {}),
         }];
       })
       : [];
@@ -818,6 +1018,10 @@ export class MultiplayerRoom {
   }
 
   private async onControl(message: Record<string, unknown>): Promise<void> {
+    if (message.type === "heartbeat_ack") {
+      this.rttMs = updateRttEwma(this.rttMs, message.sentAt);
+      return;
+    }
     if (message.type === "error") {
       const code = String(message.code || "multiplayer_error");
       return this.emit("error", multiplayerError(code, "room_active", retryableMultiplayerCode(code)));
@@ -862,6 +1066,7 @@ export class MultiplayerRoom {
     if (message.type === "room_closed") {
       this.closed = true;
       this.reconnectEnabled = false;
+      this.clearTimers(true);
       this.detachLifecycle();
       this.emit("closed", { reason: String(message.reason || "room_closed") });
     }
@@ -972,6 +1177,7 @@ export class MultiplayerRoom {
       type: "heartbeat",
       sentAt: Date.now(),
       foreground: typeof document === "undefined" || document.visibilityState !== "hidden",
+      ...(this.rttMs !== undefined ? { rttMs: this.rttMs } : {}),
     });
   }
 
@@ -980,19 +1186,40 @@ export class MultiplayerRoom {
     this.heartbeatTimer = undefined;
   }
 
+  private clearTimers(dropPending = false): void {
+    this.stopHeartbeat();
+    clearTimeout(this.reconnectTimer);
+    clearTimeout(this.stateTimer);
+    clearTimeout(this.hostStateTimer);
+    clearTimeout(this.visibilityYieldTimer);
+    this.reconnectTimer = undefined;
+    this.stateTimer = undefined;
+    this.hostStateTimer = undefined;
+    this.visibilityYieldTimer = undefined;
+    if (dropPending) {
+      this.pendingState = undefined;
+      this.pendingHostState = undefined;
+    }
+  }
+
   private scheduleReconnect(): void {
     const startedAt = this.reconnectStartedAt ?? Date.now();
     this.reconnectStartedAt = startedAt;
     if (Date.now() - startedAt >= (this.options.reconnectWindowMs ?? 30_000)) {
       this.closed = true;
+      this.clearTimers(true);
       this.detachLifecycle();
       return this.emit("closed", { reason: "reconnect_expired" });
     }
     const delayMs = Math.min(2_000, 250 * 2 ** this.reconnectAttempt);
     this.reconnectAttempt += 1;
-    setTimeout(() => {
-      if (this.closed || !this.sessionToken) return;
-      void this.openSocket({ type: "resume", sessionToken: this.sessionToken }).catch(() => this.scheduleReconnect());
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = undefined;
+      if (this.closed || !this.reconnectEnabled || !this.sessionToken) return;
+      void this.openSocket({ type: "resume", sessionToken: this.sessionToken }).catch(() => {
+        if (!this.closed && this.reconnectEnabled) this.scheduleReconnect();
+      });
     }, delayMs);
   }
 
@@ -1249,6 +1476,7 @@ function retryableMultiplayerCode(code: string): boolean {
     "lobby_connection_failed",
     "lobby_connection_closed",
     "lobby_connection_timeout",
+    "lobby_member_disconnected",
     "relay_unavailable",
     "room_connection_failed",
     "room_connection_closed",
@@ -1256,6 +1484,12 @@ function retryableMultiplayerCode(code: string): boolean {
     "host_unavailable",
     "heartbeat_timeout",
   ]).has(code);
+}
+
+function updateRttEwma(current: number | undefined, sentAt: unknown): number | undefined {
+  if (typeof sentAt !== "number" || !Number.isFinite(sentAt)) return current;
+  const sample = Math.max(0, Math.min(60_000, Date.now() - sentAt));
+  return current === undefined ? Math.round(sample) : Math.round(current * 0.7 + sample * 0.3);
 }
 
 function boundedInteger(value: number | undefined, fallback: number, minimum: number, maximum: number): number {
