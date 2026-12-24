@@ -745,7 +745,9 @@ const myLastWeek = await gameAlgo.getMyRank("endless_score", {
 });
 ```
 
-## Cloud Backend (L1 Cloud Storage, Short-Code Shares, L2 Cloud Actions, L3 Authoritative Rooms)
+## Cloud Backend (Pro / Enterprise)
+
+Managed L1 Cloud Storage (saves, shared KV, short-code shares), L2 Cloud Actions (Rust QuickJS sandbox), and L3 Server-Authoritative Rooms require a **Pro or Enterprise** organization plan in **both `prod` and `test` (`isDebug: true`)** environments (Free plans receive HTTP `403 forbidden` with `details.feature = "cloud_backend"`).
 
 Use `https://gamegrowth.dirichlet.cn` (domestic) or `https://gamegrowth.dirichlet.ai` (global) as `baseUrl` (or pass `cloudBaseUrl` separately):
 

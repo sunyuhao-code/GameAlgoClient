@@ -531,7 +531,9 @@ GameAlgo.GetMyRank("endless_score", {
 end)
 ```
 
-## 云后端（L1 托管云存档 / 短码分享 / 共享 KV 与 L2 权威云函数）
+## 云后端（Pro / Enterprise）
+
+托管云后端（L1 云存档 / 短码分享 / 共享 KV 与 L2 权威云动作）**仅对 Pro / Enterprise 组织开放**，且 **`prod` 与 `test`（含 `isDebug = true`）环境统一校验**（Free 组织调用将返回 HTTP `403 forbidden`，响应体附带 `details.feature = "cloud_backend"`）。
 
 使用云后端需将 `Init` 中的 `baseUrl`（或单独传入 `cloudBaseUrl`）指向国内 `https://gamegrowth.dirichlet.cn`（海外 `https://gamegrowth.dirichlet.ai`）：
 
