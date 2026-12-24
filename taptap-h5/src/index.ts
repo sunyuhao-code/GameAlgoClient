@@ -826,6 +826,7 @@ export type {
   MultiplayerRoomState,
   MultiplayerRoomMember,
   MultiplayerSocketFactory,
+  PlayerProfile,
 } from "./multiplayer.ts";
 export type {
   ConfigResponse,
