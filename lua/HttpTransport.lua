@@ -116,10 +116,25 @@ function HttpTransport.Request(request, callback)
                 local handlerOk, handlerError = pcall(function()
                     if response == nil then error("missing HTTP success response") end
                     local status = response.statusCode or 0
+                    local headers = nil
+                    pcall(function()
+                        if type(response.headers) == "table" then
+                            headers = response.headers
+                        elseif type(response.GetHeader) == "function" then
+                            local etag = response:GetHeader("ETag") or response:GetHeader("etag")
+                            local retryAfter = response:GetHeader("Retry-After") or response:GetHeader("retry-after")
+                            if etag ~= nil or retryAfter ~= nil then
+                                headers = {}
+                                if etag ~= nil then headers["etag"] = tostring(etag) end
+                                if retryAfter ~= nil then headers["retry-after"] = tostring(retryAfter) end
+                            end
+                        end
+                    end)
                     local result = {
                         status = status,
                         success = response.success ~= false and status >= 200 and status < 300,
                         body = response.dataAsString or "",
+                        headers = headers,
                     }
                     if result.success then
                         complete(nil, result)

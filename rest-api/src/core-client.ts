@@ -1,4 +1,27 @@
 import type {
+  CloudActionInvokeOptions,
+  CloudActionInvokeResult,
+  CloudKvBatchResponse,
+  CloudKvGetOptions,
+  CloudKvMgetOptions,
+  CloudKvQueryByScoreOptions,
+  CloudKvQueryResponse,
+  CloudKvReadResult,
+  CloudSaveConflictCurrent,
+  CloudSaveDeleteOptions,
+  CloudSaveDeleteResult,
+  CloudSaveGetOptions,
+  CloudSaveListOptions,
+  CloudSaveListResponse,
+  CloudSavePutOptions,
+  CloudSaveReadResult,
+  CloudSaveUpdateOptions,
+  CloudSaveUpdater,
+  CloudSaveWriteResult,
+  CloudShareCreateOptions,
+  CloudShareCreateResult,
+  CloudShareGetOptions,
+  CloudShareReadResult,
   ConfigFileRef,
   ConfigFileResponse,
   ConfigResponse,
@@ -107,20 +130,30 @@ export class GameAlgoApiError extends Error {
   readonly status: number;
   readonly code?: string;
   readonly retryAfterMs?: number;
+  readonly details?: Record<string, unknown>;
 
-  constructor(status: number, message: string, code?: string, retryAfterMs?: number) {
+  constructor(
+    status: number,
+    message: string,
+    code?: string,
+    retryAfterMs?: number,
+    details?: Record<string, unknown>,
+  ) {
     super(message);
     this.status = status;
     this.code = code;
     this.retryAfterMs = retryAfterMs;
+    this.details = details;
   }
 }
 
 export class GameAlgoRestClient {
   private readonly baseUrl: HttpBaseUrl;
+  private readonly cloudBaseUrl: HttpBaseUrl;
   private readonly gameKey: string;
   private readonly sdkVersion: string;
   private readonly appVersion?: string;
+  private readonly configuredUserId?: string;
   private accountUserId?: string;
   private readonly accountUserCreatedAt?: string;
   private readonly experimentIntegrationVersion: number;
@@ -164,6 +197,7 @@ export class GameAlgoRestClient {
     requestedReturnPeriod?: string;
     defaultPrimaryPeriodType?: string;
   }>();
+  private readonly cloudEtagCache = new Map<string, { etag: string; value: unknown }>();
   readonly config: GameAlgoConfigReader;
   readonly tracker: GameAlgoEventTracker;
 
@@ -176,9 +210,11 @@ export class GameAlgoRestClient {
     this.initialIsOldUser = options.isOldUser;
 
     this.baseUrl = parseHttpBaseUrl(options.baseUrl);
+    this.cloudBaseUrl = options.cloudBaseUrl ? parseHttpBaseUrl(options.cloudBaseUrl) : this.baseUrl;
     this.gameKey = options.gameKey;
     this.sdkVersion = options.sdkVersion ?? "1.0.0";
     this.appVersion = options.appVersion;
+    this.configuredUserId = clean(options.userId);
     this.accountUserId = clean(options.accountUserId);
     this.accountUserCreatedAt = clean(options.accountUserCreatedAt);
     this.experimentIntegrationVersion = normalizeExperimentIntegrationVersion(options.experimentIntegrationVersion);
@@ -235,6 +271,7 @@ export class GameAlgoRestClient {
       },
       onClose: () => {
         this.leaderboardBestCache.clear();
+        this.cloudEtagCache.clear();
       },
     });
     if (internalOptions.autoStart !== false) {
@@ -1065,7 +1102,7 @@ export class GameAlgoRestClient {
   }
 
   private async resolveLeaderboardUserId(explicitUserId?: string): Promise<string> {
-    const explicit = clean(explicitUserId);
+    const explicit = clean(explicitUserId) ?? this.configuredUserId;
     if (explicit) return explicit;
     return (await this.userIdentity()).userId;
   }
@@ -1316,8 +1353,464 @@ export class GameAlgoRestClient {
     );
   }
 
+  // ---------- Cloud Backend V1 (L1 Storage, Shared KV, Short-Code Shares, L2 Actions) ----------
+
+  async listCloudSaves(options: CloudSaveListOptions = {}): Promise<CloudSaveListResponse> {
+    this.ensureClientOpen();
+    const userId = await this.resolveLeaderboardUserId(options.userId);
+    const isDebug = options.isDebug ?? this.tracker.isDebugEnabled();
+    const qs = buildLeaderboardQueryString([
+      ["scope", options.scope],
+      ["isDebug", isDebug ? "true" : undefined],
+    ]);
+    const response = await this.requestCloudResponse(
+      this.cloudUrl(`/v1/cloud/saves${qs ? `?${qs}` : ""}`),
+      { method: "GET", headers: { "X-GameAlgo-User-Id": userId } },
+      { timeoutMs: options.timeoutMs, signal: options.signal },
+    );
+    return response.json() as Promise<CloudSaveListResponse>;
+  }
+
+  async getCloudSave<T = JsonValue>(
+    slot: string,
+    options: CloudSaveGetOptions = {},
+  ): Promise<CloudSaveReadResult<T>> {
+    this.ensureClientOpen();
+    const cleanSlot = clean(slot);
+    if (!cleanSlot) throw new Error("slot is required");
+    const userId = await this.resolveLeaderboardUserId(options.userId);
+    const scope = options.scope ?? "public";
+    const isDebug = options.isDebug ?? this.tracker.isDebugEnabled();
+    const cacheKey = this.cloudSaveCacheKey(isDebug, userId, scope, cleanSlot);
+    const cached = options.bypassCache ? undefined : this.cloudEtagCache.get(cacheKey);
+    const headers: Record<string, string> = { "X-GameAlgo-User-Id": userId };
+    if (cached?.etag) headers["If-None-Match"] = cached.etag;
+    const qs = buildLeaderboardQueryString([
+      ["scope", options.scope],
+      ["isDebug", isDebug ? "true" : undefined],
+    ]);
+    try {
+      const response = await this.requestCloudResponse(
+        this.cloudUrl(`/v1/cloud/saves/${encodeURIComponent(cleanSlot)}${qs ? `?${qs}` : ""}`),
+        { method: "GET", headers },
+        { timeoutMs: options.timeoutMs, signal: options.signal },
+      );
+      const body = await response.json() as CloudSaveReadResult<T>;
+      const etag = clean(response.headers?.get?.("etag")) ?? undefined;
+      if (body.exists && etag) {
+        this.setCloudEtagCache(cacheKey, etag, body);
+        return { ...body, etag, notModified: false };
+      }
+      if (!body.exists) {
+        this.cloudEtagCache.delete(cacheKey);
+      }
+      return { ...body, notModified: false } as CloudSaveReadResult<T>;
+    } catch (error) {
+      if (error instanceof GameAlgoApiError && error.status === 304 && cached) {
+        const cloned = cloneJsonValue(cached.value) as Extract<CloudSaveReadResult<T>, { exists: true }>;
+        return { ...cloned, etag: cached.etag, notModified: true };
+      }
+      throw error;
+    }
+  }
+
+  async putCloudSave<T = JsonValue>(
+    slot: string,
+    data: T,
+    options: CloudSavePutOptions = {},
+  ): Promise<CloudSaveWriteResult> {
+    this.ensureClientOpen();
+    const cleanSlot = clean(slot);
+    if (!cleanSlot) throw new Error("slot is required");
+    if (data === undefined) throw new Error("data is required");
+    if (
+      options.expectedRevision !== undefined
+      && (!Number.isInteger(options.expectedRevision) || options.expectedRevision < 0)
+    ) {
+      throw new Error("expectedRevision must be a non-negative integer");
+    }
+    const userId = await this.resolveLeaderboardUserId(options.userId);
+    const scope = options.scope ?? "public";
+    const isDebug = options.isDebug ?? this.tracker.isDebugEnabled();
+    const body: Record<string, unknown> = { data, userId };
+    if (options.scope !== undefined) body.scope = options.scope;
+    if (options.expectedRevision !== undefined) body.expectedRevision = options.expectedRevision;
+    if (isDebug) body.isDebug = true;
+    const response = await this.requestCloudResponse(
+      this.cloudUrl(`/v1/cloud/saves/${encodeURIComponent(cleanSlot)}`),
+      {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json",
+          "X-GameAlgo-User-Id": userId,
+        },
+        body: JSON.stringify(body),
+      },
+      { timeoutMs: options.timeoutMs, signal: options.signal },
+    );
+    this.cloudEtagCache.delete(this.cloudSaveCacheKey(isDebug, userId, scope, cleanSlot));
+    return response.json() as Promise<CloudSaveWriteResult>;
+  }
+
+  /**
+   * Read-modify-write helper with built-in CAS optimistic-lock conflict retry.
+   * On HTTP 409 `revision_conflict`, uses `error.details.current` directly to re-run `updater`.
+   */
+  async updateCloudSave<T = JsonValue>(
+    slot: string,
+    updater: CloudSaveUpdater<T>,
+    options: CloudSaveUpdateOptions = {},
+  ): Promise<CloudSaveWriteResult> {
+    this.ensureClientOpen();
+    if (typeof updater !== "function") throw new Error("updater must be a function");
+    const maxRetries = options.maxRetries !== undefined && Number.isInteger(options.maxRetries)
+      ? Math.max(0, Math.min(10, options.maxRetries))
+      : 3;
+    const initial = await this.getCloudSave<T>(slot, {
+      userId: options.userId,
+      isDebug: options.isDebug,
+      timeoutMs: options.timeoutMs,
+      signal: options.signal,
+      bypassCache: true,
+    });
+    let currentData: T | null = initial.exists ? initial.data : null;
+    let currentMeta = {
+      exists: initial.exists,
+      revision: initial.revision,
+      deletedAt: initial.deletedAt,
+      updatedAt: initial.updatedAt,
+    };
+
+    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      const nextData = await updater(currentData, currentMeta);
+      try {
+        return await this.putCloudSave<T>(slot, nextData, {
+          userId: options.userId,
+          isDebug: options.isDebug,
+          expectedRevision: currentMeta.revision,
+          timeoutMs: options.timeoutMs,
+          signal: options.signal,
+        });
+      } catch (error) {
+        if (
+          attempt < maxRetries
+          && error instanceof GameAlgoApiError
+          && error.status === 409
+          && error.code === "revision_conflict"
+        ) {
+          const latest = error.details?.current as CloudSaveConflictCurrent<T> | undefined;
+          if (latest && typeof latest === "object" && typeof latest.revision === "number") {
+            currentData = latest.deletedAt ? null : (latest.data ?? null);
+            currentMeta = {
+              exists: latest.revision > 0 && latest.deletedAt === null,
+              revision: latest.revision,
+              deletedAt: latest.deletedAt ?? null,
+              updatedAt: latest.updatedAt ?? null,
+            };
+            continue;
+          }
+        }
+        throw error;
+      }
+    }
+    throw new GameAlgoApiError(409, "Cloud save update exceeded max CAS retries", "revision_conflict");
+  }
+
+  async deleteCloudSave(
+    slot: string,
+    options: CloudSaveDeleteOptions = {},
+  ): Promise<CloudSaveDeleteResult> {
+    this.ensureClientOpen();
+    const cleanSlot = clean(slot);
+    if (!cleanSlot) throw new Error("slot is required");
+    if (
+      options.expectedRevision !== undefined
+      && (!Number.isInteger(options.expectedRevision) || options.expectedRevision < 0)
+    ) {
+      throw new Error("expectedRevision must be a non-negative integer");
+    }
+    const userId = await this.resolveLeaderboardUserId(options.userId);
+    const scope = options.scope ?? "public";
+    const isDebug = options.isDebug ?? this.tracker.isDebugEnabled();
+    const qs = buildLeaderboardQueryString([
+      ["scope", options.scope],
+      ["expectedRevision", options.expectedRevision],
+      ["isDebug", isDebug ? "true" : undefined],
+    ]);
+    const response = await this.requestCloudResponse(
+      this.cloudUrl(`/v1/cloud/saves/${encodeURIComponent(cleanSlot)}${qs ? `?${qs}` : ""}`),
+      { method: "DELETE", headers: { "X-GameAlgo-User-Id": userId } },
+      { timeoutMs: options.timeoutMs, signal: options.signal },
+    );
+    this.cloudEtagCache.delete(this.cloudSaveCacheKey(isDebug, userId, scope, cleanSlot));
+    return response.json() as Promise<CloudSaveDeleteResult>;
+  }
+
+  async getCloudKv<T = JsonValue>(
+    namespace: string,
+    key: string,
+    options: CloudKvGetOptions = {},
+  ): Promise<CloudKvReadResult<T>> {
+    this.ensureClientOpen();
+    const cleanNs = clean(namespace);
+    const cleanKey = clean(key);
+    if (!cleanNs) throw new Error("namespace is required");
+    if (!cleanKey) throw new Error("key is required");
+    const isDebug = options.isDebug ?? this.tracker.isDebugEnabled();
+    const cacheKey = `kv\0${isDebug ? "test" : "prod"}\0${cleanNs}\0${cleanKey}`;
+    const cached = options.bypassCache ? undefined : this.cloudEtagCache.get(cacheKey);
+    const headers: Record<string, string> = {};
+    if (cached?.etag) headers["If-None-Match"] = cached.etag;
+    const qs = buildLeaderboardQueryString([["isDebug", isDebug ? "true" : undefined]]);
+    try {
+      const response = await this.requestCloudResponse(
+        this.cloudUrl(`/v1/cloud/kv/${encodeURIComponent(cleanNs)}/${encodeURIComponent(cleanKey)}${qs ? `?${qs}` : ""}`),
+        { method: "GET", ...(Object.keys(headers).length ? { headers } : {}) },
+        { timeoutMs: options.timeoutMs, signal: options.signal },
+      );
+      const body = await response.json() as CloudKvReadResult<T>;
+      const etag = clean(response.headers?.get?.("etag")) ?? undefined;
+      if (etag) this.setCloudEtagCache(cacheKey, etag, body);
+      return { ...body, ...(etag ? { etag } : {}), notModified: false };
+    } catch (error) {
+      if (error instanceof GameAlgoApiError && error.status === 304 && cached) {
+        const cloned = cloneJsonValue(cached.value) as CloudKvReadResult<T>;
+        return { ...cloned, etag: cached.etag, notModified: true };
+      }
+      throw error;
+    }
+  }
+
+  async mgetCloudKv<T = JsonValue>(
+    namespace: string,
+    keys: readonly string[],
+    options: CloudKvMgetOptions = {},
+  ): Promise<CloudKvBatchResponse<T>> {
+    this.ensureClientOpen();
+    const cleanNs = clean(namespace);
+    if (!cleanNs) throw new Error("namespace is required");
+    if (!Array.isArray(keys) || keys.length === 0) throw new Error("keys must contain at least one key");
+    if (keys.length > 20) throw new Error("mgetCloudKv supports at most 20 keys");
+    const normalizedKeys = keys.map((k) => {
+      const cleaned = clean(k);
+      if (!cleaned) throw new Error("keys must not contain empty strings");
+      return cleaned;
+    });
+    const isDebug = options.isDebug ?? this.tracker.isDebugEnabled();
+    const qs = buildLeaderboardQueryString([
+      ["keys", normalizedKeys.join(",")],
+      ["isDebug", isDebug ? "true" : undefined],
+    ]);
+    const response = await this.requestCloudResponse(
+      this.cloudUrl(`/v1/cloud/kv/${encodeURIComponent(cleanNs)}?${qs}`),
+      { method: "GET" },
+      { timeoutMs: options.timeoutMs, signal: options.signal },
+    );
+    return response.json() as Promise<CloudKvBatchResponse<T>>;
+  }
+
+  async queryCloudKvByScore<T = JsonValue>(
+    namespace: string,
+    options: CloudKvQueryByScoreOptions = {},
+  ): Promise<CloudKvQueryResponse<T>> {
+    this.ensureClientOpen();
+    const cleanNs = clean(namespace);
+    if (!cleanNs) throw new Error("namespace is required");
+    const isDebug = options.isDebug ?? this.tracker.isDebugEnabled();
+    const qs = buildLeaderboardQueryString([
+      ["minScore", options.minScore],
+      ["maxScore", options.maxScore],
+      ["order", options.order],
+      ["limit", options.limit],
+      ["isDebug", isDebug ? "true" : undefined],
+    ]);
+    const response = await this.requestCloudResponse(
+      this.cloudUrl(`/v1/cloud/kv/${encodeURIComponent(cleanNs)}${qs ? `?${qs}` : ""}`),
+      { method: "GET" },
+      { timeoutMs: options.timeoutMs, signal: options.signal },
+    );
+    return response.json() as Promise<CloudKvQueryResponse<T>>;
+  }
+
+  async createCloudShare<T = JsonValue>(
+    data: T,
+    options: CloudShareCreateOptions = {},
+  ): Promise<CloudShareCreateResult> {
+    this.ensureClientOpen();
+    if (data === undefined) throw new Error("data is required");
+    const userId = await this.resolveLeaderboardUserId(options.userId);
+    const isDebug = options.isDebug ?? this.tracker.isDebugEnabled();
+    const body: Record<string, unknown> = { data, userId };
+    if (options.category !== undefined) body.category = options.category;
+    if (options.ttlSeconds !== undefined) body.ttlSeconds = options.ttlSeconds;
+    if (isDebug) body.isDebug = true;
+    const response = await this.requestCloudResponse(
+      this.cloudUrl("/v1/cloud/shares"),
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-GameAlgo-User-Id": userId,
+        },
+        body: JSON.stringify(body),
+      },
+      { timeoutMs: options.timeoutMs, signal: options.signal },
+    );
+    return response.json() as Promise<CloudShareCreateResult>;
+  }
+
+  async getCloudShare<T = JsonValue>(
+    code: string,
+    options: CloudShareGetOptions = {},
+  ): Promise<CloudShareReadResult<T>> {
+    this.ensureClientOpen();
+    const cleanCode = clean(code);
+    if (!cleanCode) throw new Error("code is required");
+    const isDebug = options.isDebug ?? this.tracker.isDebugEnabled();
+    const cacheKey = `share\0${isDebug ? "test" : "prod"}\0${cleanCode.toUpperCase()}`;
+    const cached = options.bypassCache ? undefined : this.cloudEtagCache.get(cacheKey);
+    const headers: Record<string, string> = {};
+    if (cached?.etag) headers["If-None-Match"] = cached.etag;
+    const qs = buildLeaderboardQueryString([["isDebug", isDebug ? "true" : undefined]]);
+    try {
+      const response = await this.requestCloudResponse(
+        this.cloudUrl(`/v1/cloud/shares/${encodeURIComponent(cleanCode)}${qs ? `?${qs}` : ""}`),
+        { method: "GET", ...(Object.keys(headers).length ? { headers } : {}) },
+        { timeoutMs: options.timeoutMs, signal: options.signal },
+      );
+      const body = await response.json() as CloudShareReadResult<T>;
+      const etag = clean(response.headers?.get?.("etag")) ?? undefined;
+      if (etag) this.setCloudEtagCache(cacheKey, etag, body);
+      return { ...body, ...(etag ? { etag } : {}), notModified: false };
+    } catch (error) {
+      if (error instanceof GameAlgoApiError && error.status === 304 && cached) {
+        const cloned = cloneJsonValue(cached.value) as CloudShareReadResult<T>;
+        return { ...cloned, etag: cached.etag, notModified: true };
+      }
+      throw error;
+    }
+  }
+
+  async invokeCloudAction<T = JsonValue>(
+    actionName: string,
+    input?: Record<string, unknown> | JsonValue,
+    options: CloudActionInvokeOptions = {},
+  ): Promise<CloudActionInvokeResult<T>> {
+    this.ensureClientOpen();
+    const cleanAction = clean(actionName);
+    if (!cleanAction) throw new Error("actionName is required");
+    const userId = await this.resolveLeaderboardUserId(options.userId);
+    const isDebug = options.isDebug ?? this.tracker.isDebugEnabled();
+    const requestId = clean(options.requestId);
+    const body: Record<string, unknown> = { userId };
+    if (input !== undefined) body.input = input;
+    if (requestId) body.requestId = requestId;
+    if (isDebug) body.isDebug = true;
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      "X-GameAlgo-User-Id": userId,
+    };
+    if (requestId) headers["X-GameAlgo-Idempotency-Key"] = requestId;
+
+    const maxRetries = requestId && options.retryOnInProgress !== false
+      ? Math.max(0, Math.min(5, Number.isInteger(options.inProgressRetries) ? options.inProgressRetries! : 2))
+      : 0;
+
+    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      try {
+        const response = await this.requestCloudResponse(
+          this.cloudUrl(`/v1/cloud/actions/${encodeURIComponent(cleanAction)}`),
+          { method: "POST", headers, body: JSON.stringify(body) },
+          { timeoutMs: options.timeoutMs, signal: options.signal },
+        );
+        return response.json() as Promise<CloudActionInvokeResult<T>>;
+      } catch (error) {
+        if (
+          attempt < maxRetries
+          && error instanceof GameAlgoApiError
+          && error.status === 409
+          && error.code === "action_in_progress"
+        ) {
+          await sleepWithAbort(150 * (attempt + 1), options.signal);
+          continue;
+        }
+        throw error;
+      }
+    }
+    throw new GameAlgoApiError(409, "Cloud action still in progress", "action_in_progress");
+  }
+
+  private ensureClientOpen(): void {
+    if (this.tracker.isClosed()) {
+      throw new GameAlgoApiError(0, "GameAlgo client is closed", "client_closed");
+    }
+  }
+
+  private cloudSaveCacheKey(isDebug: boolean, userId: string, scope: string, slot: string): string {
+    return `save\0${isDebug ? "test" : "prod"}\0${userId}\0${scope}\0${slot}`;
+  }
+
+  private setCloudEtagCache(key: string, etag: string, value: unknown): void {
+    this.cloudEtagCache.delete(key);
+    this.cloudEtagCache.set(key, { etag, value: cloneJsonValue(value) });
+    if (this.cloudEtagCache.size > 256) {
+      const oldestKey = this.cloudEtagCache.keys().next().value;
+      if (oldestKey !== undefined) this.cloudEtagCache.delete(oldestKey);
+    }
+  }
+
+  private async requestCloudResponse(
+    url: string,
+    init: GameAlgoHttpRequest,
+    options: { timeoutMs?: number; signal?: AbortSignal } = {},
+  ): Promise<GameAlgoHttpResponse> {
+    this.ensureClientOpen();
+    if (options.signal?.aborted) {
+      throw new GameAlgoApiError(0, "Cloud request aborted", "request_aborted");
+    }
+    const timeoutMs = options.timeoutMs !== undefined && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? Math.floor(options.timeoutMs)
+      : 10_000;
+    const controller = typeof AbortController === "function" ? new AbortController() : undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        reject(new GameAlgoApiError(0, `HTTP request timed out after ${timeoutMs}ms`, "request_timeout"));
+        controller?.abort();
+      }, timeoutMs);
+      timer.unref?.();
+      if (options.signal) {
+        onAbort = () => {
+          reject(new GameAlgoApiError(0, "Cloud request aborted", "request_aborted"));
+          controller?.abort();
+        };
+        options.signal.addEventListener("abort", onAbort, { once: true });
+      }
+    });
+
+    const request = this.request(url, {
+      ...init,
+      ...(controller ? { signal: controller.signal } : options.signal ? { signal: options.signal } : {}),
+    });
+    void request.catch(() => undefined);
+    try {
+      return await Promise.race([request, deadline]);
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (options.signal && onAbort) {
+        options.signal.removeEventListener("abort", onAbort);
+      }
+    }
+  }
+
   private url(path: string): string {
     return `${normalizedBaseUrl(this.baseUrl)}/${path.replace(/^\/+/, "")}`;
+  }
+
+  private cloudUrl(path: string): string {
+    return `${normalizedBaseUrl(this.cloudBaseUrl)}/${path.replace(/^\/+/, "")}`;
   }
 
   private async requestJson<T>(url: string, init: GameAlgoHttpRequest): Promise<T> {
@@ -3291,13 +3784,52 @@ function scriptCacheKey(script: ConfigFileRef): string {
 
 async function apiError(response: GameAlgoHttpResponse): Promise<GameAlgoApiError> {
   const fallback = `GameAlgo API returned ${response.status}`;
-  const retryAfterMs = parseRetryAfterMs(response.headers?.get?.("retry-after"));
+  let retryAfterMs = parseRetryAfterMs(response.headers?.get?.("retry-after"));
   try {
-    const payload = await response.json() as { error?: string; message?: string };
-    return new GameAlgoApiError(response.status, payload.message ?? payload.error ?? fallback, payload.error, retryAfterMs);
+    const raw = await response.json();
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      const payload = raw as Record<string, unknown>;
+      const code = typeof payload.error === "string" ? payload.error : undefined;
+      const message = typeof payload.message === "string" ? payload.message : (code ?? fallback);
+      if (retryAfterMs === undefined && payload.details && typeof payload.details === "object") {
+        const rawRetry = (payload.details as Record<string, unknown>).retryAfterMs;
+        if (typeof rawRetry === "number" && Number.isFinite(rawRetry) && rawRetry >= 0) {
+          retryAfterMs = Math.min(60_000, Math.round(rawRetry));
+        }
+      }
+      return new GameAlgoApiError(response.status, message, code, retryAfterMs, payload);
+    }
+    return new GameAlgoApiError(response.status, fallback, undefined, retryAfterMs);
   } catch {
     return new GameAlgoApiError(response.status, fallback, undefined, retryAfterMs);
   }
+}
+
+function cloneJsonValue<T>(value: T): T {
+  if (value === null || typeof value !== "object") return value;
+  try {
+    return JSON.parse(JSON.stringify(value)) as T;
+  } catch {
+    return value;
+  }
+}
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(new GameAlgoApiError(0, "Cloud request aborted", "request_aborted"));
+  }
+  return new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    timer.unref?.();
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new GameAlgoApiError(0, "Cloud request aborted", "request_aborted"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 function parseRetryAfterMs(header: string | null | undefined): number | undefined {

@@ -203,6 +203,9 @@ local state_ = {
     currencyDeferredSummaries = {},
     leaderboardBestCache = {},
     leaderboardSubmitSeq = 0,
+    cloudBaseUrl = nil,
+    cloudEtagCache = {},
+    cloudEtagOrder = {},
     backgroundWillSnapshotPending = false,
     pendingIdleRotation = false,
     pendingIdleRotationNextRetryAtMs = nil,
@@ -2808,6 +2811,8 @@ function GameAlgo.Init(options)
         state_.storage:Shutdown()
     end
     state_.baseUrl = options.baseUrl or CONST.DEFAULT_BASE_URL
+    local cloudBase = type(options.cloudBaseUrl) == "string" and adFunnel_.trimText(options.cloudBaseUrl) or ""
+    state_.cloudBaseUrl = cloudBase ~= "" and cloudBase or nil
     state_.gameKey = options.gameKey
     state_.appVersion = options.appVersion
     state_.experimentIntegrationVersion = integrationVersion
@@ -2885,6 +2890,8 @@ function GameAlgo.Init(options)
     state_.currencyDeferredSummaries = {}
     state_.leaderboardBestCache = {}
     state_.leaderboardSubmitSeq = 0
+    state_.cloudEtagCache = {}
+    state_.cloudEtagOrder = {}
     state_.backgroundWillSnapshotPending = false
     state_.pendingIdleRotation = false
     state_.pendingIdleRotationNextRetryAtMs = nil
@@ -5504,6 +5511,583 @@ function GameAlgo.GetMyRank(boardKey, options, callback)
     })
     adFunnel_.leaderboard.dispatchHttp("GET", "/v1/leaderboards/" .. urlEncode(key) .. "/me" .. query, nil, callback)
     return true
+end
+
+-- =========================================================================
+-- Cloud Backend V1 (L1 Cloud Saves, Shared KV, Short-Code Shares, L2 Actions)
+-- =========================================================================
+
+adFunnel_.cloud = {}
+
+function adFunnel_.cloud.cloneValue(value, depth)
+    depth = depth or 0
+    if type(value) ~= "table" or depth > 32 then return value end
+    local copy = {}
+    for k, v in pairs(value) do
+        copy[k] = adFunnel_.cloud.cloneValue(v, depth + 1)
+    end
+    return copy
+end
+
+function adFunnel_.cloud.getHeader(response, targetName)
+    if type(response) ~= "table" then return nil end
+    local headers = response.headers
+    if type(headers) ~= "table" then return nil end
+    local lower = string.lower(targetName)
+    for k, v in pairs(headers) do
+        if type(k) == "string" and string.lower(k) == lower and v ~= nil and tostring(v) ~= "" then
+            return tostring(v)
+        end
+    end
+    return nil
+end
+
+function adFunnel_.cloud.cacheGet(cacheKey)
+    if type(state_.cloudEtagCache) ~= "table" then return nil end
+    return state_.cloudEtagCache[cacheKey]
+end
+
+function adFunnel_.cloud.cacheSet(cacheKey, etag, value)
+    if type(etag) ~= "string" or etag == "" then return end
+    if type(state_.cloudEtagCache) ~= "table" then state_.cloudEtagCache = {} end
+    if type(state_.cloudEtagOrder) ~= "table" then state_.cloudEtagOrder = {} end
+    if state_.cloudEtagCache[cacheKey] == nil then
+        table.insert(state_.cloudEtagOrder, cacheKey)
+    end
+    state_.cloudEtagCache[cacheKey] = {
+        etag = etag,
+        value = adFunnel_.cloud.cloneValue(value),
+    }
+    while #state_.cloudEtagOrder > 128 do
+        local oldest = table.remove(state_.cloudEtagOrder, 1)
+        if oldest ~= nil then state_.cloudEtagCache[oldest] = nil end
+    end
+end
+
+function adFunnel_.cloud.cacheDelete(cacheKey)
+    if type(state_.cloudEtagCache) == "table" then
+        state_.cloudEtagCache[cacheKey] = nil
+    end
+end
+
+function adFunnel_.cloud.saveCacheKey(isDebug, userId, scope, slot)
+    return "save\0" .. (isDebug and "test" or "prod") .. "\0" .. tostring(userId or "") .. "\0" .. tostring(scope or "public") .. "\0" .. tostring(slot or "")
+end
+
+function adFunnel_.cloud.isNonNegInt(value)
+    return adFunnel_.leaderboard.isFiniteNumber(value) and value >= 0 and math.floor(value) == value
+end
+
+function adFunnel_.cloud.dispatchHttp(method, path, bodyTable, extraHeaders, options, callback, onResponse)
+    local generation = state_.lifecycleGeneration
+    local headers = {
+        ["X-GameAlgo-Key"] = state_.gameKey,
+        ["Accept"] = "application/json",
+    }
+    if type(extraHeaders) == "table" then
+        for k, v in pairs(extraHeaders) do
+            if v ~= nil and tostring(v) ~= "" then
+                headers[k] = tostring(v)
+            end
+        end
+    end
+
+    local body = nil
+    if bodyTable ~= nil then
+        local encodeOk, encoded = pcall(cjson.encode, bodyTable)
+        if not encodeOk then
+            safeCallback(callback, "Failed to encode cloud request JSON: " .. tostring(encoded), nil, nil)
+            return false
+        end
+        headers["Content-Type"] = "application/json"
+        body = encoded
+    end
+
+    local baseUrl = state_.cloudBaseUrl or state_.baseUrl
+    local timeoutMs = type(options) == "table" and adFunnel_.leaderboard.isFiniteNumber(options.timeoutMs) and options.timeoutMs > 0
+        and math.floor(options.timeoutMs) or 10000
+
+    local settled = false
+    local function handleResult(transportErr, response)
+        if settled then return end
+        settled = true
+        if generation ~= state_.lifecycleGeneration then
+            safeCallback(callback, "SDK reinitialized during cloud request", nil, { status = 0 })
+            return
+        end
+        local status = type(response) == "table" and tonumber(response.status) or 0
+        local decoded = nil
+        if type(response) == "table" and type(response.body) == "string" and response.body ~= "" then
+            local ok, parsed = pcall(cjson.decode, response.body)
+            if ok then decoded = parsed end
+        end
+        if onResponse then
+            local handled = onResponse(status, decoded, response, transportErr)
+            if handled == true then return end
+        end
+        if status >= 200 and status < 300 and type(decoded) == "table" then
+            safeCallback(callback, nil, decoded, response)
+            return
+        end
+        local errMsg = (type(decoded) == "table" and (decoded.message or decoded.error))
+            or (transportErr and tostring(transportErr))
+            or ("cloud request failed (status=" .. tostring(status) .. ")")
+        safeCallback(callback, tostring(errMsg), decoded, response)
+    end
+
+    local reqOk, reqErr = pcall(function()
+        return state_.transport.Request({
+            method = method,
+            url = trimSlash(baseUrl) .. path,
+            headers = headers,
+            body = body,
+            timeoutMs = timeoutMs,
+        }, handleResult)
+    end)
+    if not reqOk then
+        handleResult(tostring(reqErr), nil)
+        return false
+    end
+    return true
+end
+
+--- Lists active cloud save slot metadata for the current player.
+---@param options table|function|nil Optional `{ scope, isDebug, userId, timeoutMs }` or callback.
+---@param callback function|nil Callback `(err, result, response)`.
+function GameAlgo.ListCloudSaves(options, callback)
+    if type(options) == "function" and callback == nil then
+        callback = options
+        options = nil
+    end
+    options = type(options) == "table" and options or {}
+    if not state_.gameKey or state_.gameKey == "" or not state_.transport then
+        safeCallback(callback, "GameAlgo.Init must be called before ListCloudSaves", nil, nil)
+        return false
+    end
+    local userId = adFunnel_.trimText(options.userId or state_.userId)
+    if userId == "" then
+        safeCallback(callback, "userId is required", nil, nil)
+        return false
+    end
+    local isDebug = options.isDebug
+    if isDebug == nil then isDebug = state_.isDebug == true end
+    local query = adFunnel_.leaderboard.buildQuery({
+        { "scope", options.scope },
+        { "isDebug", isDebug and "true" or nil },
+    })
+    return adFunnel_.cloud.dispatchHttp("GET", "/v1/cloud/saves" .. query, nil, { ["X-GameAlgo-User-Id"] = userId }, options, callback)
+end
+
+--- Reads a cloud save slot with automatic in-memory ETag / 304 caching.
+---@param slot string Save slot name (e.g. "main").
+---@param options table|function|nil Optional `{ scope, bypassCache, isDebug, userId, timeoutMs }` or callback.
+---@param callback function|nil Callback `(err, result, response)`.
+function GameAlgo.GetCloudSave(slot, options, callback)
+    if type(options) == "function" and callback == nil then
+        callback = options
+        options = nil
+    end
+    options = type(options) == "table" and options or {}
+    if not state_.gameKey or state_.gameKey == "" or not state_.transport then
+        safeCallback(callback, "GameAlgo.Init must be called before GetCloudSave", nil, nil)
+        return false
+    end
+    local cleanSlot = adFunnel_.trimText(slot)
+    if cleanSlot == "" then
+        safeCallback(callback, "slot is required", nil, nil)
+        return false
+    end
+    local userId = adFunnel_.trimText(options.userId or state_.userId)
+    if userId == "" then
+        safeCallback(callback, "userId is required", nil, nil)
+        return false
+    end
+    local scope = type(options.scope) == "string" and adFunnel_.trimText(options.scope) or "public"
+    if scope == "" then scope = "public" end
+    local isDebug = options.isDebug
+    if isDebug == nil then isDebug = state_.isDebug == true end
+    local cacheKey = adFunnel_.cloud.saveCacheKey(isDebug, userId, scope, cleanSlot)
+    local cached = options.bypassCache ~= true and adFunnel_.cloud.cacheGet(cacheKey) or nil
+    local headers = { ["X-GameAlgo-User-Id"] = userId }
+    if cached and cached.etag then headers["If-None-Match"] = cached.etag end
+    local query = adFunnel_.leaderboard.buildQuery({
+        { "scope", options.scope },
+        { "isDebug", isDebug and "true" or nil },
+    })
+    return adFunnel_.cloud.dispatchHttp("GET", "/v1/cloud/saves/" .. urlEncode(cleanSlot) .. query, nil, headers, options, callback, function(status, decoded, response)
+        if status == 304 and cached then
+            local result = adFunnel_.cloud.cloneValue(cached.value)
+            result.etag = cached.etag
+            result.notModified = true
+            safeCallback(callback, nil, result, response)
+            return true
+        end
+        if status >= 200 and status < 300 and type(decoded) == "table" then
+            local etag = adFunnel_.cloud.getHeader(response, "etag")
+            if decoded.exists == true and etag then
+                adFunnel_.cloud.cacheSet(cacheKey, etag, decoded)
+                decoded.etag = etag
+            elseif decoded.exists == false then
+                adFunnel_.cloud.cacheDelete(cacheKey)
+            end
+            decoded.notModified = false
+            safeCallback(callback, nil, decoded, response)
+            return true
+        end
+        return false
+    end)
+end
+
+--- Writes a public cloud save slot with optional CAS optimistic lock (`expectedRevision`).
+---@param slot string Save slot name.
+---@param data any JSON-serializable save payload.
+---@param options table|function|nil Optional `{ expectedRevision, scope, isDebug, userId, timeoutMs }` or callback.
+---@param callback function|nil Callback `(err, result, response)`. On 409 conflict, `result.current` carries latest server state.
+function GameAlgo.PutCloudSave(slot, data, options, callback)
+    if type(options) == "function" and callback == nil then
+        callback = options
+        options = nil
+    end
+    options = type(options) == "table" and options or {}
+    if not state_.gameKey or state_.gameKey == "" or not state_.transport then
+        safeCallback(callback, "GameAlgo.Init must be called before PutCloudSave", nil, nil)
+        return false
+    end
+    local cleanSlot = adFunnel_.trimText(slot)
+    if cleanSlot == "" then
+        safeCallback(callback, "slot is required", nil, nil)
+        return false
+    end
+    if data == nil then
+        safeCallback(callback, "data is required", nil, nil)
+        return false
+    end
+    if options.expectedRevision ~= nil and not adFunnel_.cloud.isNonNegInt(options.expectedRevision) then
+        safeCallback(callback, "expectedRevision must be a non-negative integer", nil, nil)
+        return false
+    end
+    local userId = adFunnel_.trimText(options.userId or state_.userId)
+    if userId == "" then
+        safeCallback(callback, "userId is required", nil, nil)
+        return false
+    end
+    local scope = type(options.scope) == "string" and adFunnel_.trimText(options.scope) or "public"
+    if scope == "" then scope = "public" end
+    local isDebug = options.isDebug
+    if isDebug == nil then isDebug = state_.isDebug == true end
+    local body = { data = data, userId = userId }
+    if options.scope ~= nil then body.scope = options.scope end
+    if options.expectedRevision ~= nil then body.expectedRevision = options.expectedRevision end
+    if isDebug then body.isDebug = true end
+    local cacheKey = adFunnel_.cloud.saveCacheKey(isDebug, userId, scope, cleanSlot)
+    return adFunnel_.cloud.dispatchHttp("PUT", "/v1/cloud/saves/" .. urlEncode(cleanSlot), body, { ["X-GameAlgo-User-Id"] = userId }, options, callback, function(status)
+        if status >= 200 and status < 300 then
+            adFunnel_.cloud.cacheDelete(cacheKey)
+        end
+        return false
+    end)
+end
+
+--- Soft-deletes a public cloud save slot, creating a monotonic tombstone.
+---@param slot string Save slot name.
+---@param options table|function|nil Optional `{ expectedRevision, scope, isDebug, userId, timeoutMs }` or callback.
+---@param callback function|nil Callback `(err, result, response)`.
+function GameAlgo.DeleteCloudSave(slot, options, callback)
+    if type(options) == "function" and callback == nil then
+        callback = options
+        options = nil
+    end
+    options = type(options) == "table" and options or {}
+    if not state_.gameKey or state_.gameKey == "" or not state_.transport then
+        safeCallback(callback, "GameAlgo.Init must be called before DeleteCloudSave", nil, nil)
+        return false
+    end
+    local cleanSlot = adFunnel_.trimText(slot)
+    if cleanSlot == "" then
+        safeCallback(callback, "slot is required", nil, nil)
+        return false
+    end
+    if options.expectedRevision ~= nil and not adFunnel_.cloud.isNonNegInt(options.expectedRevision) then
+        safeCallback(callback, "expectedRevision must be a non-negative integer", nil, nil)
+        return false
+    end
+    local userId = adFunnel_.trimText(options.userId or state_.userId)
+    if userId == "" then
+        safeCallback(callback, "userId is required", nil, nil)
+        return false
+    end
+    local scope = type(options.scope) == "string" and adFunnel_.trimText(options.scope) or "public"
+    if scope == "" then scope = "public" end
+    local isDebug = options.isDebug
+    if isDebug == nil then isDebug = state_.isDebug == true end
+    local query = adFunnel_.leaderboard.buildQuery({
+        { "scope", options.scope },
+        { "expectedRevision", options.expectedRevision },
+        { "isDebug", isDebug and "true" or nil },
+    })
+    local cacheKey = adFunnel_.cloud.saveCacheKey(isDebug, userId, scope, cleanSlot)
+    return adFunnel_.cloud.dispatchHttp("DELETE", "/v1/cloud/saves/" .. urlEncode(cleanSlot) .. query, nil, { ["X-GameAlgo-User-Id"] = userId }, options, callback, function(status)
+        if status >= 200 and status < 300 then
+            adFunnel_.cloud.cacheDelete(cacheKey)
+        end
+        return false
+    end)
+end
+
+--- Reads a single public shared KV entry with automatic ETag / 304 caching.
+---@param namespace string KV namespace (cannot start with `_`).
+---@param key string Item key.
+---@param options table|function|nil Optional `{ bypassCache, isDebug, timeoutMs }` or callback.
+---@param callback function|nil Callback `(err, result, response)`.
+function GameAlgo.GetCloudKv(namespace, key, options, callback)
+    if type(options) == "function" and callback == nil then
+        callback = options
+        options = nil
+    end
+    options = type(options) == "table" and options or {}
+    if not state_.gameKey or state_.gameKey == "" or not state_.transport then
+        safeCallback(callback, "GameAlgo.Init must be called before GetCloudKv", nil, nil)
+        return false
+    end
+    local cleanNs = adFunnel_.trimText(namespace)
+    local cleanKey = adFunnel_.trimText(key)
+    if cleanNs == "" then
+        safeCallback(callback, "namespace is required", nil, nil)
+        return false
+    end
+    if cleanKey == "" then
+        safeCallback(callback, "key is required", nil, nil)
+        return false
+    end
+    local isDebug = options.isDebug
+    if isDebug == nil then isDebug = state_.isDebug == true end
+    local cacheKey = "kv\0" .. (isDebug and "test" or "prod") .. "\0" .. cleanNs .. "\0" .. cleanKey
+    local cached = options.bypassCache ~= true and adFunnel_.cloud.cacheGet(cacheKey) or nil
+    local headers = {}
+    if cached and cached.etag then headers["If-None-Match"] = cached.etag end
+    local query = adFunnel_.leaderboard.buildQuery({
+        { "isDebug", isDebug and "true" or nil },
+    })
+    return adFunnel_.cloud.dispatchHttp("GET", "/v1/cloud/kv/" .. urlEncode(cleanNs) .. "/" .. urlEncode(cleanKey) .. query, nil, headers, options, callback, function(status, decoded, response)
+        if status == 304 and cached then
+            local result = adFunnel_.cloud.cloneValue(cached.value)
+            result.etag = cached.etag
+            result.notModified = true
+            safeCallback(callback, nil, result, response)
+            return true
+        end
+        if status >= 200 and status < 300 and type(decoded) == "table" then
+            local etag = adFunnel_.cloud.getHeader(response, "etag")
+            if etag then
+                adFunnel_.cloud.cacheSet(cacheKey, etag, decoded)
+                decoded.etag = etag
+            end
+            decoded.notModified = false
+            safeCallback(callback, nil, decoded, response)
+            return true
+        end
+        return false
+    end)
+end
+
+--- Batch reads up to 20 public shared KV entries in a namespace.
+---@param namespace string KV namespace.
+---@param keys table Array of 1..20 key strings.
+---@param options table|function|nil Optional `{ isDebug, timeoutMs }` or callback.
+---@param callback function|nil Callback `(err, result, response)`.
+function GameAlgo.MgetCloudKv(namespace, keys, options, callback)
+    if type(options) == "function" and callback == nil then
+        callback = options
+        options = nil
+    end
+    options = type(options) == "table" and options or {}
+    if not state_.gameKey or state_.gameKey == "" or not state_.transport then
+        safeCallback(callback, "GameAlgo.Init must be called before MgetCloudKv", nil, nil)
+        return false
+    end
+    local cleanNs = adFunnel_.trimText(namespace)
+    if cleanNs == "" then
+        safeCallback(callback, "namespace is required", nil, nil)
+        return false
+    end
+    if type(keys) ~= "table" or #keys == 0 then
+        safeCallback(callback, "keys must contain at least one key", nil, nil)
+        return false
+    end
+    if #keys > 20 then
+        safeCallback(callback, "MgetCloudKv supports at most 20 keys", nil, nil)
+        return false
+    end
+    local cleaned = {}
+    for i = 1, #keys do
+        local k = adFunnel_.trimText(keys[i])
+        if k == "" then
+            safeCallback(callback, "keys must not contain empty strings", nil, nil)
+            return false
+        end
+        cleaned[i] = k
+    end
+    local isDebug = options.isDebug
+    if isDebug == nil then isDebug = state_.isDebug == true end
+    local query = adFunnel_.leaderboard.buildQuery({
+        { "keys", table.concat(cleaned, ",") },
+        { "isDebug", isDebug and "true" or nil },
+    })
+    return adFunnel_.cloud.dispatchHttp("GET", "/v1/cloud/kv/" .. urlEncode(cleanNs) .. query, nil, nil, options, callback)
+end
+
+--- Queries public shared KV entries by numeric `scoreIndex` range.
+---@param namespace string KV namespace.
+---@param options table|function|nil Optional `{ minScore, maxScore, order, limit, isDebug, timeoutMs }` or callback.
+---@param callback function|nil Callback `(err, result, response)`.
+function GameAlgo.QueryCloudKvByScore(namespace, options, callback)
+    if type(options) == "function" and callback == nil then
+        callback = options
+        options = nil
+    end
+    options = type(options) == "table" and options or {}
+    if not state_.gameKey or state_.gameKey == "" or not state_.transport then
+        safeCallback(callback, "GameAlgo.Init must be called before QueryCloudKvByScore", nil, nil)
+        return false
+    end
+    local cleanNs = adFunnel_.trimText(namespace)
+    if cleanNs == "" then
+        safeCallback(callback, "namespace is required", nil, nil)
+        return false
+    end
+    local isDebug = options.isDebug
+    if isDebug == nil then isDebug = state_.isDebug == true end
+    local query = adFunnel_.leaderboard.buildQuery({
+        { "minScore", options.minScore },
+        { "maxScore", options.maxScore },
+        { "order", options.order },
+        { "limit", options.limit },
+        { "isDebug", isDebug and "true" or nil },
+    })
+    return adFunnel_.cloud.dispatchHttp("GET", "/v1/cloud/kv/" .. urlEncode(cleanNs) .. query, nil, nil, options, callback)
+end
+
+--- Creates an immutable short-code share (blueprint, deck, outfit, replay, etc.).
+---@param data any JSON-serializable share payload (<= 128 KB raw).
+---@param options table|function|nil Optional `{ category, ttlSeconds, isDebug, userId, timeoutMs }` or callback.
+---@param callback function|nil Callback `(err, result, response)`.
+function GameAlgo.CreateCloudShare(data, options, callback)
+    if type(options) == "function" and callback == nil then
+        callback = options
+        options = nil
+    end
+    options = type(options) == "table" and options or {}
+    if not state_.gameKey or state_.gameKey == "" or not state_.transport then
+        safeCallback(callback, "GameAlgo.Init must be called before CreateCloudShare", nil, nil)
+        return false
+    end
+    if data == nil then
+        safeCallback(callback, "data is required", nil, nil)
+        return false
+    end
+    local userId = adFunnel_.trimText(options.userId or state_.userId)
+    if userId == "" then
+        safeCallback(callback, "userId is required", nil, nil)
+        return false
+    end
+    local isDebug = options.isDebug
+    if isDebug == nil then isDebug = state_.isDebug == true end
+    local body = { data = data, userId = userId }
+    if options.category ~= nil then body.category = tostring(options.category) end
+    if options.ttlSeconds ~= nil then body.ttlSeconds = options.ttlSeconds end
+    if isDebug then body.isDebug = true end
+    return adFunnel_.cloud.dispatchHttp("POST", "/v1/cloud/shares", body, { ["X-GameAlgo-User-Id"] = userId }, options, callback)
+end
+
+--- Publicly reads a short-code share by code (no userId required, ETag / 304 cached).
+---@param code string Share code (e.g. "8CNMN8GB").
+---@param options table|function|nil Optional `{ bypassCache, isDebug, timeoutMs }` or callback.
+---@param callback function|nil Callback `(err, result, response)`.
+function GameAlgo.GetCloudShare(code, options, callback)
+    if type(options) == "function" and callback == nil then
+        callback = options
+        options = nil
+    end
+    options = type(options) == "table" and options or {}
+    if not state_.gameKey or state_.gameKey == "" or not state_.transport then
+        safeCallback(callback, "GameAlgo.Init must be called before GetCloudShare", nil, nil)
+        return false
+    end
+    local cleanCode = adFunnel_.trimText(code)
+    if cleanCode == "" then
+        safeCallback(callback, "code is required", nil, nil)
+        return false
+    end
+    local isDebug = options.isDebug
+    if isDebug == nil then isDebug = state_.isDebug == true end
+    local cacheKey = "share\0" .. (isDebug and "test" or "prod") .. "\0" .. string.upper(cleanCode)
+    local cached = options.bypassCache ~= true and adFunnel_.cloud.cacheGet(cacheKey) or nil
+    local headers = {}
+    if cached and cached.etag then headers["If-None-Match"] = cached.etag end
+    local query = adFunnel_.leaderboard.buildQuery({
+        { "isDebug", isDebug and "true" or nil },
+    })
+    return adFunnel_.cloud.dispatchHttp("GET", "/v1/cloud/shares/" .. urlEncode(cleanCode) .. query, nil, headers, options, callback, function(status, decoded, response)
+        if status == 304 and cached then
+            local result = adFunnel_.cloud.cloneValue(cached.value)
+            result.etag = cached.etag
+            result.notModified = true
+            safeCallback(callback, nil, result, response)
+            return true
+        end
+        if status >= 200 and status < 300 and type(decoded) == "table" then
+            local etag = adFunnel_.cloud.getHeader(response, "etag")
+            if etag then
+                adFunnel_.cloud.cacheSet(cacheKey, etag, decoded)
+                decoded.etag = etag
+            end
+            decoded.notModified = false
+            safeCallback(callback, nil, decoded, response)
+            return true
+        end
+        return false
+    end)
+end
+
+--- Invokes a server-authoritative L2 Cloud Action running in the Rust QuickJS sandbox.
+---@param actionName string Registered action name in the active bundle.
+---@param input any Optional JSON-serializable input payload (<= 64 KB).
+---@param options table|function|nil Optional `{ requestId, isDebug, userId, timeoutMs }` or callback.
+---@param callback function|nil Callback `(err, result, response)`.
+function GameAlgo.InvokeCloudAction(actionName, input, options, callback)
+    if type(input) == "function" and options == nil and callback == nil then
+        callback = input
+        input = nil
+        options = nil
+    elseif type(options) == "function" and callback == nil then
+        callback = options
+        options = nil
+    end
+    options = type(options) == "table" and options or {}
+    if not state_.gameKey or state_.gameKey == "" or not state_.transport then
+        safeCallback(callback, "GameAlgo.Init must be called before InvokeCloudAction", nil, nil)
+        return false
+    end
+    local cleanAction = adFunnel_.trimText(actionName)
+    if cleanAction == "" then
+        safeCallback(callback, "actionName is required", nil, nil)
+        return false
+    end
+    local userId = adFunnel_.trimText(options.userId or state_.userId)
+    if userId == "" then
+        safeCallback(callback, "userId is required", nil, nil)
+        return false
+    end
+    local isDebug = options.isDebug
+    if isDebug == nil then isDebug = state_.isDebug == true end
+    local requestId = type(options.requestId) == "string" and adFunnel_.trimText(options.requestId) or ""
+    local body = { userId = userId }
+    if input ~= nil then body.input = input end
+    if requestId ~= "" then body.requestId = requestId end
+    if isDebug then body.isDebug = true end
+    local headers = { ["X-GameAlgo-User-Id"] = userId }
+    if requestId ~= "" then headers["X-GameAlgo-Idempotency-Key"] = requestId end
+    return adFunnel_.cloud.dispatchHttp("POST", "/v1/cloud/actions/" .. urlEncode(cleanAction), body, headers, options, callback)
 end
 
 function GameAlgo.Snapshot()

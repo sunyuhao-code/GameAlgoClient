@@ -46,6 +46,54 @@ export type MultiplayerProtocol = {
   decodeEvent(value: Uint8Array): { type: string; payload: Record<string, unknown> };
 };
 
+export type JsonRoomProtocolDefinition = {
+  id: string;
+  version: number;
+};
+
+/**
+ * JSON-framed protocol for L3 Server-Authoritative Rooms (`authority: "server"`),
+ * where the Rust QuickJS room bundle exchanges UTF-8 JSON payloads inside GA1 binary frames.
+ */
+export function defineJsonRoomProtocol(definition: JsonRoomProtocolDefinition): MultiplayerProtocol {
+  if (!/^[A-Za-z0-9._:-]{1,64}$/.test(definition.id)) throw new Error("protocol id is invalid");
+  if (!Number.isSafeInteger(definition.version) || definition.version < 1) throw new Error("protocol version must be positive");
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  const encodeJson = (value: Record<string, unknown>): Uint8Array => encoder.encode(JSON.stringify(value ?? {}));
+  const decodeJson = (value: Uint8Array): Record<string, unknown> => {
+    if (value.byteLength === 0) return {};
+    const parsed = JSON.parse(decoder.decode(value)) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+    return { value: parsed };
+  };
+  return {
+    id: definition.id,
+    version: definition.version,
+    hash: `ga1_${fnv1a64(JSON.stringify({ id: definition.id, version: definition.version, codec: "json" }))}`,
+    encodeRoomInit: encodeJson,
+    decodeRoomInit: decodeJson,
+    encodeSharedState: encodeJson,
+    decodeSharedState: decodeJson,
+    encodeSeatState: encodeJson,
+    decodeSeatState: decodeJson,
+    encodeHostState: encodeJson,
+    decodeHostState: decodeJson,
+    encodeInput: encodeJson,
+    decodeInput: decodeJson,
+    encodeEvent(type, value) {
+      return encodeJson({ type, ...(value ?? {}) });
+    },
+    decodeEvent(value) {
+      const payload = decodeJson(value);
+      const type = typeof payload.type === "string" && payload.type.trim() ? payload.type.trim() : "event";
+      return { type, payload };
+    },
+  };
+}
+
 export function defineMultiplayerProtocol(definition: MultiplayerProtocolDefinition): MultiplayerProtocol {
   if (!/^[A-Za-z0-9._:-]{1,64}$/.test(definition.id)) throw new Error("protocol id is invalid");
   if (!Number.isSafeInteger(definition.version) || definition.version < 1) throw new Error("protocol version must be positive");

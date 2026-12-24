@@ -799,7 +799,8 @@ function requestBodyBytes(body: BodyInit | null | undefined): number {
 }
 
 export { GameAlgoBrowserStorage } from "./browser-storage.ts";
-export { defineMultiplayerProtocol } from "./multiplayer-protocol.ts";
+export { defineJsonRoomProtocol, defineMultiplayerProtocol } from "./multiplayer-protocol.ts";
+export { SERVER_HOST_SEAT } from "./multiplayer-wire.ts";
 export {
   connectRoom,
   GameAlgoMatchmakingClient,
@@ -810,7 +811,7 @@ export {
   MultiplayerRoom,
 } from "./multiplayer.ts";
 export type { GameAlgoBrowserStorageOptions } from "./browser-storage.ts";
-export type { MultiplayerFieldSchema, MultiplayerPrimitive, MultiplayerProtocol, MultiplayerProtocolDefinition, MultiplayerStructSchema } from "./multiplayer-protocol.ts";
+export type { JsonRoomProtocolDefinition, MultiplayerFieldSchema, MultiplayerPrimitive, MultiplayerProtocol, MultiplayerProtocolDefinition, MultiplayerStructSchema } from "./multiplayer-protocol.ts";
 export type {
   ConnectRoomOptions,
   CreateLobbyOptions,
@@ -824,6 +825,7 @@ export type {
   LobbySummary,
   MatchedRoom,
   MatchJoinOptions,
+  MultiplayerAuthority,
   MultiplayerErrorPhase,
   MultiplayerRoomState,
   MultiplayerRoomMember,
@@ -831,6 +833,39 @@ export type {
   PlayerProfile,
 } from "./multiplayer.ts";
 export type {
+  CloudActionInvokeOptions,
+  CloudActionInvokeResult,
+  CloudKvBatchResponse,
+  CloudKvGetOptions,
+  CloudKvItem,
+  CloudKvMgetOptions,
+  CloudKvQueryByScoreOptions,
+  CloudKvQueryItem,
+  CloudKvQueryResponse,
+  CloudKvReadResult,
+  CloudKvSortOrder,
+  CloudPayloadEncoding,
+  CloudRequestOptions,
+  CloudSaveConflictCurrent,
+  CloudSaveDeleteOptions,
+  CloudSaveDeleteResult,
+  CloudSaveGetOptions,
+  CloudSaveListOptions,
+  CloudSaveListResponse,
+  CloudSavePutOptions,
+  CloudSaveReadResult,
+  CloudSaveScope,
+  CloudSaveSlotSummary,
+  CloudSaveUpdateOptions,
+  CloudSaveUpdater,
+  CloudSaveUpdaterMeta,
+  CloudSaveWriteResult,
+  CloudShareCreateOptions,
+  CloudShareCreateResult,
+  CloudShareGetOptions,
+  CloudShareReadResult,
+  CloudStorageEnv,
+  CloudUserRequestOptions,
   ConfigResponse,
   CurrencySource,
   CurrencySummaryPayload,

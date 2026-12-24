@@ -1,5 +1,6 @@
 export const MULTIPLAYER_FRAME_HEADER_BYTES = 20;
 export const NO_TARGET_SEAT = 0xff;
+export const SERVER_HOST_SEAT = 0xfe;
 
 export const MultiplayerMessageType = {
   roomInit: 1,
