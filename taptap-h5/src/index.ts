@@ -4,6 +4,7 @@ import type {
   CurrencySource,
   CurrencySummaryPayload,
   FetchConfigOptions,
+  GameAlgoFetch,
   GameAlgoRestClientOptions,
   GameAlgoStorage,
   GameAlgoHttpRequest,
@@ -17,6 +18,7 @@ import { GameAlgoMatchmakingClient } from "./multiplayer.ts";
 import { RewardVideoManager } from "../../rest-api/src/reward-video-manager.ts";
 import type { RewardVideoHost } from "../../rest-api/src/reward-video-ad.ts";
 import { TapTapTelemetryRouter, telemetryPath, type TapDbProperties } from "./telemetry-routing.ts";
+import { encodeUtf8 } from "../../rest-api/src/utf8.ts";
 import { fetchWithDeadline } from "./http-transport.ts";
 
 export const GAMEALGO_WEB_SDK_VERSION = "2.7.0";
@@ -85,7 +87,7 @@ export type GameAlgoWebClientOptions = Omit<
   GameAlgoRestClientOptions,
   "fetchImpl" | "platform" | "scriptRuntimeBinaryPath" | "storage" | "sdkVersion"
 > & {
-  fetchImpl?: typeof fetch;
+  fetchImpl?: typeof fetch | GameAlgoFetch;
   sdkVersion?: string;
   storage?: GameAlgoStorage;
   browserStorage?: GameAlgoBrowserStorageOptions;
@@ -138,15 +140,15 @@ export class GameAlgoWebClient extends GameAlgoRestClient {
     const storage = options.storage ?? new GameAlgoBrowserStorage(options.browserStorage);
     const browserFetch = options.fetchImpl ?? globalThis.fetch?.bind(globalThis);
     if (!browserFetch) throw new Error("fetch is required");
-    const fetchImpl: typeof fetch = (input, init = {}) => {
-      const url = typeof input === "string" || input instanceof URL ? String(input) : input.url;
+    const fetchImpl: GameAlgoFetch = (input, init = {}) => {
+      const url = typeof input === "string" ? input : typeof URL === "function" && (input as unknown) instanceof URL ? String(input) : (input as Request).url;
       const isEventBatch = /\/v1\/events\/batch(?:\?|$)/.test(url);
       const isConfig = /\/v1\/config(?:\?|$)/.test(url);
       const keepalive = isEventBatch && requestBodyBytes(init.body) <= WEB_KEEPALIVE_BODY_LIMIT_BYTES;
       const request = isEventBatch ? { ...init, keepalive } : init;
       return isEventBatch || isConfig
         ? fetchWithDeadline(browserFetch, input, request, isConfig ? 12_000 : 15_000, isConfig)
-        : browserFetch(input, request);
+        : (browserFetch as GameAlgoFetch)(input, request);
     };
     const sdkVersion = options.sdkVersion ?? GAMEALGO_WEB_SDK_VERSION;
     const scriptRuntime = options.scriptRuntime ?? {
@@ -205,7 +207,7 @@ export class GameAlgoWebClient extends GameAlgoRestClient {
       apiBaseUrl: options.baseUrl,
       gameKey: options.gameKey,
       controllerUrl: options.multiplayerControllerUrl,
-      fetchImpl,
+      fetchImpl: fetchImpl as unknown as typeof fetch,
       identity: async (userId, sessionId) => ({
         userId: (await this.userIdentity(userId)).userId,
         sessionId: sessionId?.trim() || this.tracker.currentSessionId(),
@@ -793,7 +795,7 @@ function cleanText(value: string | null | undefined): string | undefined {
 }
 
 function requestBodyBytes(body: BodyInit | null | undefined): number {
-  return typeof body === "string" ? new TextEncoder().encode(body).byteLength : Number.POSITIVE_INFINITY;
+  return typeof body === "string" ? encodeUtf8(body).byteLength : Number.POSITIVE_INFINITY;
 }
 
 export { GameAlgoBrowserStorage } from "./browser-storage.ts";

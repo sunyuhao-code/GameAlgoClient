@@ -390,3 +390,74 @@ test("H5 client requires a positive integer experimentIntegrationVersion", () =>
     );
   }
 });
+
+test("H5 client works with custom fetchImpl and storage when Response, TextEncoder and AbortController are absent", async () => {
+  const originalResponse = globalThis.Response;
+  const originalTextEncoder = globalThis.TextEncoder;
+  const originalAbortController = globalThis.AbortController;
+  const store = new Map<string, string>();
+  const uploaded: Array<{ url: string; events?: Array<{ eventType: string }> }> = [];
+  const customStorage = {
+    async getItem(key: string) { return store.get(key) ?? null; },
+    async setItem(key: string, value: string) { store.set(key, value); },
+    async removeItem(key: string) { store.delete(key); },
+  };
+  const customFetch = async (url: string, init?: { body?: string }) => {
+    if (url.endsWith("/v1/config")) {
+      const body = JSON.stringify({
+        contextId: "ctx-instant-no-globals",
+        gameId: "instant-game",
+        environment: "live",
+        configVersion: "1",
+        ttlSeconds: 60,
+        serverTime: "2026-12-24T00:00:00.000Z",
+        experiments: [],
+        configFiles: [],
+      });
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => "application/json" },
+        text: async () => body,
+        json: async () => JSON.parse(body),
+      };
+    }
+    if (url.endsWith("/v1/events/batch")) {
+      const parsed = JSON.parse(init?.body ?? "{}") as { events?: Array<{ eventType: string }> };
+      uploaded.push({ url, events: parsed.events });
+      const body = JSON.stringify({ ok: true, accepted: parsed.events?.length ?? 0, rejected: [] });
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => "application/json" },
+        text: async () => body,
+        json: async () => JSON.parse(body),
+      };
+    }
+    throw new Error(`unexpected url: ${url}`);
+  };
+
+  Object.defineProperty(globalThis, "Response", { value: undefined, configurable: true, writable: true });
+  Object.defineProperty(globalThis, "TextEncoder", { value: undefined, configurable: true, writable: true });
+  Object.defineProperty(globalThis, "AbortController", { value: undefined, configurable: true, writable: true });
+  try {
+    const client = new GameAlgoWebClient({
+      baseUrl: "https://gamealgo.example.com",
+      gameKey: "ga_live_instant",
+      experimentIntegrationVersion: 1,
+      fetchImpl: customFetch,
+      storage: customStorage,
+      autoLifecycle: false,
+      preloadConfigFiles: false,
+    });
+    assert.equal(await client.waitForReady(2_000), true);
+    assert.equal(client.tracker.trackMilestone("new_user", "进入第一关"), true);
+    await client.tracker.flush();
+    assert.ok(uploaded.some((req) => req.events?.some((event) => event.eventType === "milestone")));
+    client.close();
+  } finally {
+    Object.defineProperty(globalThis, "Response", { value: originalResponse, configurable: true, writable: true });
+    Object.defineProperty(globalThis, "TextEncoder", { value: originalTextEncoder, configurable: true, writable: true });
+    Object.defineProperty(globalThis, "AbortController", { value: originalAbortController, configurable: true, writable: true });
+  }
+});

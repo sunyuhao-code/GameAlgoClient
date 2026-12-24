@@ -194,9 +194,9 @@ export function createPerformanceMonitor(options: H5PerformanceOptions): H5Perfo
     // AbortSignal is cooperative. A timeout must not start more calls while the
     // previous sink is still running, even if that sink ignores cancellation.
     if (sinkAttempt) return "retry";
-    const controller = new AbortController();
+    const controller = typeof AbortController === "function" ? new AbortController() : undefined;
     let deadline: unknown;
-    const attempt = Promise.resolve().then(() => options.sink!(event, controller.signal)).catch(() => "retry" as const);
+    const attempt = Promise.resolve().then(() => options.sink!(event, controller?.signal as AbortSignal)).catch(() => "retry" as const);
     sinkAttempt = attempt;
     sinkTimedOut = false;
     const completion = attempt.then(result => {
@@ -211,7 +211,7 @@ export function createPerformanceMonitor(options: H5PerformanceOptions): H5Perfo
         new Promise<PerformanceSinkResult>(resolve => {
           deadline = runtime.setTimeout(() => {
             sinkTimedOut = true;
-            controller.abort();
+            controller?.abort();
             resolve("retry");
           }, sinkTimeout);
         }),
