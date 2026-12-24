@@ -530,3 +530,51 @@ GameAlgo.GetMyRank("endless_score", {
     end
 end)
 ```
+
+## 云后端（Pro / Enterprise）
+
+托管云后端（L1 云存档 / 短码分享 / 共享 KV 与 L2 权威云动作）**仅对 Pro / Enterprise 组织开放**，且 **`prod` 与 `test`（含 `isDebug = true`）环境统一校验**（Free 组织调用将返回 HTTP `403 forbidden`，响应体附带 `details.feature = "cloud_backend"`）。
+
+使用云后端需将 `Init` 中的 `baseUrl`（或单独传入 `cloudBaseUrl`）指向国内 `https://gamegrowth.dirichlet.cn`（海外 `https://gamegrowth.dirichlet.ai`）：
+
+```lua
+GameAlgo.Init({
+    baseUrl = "https://gamegrowth.dirichlet.cn", -- 或保留旧 baseUrl 并单独设置 cloudBaseUrl
+    gameKey = "ga_live_xxx",
+    experimentIntegrationVersion = 1,
+})
+
+-- 1. L1 云存档读写（支持 ETag/304 透明缓存与 expectedRevision CAS 乐观锁）
+GameAlgo.GetCloudSave("main", function(err, save)
+    if err then return end
+    local rev = save.revision or 0
+    local data = save.exists and save.data or { coins = 0, level = 1 }
+    data.coins = (data.coins or 0) + 50
+    GameAlgo.PutCloudSave("main", data, { expectedRevision = rev }, function(putErr, putRes)
+        if putErr and putRes and putRes.error == "revision_conflict" then
+            -- 冲突时服务端直接在 putRes.current 返回最新版本，可按需合并重试
+            print("版本冲突，服务端最新 rev:", putRes.current.revision)
+        end
+    end)
+end)
+
+-- 2. L1 不可变短码分享（蓝图 / 卡组 / 穿搭）与公开共享 KV 查询
+GameAlgo.CreateCloudShare({ deck = { 101, 204, 309 } }, { category = "deck" }, function(err, res)
+    if not err then
+        print("分享码:", res.code)
+        GameAlgo.GetCloudShare(res.code, function(_, loaded)
+            print("读取分享:", loaded and loaded.category)
+        end)
+    end
+end)
+GameAlgo.QueryCloudKvByScore("market", { minScore = 100, order = "desc", limit = 20 }, function(err, res)
+    if not err then print("命中条数:", #res.items) end
+end)
+
+-- 3. L2 权威云动作（Rust QuickJS 沙箱执行 + requestId 幂等防重）
+GameAlgo.InvokeCloudAction("gachaDraw", { cost = 100 }, { requestId = "draw_001" }, function(err, res)
+    if not err then
+        print("抽卡结果:", res.data and res.data.coins, "是否重放:", res.replayed)
+    end
+end)
+```

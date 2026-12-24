@@ -208,6 +208,8 @@ export type ContextIdentifierResponse = {
 
 export type GameAlgoRestClientOptions = {
   baseUrl: string;
+  /** Optional override base URL for Cloud Backend (`/v1/cloud/*`). Defaults to `baseUrl`. */
+  cloudBaseUrl?: string;
   gameKey: string;
   /** Existing game progress when first integrated. The first explicit value is persisted. */
   isOldUser?: boolean;
@@ -480,4 +482,222 @@ export type LeaderboardMyRankResponse = {
   totalPlayers: number;
   maxExactRank: number;
   me: LeaderboardMeView | null;
+};
+
+export type CloudStorageEnv = "prod" | "test";
+export type CloudSaveScope = "public" | "secure";
+export type CloudPayloadEncoding = "json" | "gzip+json";
+export type CloudKvSortOrder = "asc" | "desc";
+
+export type CloudRequestOptions = {
+  isDebug?: boolean;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+};
+
+export type CloudUserRequestOptions = CloudRequestOptions & {
+  userId?: string;
+};
+
+export type CloudSaveSlotSummary = {
+  gameId: string;
+  env: CloudStorageEnv;
+  userId: string;
+  scope: CloudSaveScope;
+  slot: string;
+  revision: number;
+  encoding: CloudPayloadEncoding;
+  rawBytes: number;
+  deletedAt: string | null;
+  updatedAt: string;
+};
+
+export type CloudSaveListOptions = CloudUserRequestOptions & {
+  scope?: CloudSaveScope;
+};
+
+export type CloudSaveListResponse = {
+  env: CloudStorageEnv;
+  userId: string;
+  saves: CloudSaveSlotSummary[];
+};
+
+export type CloudSaveGetOptions = CloudUserRequestOptions & {
+  scope?: CloudSaveScope;
+  /** Skip in-memory ETag / If-None-Match cache and fetch fresh JSON. */
+  bypassCache?: boolean;
+};
+
+export type CloudSaveReadResult<T = JsonValue> =
+  | {
+      scope: CloudSaveScope;
+      slot: string;
+      exists: true;
+      data: T;
+      revision: number;
+      rawBytes: number;
+      encoding: CloudPayloadEncoding;
+      deletedAt: null;
+      updatedAt: string;
+      etag?: string;
+      notModified?: boolean;
+    }
+  | {
+      scope: CloudSaveScope;
+      slot: string;
+      exists: false;
+      data: null;
+      revision: number;
+      deletedAt: string | null;
+      updatedAt: string | null;
+      etag?: undefined;
+      notModified?: false;
+    };
+
+export type CloudSavePutOptions = CloudUserRequestOptions & {
+  scope?: CloudSaveScope;
+  /** Optimistic-lock expected revision (`0` requires creating a brand-new slot). */
+  expectedRevision?: number;
+};
+
+export type CloudSaveWriteResult = {
+  scope: "public";
+  slot: string;
+  revision: number;
+  rawBytes: number;
+  encoding: CloudPayloadEncoding;
+  updatedAt: string;
+};
+
+export type CloudSaveConflictCurrent<T = JsonValue> = {
+  revision: number;
+  data: T | null;
+  deletedAt: string | null;
+  updatedAt: string | null;
+};
+
+export type CloudSaveUpdaterMeta = {
+  exists: boolean;
+  revision: number;
+  deletedAt: string | null;
+  updatedAt: string | null;
+};
+
+export type CloudSaveUpdater<T = JsonValue> = (
+  current: T | null,
+  meta: CloudSaveUpdaterMeta,
+) => T | Promise<T>;
+
+export type CloudSaveUpdateOptions = CloudUserRequestOptions & {
+  /** Max CAS conflict retries after initial attempt (default 3, max 10). */
+  maxRetries?: number;
+};
+
+export type CloudSaveDeleteOptions = CloudUserRequestOptions & {
+  scope?: CloudSaveScope;
+  expectedRevision?: number;
+};
+
+export type CloudSaveDeleteResult = {
+  deleted: boolean;
+  scope: "public";
+  slot: string;
+  revision: number;
+  deletedAt: string | null;
+};
+
+export type CloudKvGetOptions = CloudRequestOptions & {
+  /** Skip in-memory ETag / If-None-Match cache and fetch fresh JSON. */
+  bypassCache?: boolean;
+};
+
+export type CloudKvItem<T = JsonValue> = {
+  namespace: string;
+  key: string;
+  data: T;
+  revision: number;
+  score: number | null;
+  expiresAt: string | null;
+  updatedAt: string;
+};
+
+export type CloudKvReadResult<T = JsonValue> = CloudKvItem<T> & {
+  etag?: string;
+  notModified?: boolean;
+};
+
+export type CloudKvMgetOptions = CloudRequestOptions;
+
+export type CloudKvBatchResponse<T = JsonValue> = {
+  namespace: string;
+  items: CloudKvItem<T>[];
+};
+
+export type CloudKvQueryByScoreOptions = CloudRequestOptions & {
+  minScore?: number;
+  maxScore?: number;
+  order?: CloudKvSortOrder;
+  limit?: number;
+};
+
+export type CloudKvQueryItem<T = JsonValue> = {
+  key: string;
+  data: T;
+  score: number;
+  revision: number;
+  expiresAt: string | null;
+  updatedAt: string;
+};
+
+export type CloudKvQueryResponse<T = JsonValue> = {
+  namespace: string;
+  items: CloudKvQueryItem<T>[];
+};
+
+export type CloudShareCreateOptions = CloudUserRequestOptions & {
+  category?: string;
+  ttlSeconds?: number;
+};
+
+export type CloudShareCreateResult = {
+  code: string;
+  category: string;
+  deduplicated: boolean;
+  rawBytes: number;
+  expiresAt: string | null;
+  createdAt: string;
+};
+
+export type CloudShareGetOptions = CloudRequestOptions & {
+  /** Skip in-memory ETag / If-None-Match cache and fetch fresh JSON. */
+  bypassCache?: boolean;
+};
+
+export type CloudShareReadResult<T = JsonValue> = {
+  code: string;
+  category: string;
+  data: T;
+  rawBytes: number;
+  expiresAt: string | null;
+  createdAt: string;
+  etag?: string;
+  notModified?: boolean;
+};
+
+export type CloudActionInvokeOptions = CloudUserRequestOptions & {
+  /** Optional idempotency key (also forwarded as X-GameAlgo-Idempotency-Key). */
+  requestId?: string;
+  /** Retry briefly when server returns 409 action_in_progress for the same requestId (default true). */
+  retryOnInProgress?: boolean;
+  /** Number of retries for 409 action_in_progress (default 2, max 5). */
+  inProgressRetries?: number;
+};
+
+export type CloudActionInvokeResult<T = JsonValue> = {
+  ok: true;
+  action: string;
+  bundleId: string;
+  replayed: boolean;
+  data: T;
+  durationMs: number;
 };

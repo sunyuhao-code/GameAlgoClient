@@ -744,3 +744,38 @@ const myLastWeek = await gameAlgo.getMyRank("endless_score", {
   periodKey: "previous",
 });
 ```
+
+## Cloud Backend (Pro / Enterprise)
+
+Managed L1 Cloud Storage (saves, shared KV, short-code shares), L2 Cloud Actions (Rust QuickJS sandbox), and L3 Server-Authoritative Rooms require a **Pro or Enterprise** organization plan in **both `prod` and `test` (`isDebug: true`)** environments (Free plans receive HTTP `403 forbidden` with `details.feature = "cloud_backend"`).
+
+Use `https://gamegrowth.dirichlet.cn` (domestic) or `https://gamegrowth.dirichlet.ai` (global) as `baseUrl` (or pass `cloudBaseUrl` separately):
+
+```ts
+// L1: Cloud Saves with automatic weak ETag / 304 caching and CAS optimistic-lock retry
+const save = await gameAlgo.getCloudSave<{ coins: number; level: number }>("main");
+await gameAlgo.updateCloudSave<{ coins: number; level: number }>("main", (cur) => ({
+  coins: (cur?.coins ?? 0) + 100,
+  level: (cur?.level ?? 1) + 1,
+}));
+
+// L1: Short-code sharing (blueprints, decks, outfits, replays) & Shared KV
+const shared = await gameAlgo.createCloudShare({ deck: [101, 204, 309] }, { category: "deck" });
+const loaded = await gameAlgo.getCloudShare<{ deck: number[] }>(shared.code);
+const market = await gameAlgo.queryCloudKvByScore("market", { minScore: 100, order: "desc", limit: 20 });
+
+// L2: Server-authoritative Cloud Actions (Rust QuickJS sandbox + idempotency replay)
+const draw = await gameAlgo.invokeCloudAction<{ prize: string; coins: number }>(
+  "gachaDraw",
+  { poolId: "standard", count: 1 },
+  { requestId: `draw_${Date.now()}` },
+);
+
+// L3: Server-authoritative multiplayer rooms (`authority: "server"`)
+import { connectRoom, defineJsonRoomProtocol } from "@gamepropel/sdk-taptap-h5";
+const protocol = defineJsonRoomProtocol({ id: "doudizhu-l3", version: 1 });
+const room = await connectRoom(matchedRoom.relayUrl, matchedRoom.ticket, protocol);
+room.onState(({ sharedState, seatState }) => { /* public table + private hand */ });
+room.onEvent(({ type, payload }) => { /* broadcast or targeted server event */ });
+room.sendInput({ action: "play", cards: ["AS", "AH"] }, { reliable: true });
+```

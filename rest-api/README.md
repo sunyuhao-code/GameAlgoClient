@@ -381,6 +381,33 @@ node rest-api/examples/node/basic.ts
 
 H5 所复用的 `GameAlgoEventTracker.getForegroundTimeMs()` 只读取其累计前台采样值，跨 session 不归零；该采样器仅适用于 `platform: "web"`，其他 REST 平台辅助代码没有宿主前后台信息，不能用它替代原生 SDK 的同名接口。
 
+## 10. 云后端（Pro / Enterprise）
+
+托管云后端（L1 云存档 / 短码分享 / 共享 KV 与 L2 权威云动作）**仅对 Pro / Enterprise 组织开放**，且 **`prod` 与 `test`（含 `isDebug: true`）环境统一校验**（Free 组织将返回 HTTP `403 forbidden`，`details.feature = "cloud_backend"`）。
+
+云后端网关挂载在 `https://gamegrowth.dirichlet.cn`（国内）与 `https://gamegrowth.dirichlet.ai`（海外）；若主 `baseUrl` 仍保留旧域名，可在初始化时通过 `cloudBaseUrl` 单独指定：
+
+```ts
+const client = new GameAlgoRestClient({
+  baseUrl: "https://gamegrowth.dirichlet.cn",
+  // cloudBaseUrl: "https://gamegrowth.dirichlet.cn", // 可选覆盖
+  gameKey: "ga_live_xxx",
+  experimentIntegrationVersion: 1,
+});
+
+// L1 云存档（自动弱 ETag / 304 缓存 + CAS 乐观锁重试）
+const save = await client.getCloudSave<{ coins: number }>("main");
+await client.updateCloudSave<{ coins: number }>("main", (cur) => ({ coins: (cur?.coins ?? 0) + 100 }));
+
+// L1 共享 KV 与短码分享
+const items = await client.queryCloudKvByScore("market", { minScore: 100, order: "desc", limit: 20 });
+const share = await client.createCloudShare({ deck: [1, 2, 3] }, { category: "deck" });
+const loaded = await client.getCloudShare<{ deck: number[] }>(share.code);
+
+// L2 权威云动作（Rust QuickJS 沙箱 + requestId 幂等）
+const res = await client.invokeCloudAction<{ prize: string }>("gachaDraw", { cost: 100 }, { requestId: "req_001" });
+```
+
 ## Optional performance monitoring
 
 The independent performance module is disabled by default and starts only when

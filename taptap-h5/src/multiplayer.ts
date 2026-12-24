@@ -5,6 +5,7 @@ import {
   MultiplayerMessageType,
   NO_TARGET_SEAT,
   RELIABLE_INPUT_FLAG,
+  SERVER_HOST_SEAT,
 } from "./multiplayer-wire.ts";
 
 export type MultiplayerSocketFactory = (url: string) => WebSocket;
@@ -692,6 +693,8 @@ export type MultiplayerRoomState = {
   stateRevision: number;
 };
 
+export type MultiplayerAuthority = "host" | "server";
+
 export type MultiplayerRoomMember = {
   seat: number;
   userId?: string;
@@ -732,6 +735,7 @@ export class MultiplayerRoom {
   id = "";
   seat = -1;
   isHost = false;
+  authority: MultiplayerAuthority = "host";
   hostEpoch = 0;
   phase = "connecting";
   teamIndex?: number;
@@ -739,6 +743,10 @@ export class MultiplayerRoom {
   roster: MultiplayerRoomMember[] = [];
   readonly protocolId: string;
   readonly protocolVersion: number;
+
+  get isServerAuthoritative(): boolean {
+    return this.authority === "server";
+  }
 
   private socket?: WebSocket;
   private sessionToken?: string;
@@ -953,6 +961,24 @@ export class MultiplayerRoom {
   onClosed(listener: (value: RoomEventMap["closed"]) => void): () => void { return this.on("closed", listener); }
   onError(listener: (error: Error) => void): () => void { return this.on("error", listener); }
 
+  /**
+   * Sends a single discrete input directly (handy for turn-based L3 server-authoritative rooms).
+   * Returns the frame sequence number.
+   */
+  sendInput(value: Record<string, unknown>, options: { reliable?: boolean } = {}): number {
+    const payload = this.protocol.encodeInput(value);
+    const sequence = ++this.sequence;
+    this.sendFrame(
+      MultiplayerMessageType.inputBatch,
+      payload,
+      NO_TARGET_SEAT,
+      this.isServerAuthoritative ? 4 * 1024 : 512,
+      sequence,
+      options.reliable ? RELIABLE_INPUT_FLAG : 0,
+    );
+    return sequence;
+  }
+
   sendAggregatedInput(
     value: Record<string, unknown>,
     firstSequence: number,
@@ -964,7 +990,7 @@ export class MultiplayerRoom {
       MultiplayerMessageType.inputBatch,
       payload,
       NO_TARGET_SEAT,
-      512,
+      this.isServerAuthoritative ? 4 * 1024 : 512,
       lastSequence || firstSequence,
       options.reliable ? RELIABLE_INPUT_FLAG : 0,
     );
@@ -1068,7 +1094,8 @@ export class MultiplayerRoom {
         }];
       })
       : [];
-    this.isHost = this.seat === this.hostSeat;
+    this.authority = message.authority === "server" || this.hostSeat === SERVER_HOST_SEAT ? "server" : "host";
+    this.isHost = this.authority === "host" && this.seat === this.hostSeat;
     this.hostYieldPending = false;
     this.sessionToken = String(message.sessionToken);
     this.reconnectStartedAt = undefined;
@@ -1092,9 +1119,26 @@ export class MultiplayerRoom {
       if (message.type !== "peer_ready") {
         const seat = Number(message.seat);
         const connected = message.type !== "peer_disconnected";
-        this.roster = this.roster.map((member) => member.seat === seat
-          ? { ...member, connected, ...(reason === "left" ? { canHost: false } : {}) }
-          : member);
+        const exists = this.roster.some((member) => member.seat === seat);
+        if (exists) {
+          this.roster = this.roster.map((member) => member.seat === seat
+            ? { ...member, connected, ...(reason === "left" ? { canHost: false } : {}) }
+            : member);
+        } else if (message.type === "peer_joined" && Number.isSafeInteger(seat)) {
+          this.roster = [
+            ...this.roster,
+            {
+              seat,
+              ...(typeof message.userId === "string" && message.userId ? { userId: message.userId } : {}),
+              connected: true,
+              canHost: message.canHost === true,
+              ...(Number.isSafeInteger(message.teamIndex) ? { teamIndex: Number(message.teamIndex) } : {}),
+              ...(message.profile && typeof message.profile === "object" && !Array.isArray(message.profile)
+                ? { profile: message.profile as PlayerProfile }
+                : {}),
+            },
+          ];
+        }
       }
       return this.emit("peerChanged", {
         type: String(message.type),
