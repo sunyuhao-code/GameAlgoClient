@@ -16,7 +16,7 @@ import type {
 import { GameAlgoBrowserStorage, type GameAlgoBrowserStorageOptions } from "./browser-storage.ts";
 import { GameAlgoMatchmakingClient } from "./multiplayer.ts";
 import { RewardVideoManager } from "../../rest-api/src/reward-video-manager.ts";
-import type { RewardVideoHost } from "../../rest-api/src/reward-video-ad.ts";
+import type { RewardVideoHost, RewardVideoOrientation } from "../../rest-api/src/reward-video-ad.ts";
 import { TapTapTelemetryRouter, telemetryPath, type TapDbProperties } from "./telemetry-routing.ts";
 import { encodeUtf8 } from "../../rest-api/src/utf8.ts";
 import { fetchWithDeadline } from "./http-transport.ts";
@@ -45,9 +45,17 @@ export type GameAlgoRewardVideoCloseResult = {
   [key: string]: unknown;
 };
 
+export type GameAlgoRewardVideoOrientation = RewardVideoOrientation;
+
 export type GameAlgoRewardVideoAdOptions = {
-  /** Required TapTap ID from this game's existing ad config or H5 Minigame MCP; distinct from GameAlgo gap_ ID. */
-  adUnitId: string;
+  /**
+   * Optional TapTap ad unit ID from this game's existing ad config or H5 Minigame MCP;
+   * pure TapTap H5 minigames may omit adUnitId and optionally specify orientation.
+   * Distinct from GameAlgo gap_ ID.
+   */
+  adUnitId?: string;
+  /** Optional TapTap H5 orientation hint ("portrait" | "landscape") forwarded to tap.createRewardedVideoAd. */
+  orientation?: GameAlgoRewardVideoOrientation;
   onClose?: (result: GameAlgoRewardVideoCloseResult | undefined, ...values: unknown[]) => void | Promise<void>;
   onError?: (...values: unknown[]) => void | Promise<void>;
   /** Per-operation timeout for native load/pending show waits. Defaults to 15000. */
@@ -55,8 +63,8 @@ export type GameAlgoRewardVideoAdOptions = {
   /** Optional AbortSignal to cancel a native load/pending show wait and release its lock. */
   signal?: AbortSignal;
 };
-export type GameAlgoRewardAdSpaceOptions = Pick<GameAlgoRewardVideoAdOptions, "adUnitId">;
-export type GameAlgoRewardVideoAdCallbacks = Omit<GameAlgoRewardVideoAdOptions, "adUnitId">;
+export type GameAlgoRewardAdSpaceOptions = Pick<GameAlgoRewardVideoAdOptions, "adUnitId" | "orientation">;
+export type GameAlgoRewardVideoAdCallbacks = Omit<GameAlgoRewardVideoAdOptions, "adUnitId" | "orientation">;
 /** A logical TapTap H5 rewarded-ad handle; the SDK owns the native singleton. */
 export type GameAlgoRewardAdSpace = {
   show(adPlacementId: string, callbacks?: GameAlgoRewardVideoAdCallbacks, payload?: Record<string, JsonValue>): Promise<void>;
@@ -133,7 +141,7 @@ export class GameAlgoWebClient extends GameAlgoRestClient {
     timer?: ReturnType<typeof setTimeout>;
     wake?: () => void;
   };
-  private readonly rewardVideos: RewardVideoManager;
+  private readonly rewardVideos: RewardVideoManager<GameAlgoRewardAdSpaceOptions>;
   readonly matchmaking: GameAlgoMatchmakingClient;
 
   constructor(options: GameAlgoWebClientOptions) {
@@ -180,8 +188,10 @@ export class GameAlgoWebClient extends GameAlgoRestClient {
     });
 
     this.webLogger = typeof options.logger === "function" ? options.logger : undefined;
-    this.rewardVideos = new RewardVideoManager({
-      host: () => (globalThis as { tap?: RewardVideoHost }).tap,
+    this.rewardVideos = new RewardVideoManager<GameAlgoRewardAdSpaceOptions>({
+      host: () => (globalThis as { tap?: RewardVideoHost<GameAlgoRewardAdSpaceOptions> }).tap,
+      allowOmittedAdUnitId: true,
+      allowOrientation: true,
       logger: message => this.webLogger?.(message),
       now: options.now,
       closeId: values => values.map(extractAdTrackId).find(id => id !== undefined),
@@ -280,12 +290,16 @@ export class GameAlgoWebClient extends GameAlgoRestClient {
     return new GameAlgoWebClient(options);
   }
 
-  /** Bind a TapTap ad unit; the shared controller owns preload and playback. */
-  createAdSpace(options: GameAlgoRewardAdSpaceOptions): GameAlgoRewardAdSpace {
+  /** Bind a TapTap ad unit (or pure H5 orientation/default slot); the shared controller owns preload and playback. */
+  createAdSpace(options: GameAlgoRewardAdSpaceOptions = {}): GameAlgoRewardAdSpace {
     return this.rewardVideos.createAdSpace(options);
   }
 
-  async showRewardVideoAd(adPlacementId: string, options: GameAlgoRewardVideoAdOptions, payload: Record<string, JsonValue> = {}): Promise<void> {
+  async showRewardVideoAd(
+    adPlacementId: string,
+    options: GameAlgoRewardVideoAdOptions = {},
+    payload: Record<string, JsonValue> = {},
+  ): Promise<void> {
     return this.rewardVideos.showRewardVideoAd(adPlacementId, options, payload);
   }
 

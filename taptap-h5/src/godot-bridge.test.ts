@@ -194,16 +194,19 @@ test("Godot TapTap H5 bridge handles rewarded video ad playback close & error vi
   let closeHandler: ((res: { isEnded: boolean }) => void) | null = null;
   let errorHandler: ((err: { errCode: number; errMsg: string }) => void) | null = null;
   let mode: "complete" | "fail" = "complete";
+  const createdOptions: Array<Record<string, unknown>> = [];
 
   const prevTap = (globalThis as Record<string, unknown>).tap;
   (globalThis as Record<string, unknown>).tap = {
-    createRewardedVideoAd() {
+    createRewardedVideoAd(options: Record<string, unknown>) {
+      createdOptions.push({ ...options });
       return {
         onClose(cb: (res: { isEnded: boolean }) => void) { closeHandler = cb; },
         offClose() { closeHandler = null; },
         onError(cb: (err: { errCode: number; errMsg: string }) => void) { errorHandler = cb; },
         offError() { errorHandler = null; },
         load() { return Promise.resolve(); },
+        destroy() {},
         show() {
           setTimeout(() => {
             if (mode === "complete") closeHandler?.({ isEnded: true });
@@ -239,6 +242,9 @@ test("Godot TapTap H5 bridge handles rewarded video ad playback close & error vi
     await callAsyncPromise(bridge, received, "req_ad_ready", "wait_for_ready", { timeout_ms: 3000 });
 
     assert.equal(JSON.parse(bridge.callSync("preload_ad_space", JSON.stringify({ ad_unit_id: "unit_revive" }))).data, true);
+    assert.equal(JSON.parse(bridge.callSync("preload_ad_space", JSON.stringify({ orientation: "portrait" }))).data, true);
+    assert.equal(JSON.parse(bridge.callSync("preload_ad_space", JSON.stringify({ orientation: "invalid" }))).ok, false);
+    assert.equal(JSON.parse(bridge.callSync("preload_ad_space", JSON.stringify({ ad_unit_id: "   " }))).ok, false);
 
     // 1. Successful reward video completion
     mode = "complete";
@@ -252,6 +258,16 @@ test("Godot TapTap H5 bridge handles rewarded video ad playback close & error vi
     assert.equal(adOk.data.closed, true);
     assert.equal(adOk.data.isEnded, true);
     assert.ok(received.some((e) => e.kind === "event" && e.id === "reward_ad_closed" && e.payload.isEnded === true));
+
+    // 1b. Pure H5 orientation-only reward video without ad_unit_id
+    const adPortrait = await callAsyncPromise(bridge, received, "req_ad_1b", "show_reward_video_ad", {
+      ad_placement_id: placementId,
+      orientation: "portrait",
+    });
+    assert.equal(adPortrait.ok, true);
+    assert.equal(adPortrait.data.closed, true);
+    assert.equal(adPortrait.data.isEnded, true);
+    assert.ok(createdOptions.some((o) => o.orientation === "portrait" && !("adUnitId" in o)));
 
     // 2. Ad error (must emit reward_ad_error at most once even if both onError and rejection happen)
     const errorEventsBefore = received.filter((e) => e.kind === "event" && e.id === "reward_ad_error").length;

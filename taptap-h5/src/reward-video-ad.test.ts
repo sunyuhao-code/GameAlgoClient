@@ -2494,3 +2494,99 @@ test("Review P1 #4 & P2 #8: show_pending with dropped focus self-heals at 15s tr
   assert.match(String(staleFails[0].payload?.errorMessage ?? ""), /show_pending_interaction_grace/);
   assert.deepEqual(h.events().map(e => e.payload?.trackId), ["p2-8-recovered"]);
 });
+
+test("pure TapTap H5 createAdSpace supports omitted adUnitId with orientation or empty options, caching, switching, and 1003 recreate", async (t) => {
+  const h = await harness(t);
+  const createdOptions: Array<Record<string, unknown>> = [];
+  let fail1003Once = false;
+  h.host.createRewardedVideoAd = function (options: Record<string, unknown>) {
+    assert.equal(this, h.host);
+    createdOptions.push({ ...options });
+    // Mutating the passed object must not corrupt cached SDK spec.
+    options.mutatedByHost = true;
+    const native = nativeAd();
+    if (fail1003Once && createdOptions.length === 1) {
+      native.ad.show = () => Promise.reject({ errCode: 1003, errMsg: "ad expired or invalid" });
+    }
+    h.ads.push(native);
+    return native.ad;
+  } as unknown as typeof h.host.createRewardedVideoAd;
+
+  // 1. Omitted adUnitId with orientation="portrait": same handle cached, auto-preloaded, forwards only { orientation }
+  fail1003Once = true;
+  const portrait1 = h.client.createAdSpace({ orientation: "portrait" });
+  const portrait2 = h.client.createAdSpace({ orientation: "portrait" });
+  assert.equal(portrait1, portrait2, "identical orientation-only options must return the same cached handle");
+
+  let closedResult: unknown;
+  // Extra adUnitId/orientation on callbacks must never override the bound space spec.
+  await portrait1.show(placement, {
+    onClose(result) { closedResult = result; },
+    ...({ adUnitId: "ignored-override", orientation: "landscape" } as Record<string, unknown>),
+  });
+  // First show hit retryable 1003 -> recreated with exact same { orientation: "portrait" } (no adUnitId key).
+  assert.equal(createdOptions.length, 2);
+  assert.deepEqual(createdOptions[0], { orientation: "portrait" });
+  assert.deepEqual(createdOptions[1], { orientation: "portrait" });
+  assert.equal("adUnitId" in createdOptions[0], false);
+  assert.equal("adUnitId" in createdOptions[1], false);
+
+  h.ads[1].close({ isEnded: true, trackId: "pure-h5-portrait-1" });
+  await h.client.flush();
+  assert.deepEqual(closedResult, { isEnded: true, trackId: "pure-h5-portrait-1" });
+  assert.deepEqual(h.events().map(e => e.payload?.trackId), ["pure-h5-portrait-1"]);
+
+  // 2. Switching to orientation="landscape" destroys portrait slot and creates landscape slot
+  fail1003Once = false;
+  const landscape = h.client.createAdSpace({ orientation: "landscape" });
+  assert.notEqual(landscape, portrait1);
+  await landscape.show(placement);
+  assert.equal(h.ads[1].calls.filter(c => c === "destroy").length, 1);
+  assert.deepEqual(createdOptions[2], { orientation: "landscape" });
+  assert.equal("adUnitId" in createdOptions[2], false);
+  h.ads[2].close({ isEnded: true, trackId: "pure-h5-landscape-1" });
+
+  // 3. Default omitted options () and ({}) share one handle and forward {}
+  const defaultSpace1 = h.client.createAdSpace();
+  const defaultSpace2 = h.client.createAdSpace({});
+  assert.equal(defaultSpace1, defaultSpace2);
+  await defaultSpace1.show(placement);
+  assert.deepEqual(createdOptions[3], {});
+  assert.equal("adUnitId" in createdOptions[3], false);
+  assert.equal("orientation" in createdOptions[3], false);
+  h.ads[3].close({ isEnded: true, trackId: "pure-h5-default-1" });
+
+  // 4. Combined adUnitId + orientation forwards both fields
+  const combined = h.client.createAdSpace({ adUnitId: "unit-oriented", orientation: "portrait" });
+  await combined.show(placement);
+  assert.deepEqual(createdOptions[4], { adUnitId: "unit-oriented", orientation: "portrait" });
+  h.ads[4].close({ isEnded: true, trackId: "combined-1" });
+
+  // 5. Compatibility shortcut showRewardVideoAd also supports omitted adUnitId
+  await h.client.showRewardVideoAd(placement, { orientation: "landscape" });
+  assert.deepEqual(createdOptions[5], { orientation: "landscape" });
+  h.ads[5].close({ isEnded: true, trackId: "shortcut-landscape-1" });
+
+  await h.client.flush();
+  assert.deepEqual(h.events().map(e => e.payload?.trackId), [
+    "pure-h5-portrait-1",
+    "pure-h5-landscape-1",
+    "pure-h5-default-1",
+    "combined-1",
+    "shortcut-landscape-1",
+  ]);
+});
+
+test("TapTap H5 still rejects explicit empty/whitespace adUnitId and invalid orientation", async (t) => {
+  const h = await harness(t);
+  assert.throws(() => h.client.createAdSpace({ adUnitId: "" }), /Invalid Host rewarded ad options/);
+  assert.throws(() => h.client.createAdSpace({ adUnitId: "   " }), /Invalid Host rewarded ad options/);
+  assert.throws(() => h.client.createAdSpace({ adUnitId: "", orientation: "portrait" }), /Invalid Host rewarded ad options/);
+  assert.throws(() => h.client.createAdSpace({ orientation: "auto" as never }), /Invalid Host rewarded ad options/);
+  assert.throws(() => h.client.createAdSpace({ orientation: "" as never }), /Invalid Host rewarded ad options/);
+  assert.throws(() => h.client.createAdSpace(null as never), /Invalid Host rewarded ad options/);
+  assert.throws(() => h.client.createAdSpace([] as never), /Invalid Host rewarded ad options/);
+  await assert.rejects(h.client.showRewardVideoAd(placement, { adUnitId: "" }), /Invalid Host rewarded ad options/);
+  await assert.rejects(h.client.showRewardVideoAd(placement, { orientation: "square" as never }), /Invalid Host rewarded ad options/);
+  assert.equal(h.ads.length, 0);
+});

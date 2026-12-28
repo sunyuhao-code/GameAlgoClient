@@ -422,9 +422,20 @@ export function createGodotTapTapH5Bridge(deps: GodotBridgeDeps = {}): GodotTapT
       }
 
       case "preload_ad_space": {
-        const adUnitId = cleanString(pick(args, "adUnitId", "ad_unit_id"));
-        if (!adUnitId) throw Object.assign(new Error("adUnitId is required"), { code: "invalid_ad_unit_id" });
-        requireClient().createAdSpace({ adUnitId });
+        const rawAdUnitId = pick(args, "adUnitId", "ad_unit_id");
+        const adUnitId = cleanString(rawAdUnitId);
+        if (rawAdUnitId !== undefined && !adUnitId) {
+          throw Object.assign(new Error("adUnitId must be a non-empty string"), { code: "invalid_ad_unit_id" });
+        }
+        const rawOrientation = args.orientation;
+        const orientation = rawOrientation === "portrait" || rawOrientation === "landscape" ? rawOrientation : undefined;
+        if (rawOrientation !== undefined && !orientation) {
+          throw Object.assign(new Error("orientation must be portrait or landscape"), { code: "invalid_orientation" });
+        }
+        requireClient().createAdSpace({
+          ...(adUnitId ? { adUnitId } : {}),
+          ...(orientation ? { orientation } : {}),
+        });
         return true;
       }
 
@@ -486,7 +497,10 @@ export function createGodotTapTapH5Bridge(deps: GodotBridgeDeps = {}): GodotTapT
 
       case "show_reward_video_ad": {
         const adPlacementId = cleanString(pick(args, "adPlacementId", "ad_placement_id"));
-        const adUnitId = cleanString(pick(args, "adUnitId", "ad_unit_id"));
+        const rawAdUnitId = pick(args, "adUnitId", "ad_unit_id");
+        const adUnitId = cleanString(rawAdUnitId);
+        const rawOrientation = args.orientation;
+        const orientation = rawOrientation === "portrait" || rawOrientation === "landscape" ? rawOrientation : undefined;
         const loadTimeoutMs = pick<number>(args, "loadTimeoutMs", "load_timeout_ms");
         const payload = isPlainObject(args.payload) ? (args.payload as Record<string, JsonValue>) : {};
         return await new Promise<Record<string, unknown>>((resolve) => {
@@ -501,10 +515,23 @@ export function createGodotTapTapH5Bridge(deps: GodotBridgeDeps = {}): GodotTapT
             emitEvent(eventName, eventPayload);
             resolve(outcome);
           };
+          if (rawAdUnitId !== undefined && !adUnitId) {
+            const err = serializeError("adUnitId must be a non-empty string", "invalid_ad_unit_id");
+            const outcome = { closed: false, isEnded: false, error: err };
+            finish("reward_ad_error", { adPlacementId, adUnitId, error: err }, outcome);
+            return;
+          }
+          if (rawOrientation !== undefined && !orientation) {
+            const err = serializeError("orientation must be portrait or landscape", "invalid_orientation");
+            const outcome = { closed: false, isEnded: false, error: err };
+            finish("reward_ad_error", { adPlacementId, adUnitId, error: err }, outcome);
+            return;
+          }
           void active.showRewardVideoAd(
             adPlacementId,
             {
-              adUnitId,
+              ...(adUnitId ? { adUnitId } : {}),
+              ...(orientation ? { orientation } : {}),
               ...(typeof loadTimeoutMs === "number" && loadTimeoutMs > 0 ? { loadTimeoutMs } : {}),
               onClose: (result: GameAlgoRewardVideoCloseResult | undefined) => {
                 const outcome = {

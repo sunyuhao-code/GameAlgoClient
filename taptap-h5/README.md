@@ -182,9 +182,13 @@ Since `@gamealgo/web@2.1.7`, use an ad-space handle for TapTap H5 rewarded ads:
 
 First inspect this game's existing ad integration. If it already has a real
 `adUnitId`, reuse its variable, configuration or lookup without calling MCP or
-asking the developer for it again. Route rewarded-ad playback through
-`client.createAdSpace({ adUnitId }).show(...)`, reusing that ID and the game reward/cleanup callbacks. The
-wrapper reports automatically; do not report the same exposure again in its `onClose`.
+asking the developer for it again. Pure TapTap H5 minigames that follow TapTap's
+omitted-`adUnitId` pattern can call `client.createAdSpace({ orientation: "portrait" | "landscape" })`
+(or `client.createAdSpace()`) directly without an `adUnitId`, forwarding `orientation`
+to `tap.createRewardedVideoAd`. Route rewarded-ad playback through
+`client.createAdSpace(...).show(...)`, reusing the existing ad options and game
+reward/cleanup callbacks. The wrapper reports automatically; do not report the
+same exposure again in its `onClose`.
 
 Only for new ads or missing configuration, obtain `adUnitId` through the official
 **H5 Minigame MCP**, rather than asking the developer to apply for or type an ID.
@@ -205,6 +209,8 @@ do not mix its tools, app context or IDs with this H5 flow.
 
 ```ts
 // Bind the unit at game startup. The SDK automatically preloads it.
+// Pure TapTap H5 minigames without a dedicated adUnitId may omit adUnitId and pass orientation:
+// const rewardAd = gamePropel.createAdSpace({ orientation: "portrait" });
 const rewardAd = gamePropel.createAdSpace({ adUnitId: tapTapAdUnitId });
 
 async function onReviveClick() {
@@ -232,10 +238,12 @@ Register the GameAlgo placement as `reward` / `CNY` first. Its `gap_` ID and the
 TapTap `adUnitId` are different IDs. This wrapper requires the TapTap H5 host;
 it does not intercept external ad instances or support unrelated ad providers.
 
-`client.createAdSpace({ adUnitId }): GameAlgoRewardAdSpace` synchronously returns
+`client.createAdSpace(options?): GameAlgoRewardAdSpace` (`options?: { adUnitId?: string; orientation?: "portrait" | "landscape" }`) synchronously returns
 an ad handle and schedules automatic preparation without waiting for identity,
-config or network readiness. It snapshots the unit ID and returns the same handle
-for the same client/unit. It currently supports TapTap H5 rewarded video only.
+config or network readiness. It snapshots the unit/orientation options and returns the same handle
+for the same client and option pair. Passing an explicit empty/whitespace `adUnitId` or an invalid
+`orientation` throws; pure TapTap H5 projects without an `adUnitId` should omit `adUnitId` (e.g.
+`{ orientation: "portrait" }` or `{}`). It currently supports TapTap H5 rewarded video only.
 
 `rewardAd.show(adPlacementId, callbacks?, payload?): Promise<void>` uses the
 prepared ad, joins an automatic load already in progress, or loads on demand
