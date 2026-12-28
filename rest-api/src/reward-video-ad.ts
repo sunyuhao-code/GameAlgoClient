@@ -11,7 +11,22 @@ export type NativeRewardVideoAd = {
   offError?: (callback: RewardVideoCallback) => void;
   destroy?: () => void;
 };
-export type RewardVideoHost = { createRewardedVideoAd: (options: { adUnitId: string }) => NativeRewardVideoAd };
+export type RewardVideoOrientation = "portrait" | "landscape";
+export type RewardVideoCreateOptions = {
+  adUnitId?: string;
+  orientation?: RewardVideoOrientation;
+};
+export type RewardVideoAdUnitPolicy = {
+  allowOmittedAdUnitId?: boolean;
+  allowOrientation?: boolean;
+};
+export type RewardVideoSlotSpec = {
+  key: string;
+  createOptions: RewardVideoCreateOptions;
+};
+export type RewardVideoHost<TOptions extends RewardVideoCreateOptions = RewardVideoCreateOptions> = {
+  createRewardedVideoAd: (options: TOptions) => NativeRewardVideoAd;
+};
 type LoadResult = { ok: true } | { ok: false; values: unknown[] };
 export type RewardVideoBusyPhase = "load" | "show_pending" | "show_resolved" | "unit_switch";
 export type RewardVideoBusyDiagnostics = {
@@ -41,7 +56,7 @@ type ActivePlayback = {
   cancelShowWait?: () => void;
   rejectShowWait?: (reason: unknown) => void;
 };
-const hostSlots = new WeakMap<RewardVideoHost, RewardVideoSlot>();
+const hostSlots = new WeakMap<object, RewardVideoSlot>();
 const PRELOAD_LOAD_TIMEOUT_MS = 30_000;
 export const DEFAULT_SHOW_LOAD_TIMEOUT_MS = 15_000;
 export const STALE_FOREGROUND_GRACE_MS = 5_000;
@@ -93,10 +108,51 @@ export function createAbortError(signal?: AbortSignal): Error {
   return error;
 }
 
-export function validateRewardVideoAdUnit(options: { adUnitId: string }): void {
-  if (!options || typeof options.adUnitId !== "string" || !options.adUnitId.trim()) {
+export function normalizeRewardVideoAdOptions(
+  options: RewardVideoCreateOptions | undefined,
+  policy: RewardVideoAdUnitPolicy = {},
+): RewardVideoSlotSpec {
+  const allowOmittedAdUnitId = policy.allowOmittedAdUnitId === true;
+  const allowOrientation = policy.allowOrientation === true;
+  if (options === undefined) {
+    if (!allowOmittedAdUnitId) throw new Error("Invalid Host rewarded ad options");
+    return { key: JSON.stringify(["", ""]), createOptions: {} };
+  }
+  if (!options || typeof options !== "object" || Array.isArray(options)) {
     throw new Error("Invalid Host rewarded ad options");
   }
+  let adUnitId: string | undefined;
+  if (options.adUnitId !== undefined) {
+    if (typeof options.adUnitId !== "string" || !options.adUnitId.trim()) {
+      throw new Error("Invalid Host rewarded ad options");
+    }
+    adUnitId = options.adUnitId;
+  } else if (!allowOmittedAdUnitId) {
+    throw new Error("Invalid Host rewarded ad options");
+  }
+  let orientation: RewardVideoOrientation | undefined;
+  if (options.orientation !== undefined) {
+    if (!allowOrientation || (options.orientation !== "portrait" && options.orientation !== "landscape")) {
+      throw new Error("Invalid Host rewarded ad options");
+    }
+    orientation = options.orientation;
+  }
+  const createOptions: RewardVideoCreateOptions = {};
+  if (adUnitId !== undefined) createOptions.adUnitId = adUnitId;
+  if (orientation !== undefined) createOptions.orientation = orientation;
+  return { key: JSON.stringify([adUnitId ?? "", orientation ?? ""]), createOptions };
+}
+
+export function validateRewardVideoAdUnit(
+  options: RewardVideoCreateOptions | undefined,
+  policy: RewardVideoAdUnitPolicy = {},
+): void {
+  normalizeRewardVideoAdOptions(options, policy);
+}
+
+function toSlotSpec(target: string | RewardVideoSlotSpec): RewardVideoSlotSpec {
+  if (typeof target !== "string") return target;
+  return normalizeRewardVideoAdOptions({ adUnitId: target });
 }
 
 export class RewardVideoAdPool {
@@ -105,20 +161,21 @@ export class RewardVideoAdPool {
   private readonly waiting = new Set<(reason: Error) => void>();
   private readonly preparationTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly logger?: (message: string) => void;
-  private readonly hostProvider: () => RewardVideoHost | undefined;
+  private readonly hostProvider: () => RewardVideoHost<never> | undefined;
   private readonly nowProvider?: () => number;
 
-  constructor(hostProvider: () => RewardVideoHost | undefined, logger?: (message: string) => void, nowProvider?: () => number) {
+  constructor(hostProvider: () => RewardVideoHost<never> | undefined, logger?: (message: string) => void, nowProvider?: () => number) {
     this.hostProvider = hostProvider;
     this.logger = logger;
     this.nowProvider = nowProvider;
   }
 
-  register(adUnitId: string): void {
-    if (this.closed || this.preparationTimers.has(adUnitId)) return;
+  register(target: string | RewardVideoSlotSpec): void {
+    const spec = toSlotSpec(target);
+    if (this.closed || this.preparationTimers.has(spec.key)) return;
     const discoveryDeadline = Date.now() + 10_000;
     const prepare = () => {
-      this.preparationTimers.delete(adUnitId);
+      this.preparationTimers.delete(spec.key);
       if (this.closed) return;
       const tap = this.hostProvider();
       if (typeof tap?.createRewardedVideoAd !== "function") {
@@ -127,15 +184,15 @@ export class RewardVideoAdPool {
       }
       // Host has one native slot. Background work never switches an idle
       // unit away from another handle or interrupts its loading/playback.
-      const current = hostSlots.get(tap as RewardVideoHost);
-      if (current && current.adUnitId !== adUnitId) return;
-      try { this.acquire(adUnitId).prepare(); }
+      const current = hostSlots.get(tap);
+      if (current && current.specKey !== spec.key) return;
+      try { this.acquire(spec).prepare(); }
       catch { this.log("automatic preload failed"); }
     };
     const schedule = (delayMs: number) => {
       const timer = setTimeout(prepare, delayMs);
       timer.unref?.();
-      this.preparationTimers.set(adUnitId, timer);
+      this.preparationTimers.set(spec.key, timer);
     };
     schedule(0);
   }
@@ -182,8 +239,9 @@ export class RewardVideoAdPool {
     }
   }
 
-  begin(adUnitId: string): RewardVideoPlayback {
-    let slot = this.acquire(adUnitId, true);
+  begin(target: string | RewardVideoSlotSpec): RewardVideoPlayback {
+    const spec = toSlotSpec(target);
+    let slot = this.acquire(spec, true);
     if (slot.playback) {
       throw createBusyError(this.describeBusy(slot, false));
     }
@@ -220,7 +278,7 @@ export class RewardVideoAdPool {
         slot.playback = undefined;
         cancelShowWait?.();
         slot.destroy();
-        const fresh = new RewardVideoSlot(host, adUnitId, () => this.safeNow());
+        const fresh = new RewardVideoSlot(host, spec, () => this.safeNow());
         hostSlots.set(host, fresh);
         for (const owner of owners) {
           fresh.owners.add(owner);
@@ -279,7 +337,7 @@ export class RewardVideoAdPool {
         if (!reusable) {
           const owners = [...slot.owners];
           slot.destroy();
-          if (prepareNext) for (const owner of owners) owner.register(adUnitId);
+          if (prepareNext) for (const owner of owners) owner.register(spec);
         } else if (prepareNext) slot.prepare();
       },
     };
@@ -515,7 +573,7 @@ export class RewardVideoAdPool {
     return true;
   }
 
-  private acquire(adUnitId: string, allowStaleRecovery = false): RewardVideoSlot {
+  private acquire(spec: RewardVideoSlotSpec, allowStaleRecovery = false): RewardVideoSlot {
     if (this.closed) throw new Error("GameAlgo client is closed");
     const tap = this.hostProvider();
     if (typeof tap?.createRewardedVideoAd !== "function") throw new Error("Host rewarded ads are unavailable in this host");
@@ -526,7 +584,7 @@ export class RewardVideoAdPool {
         slot = hostSlots.get(host);
       }
     }
-    if (slot && slot.adUnitId !== adUnitId) {
+    if (slot && slot.specKey !== spec.key) {
       // Only active playback or an explicit foreground load blocks switching units.
       // An automatic background preload can be safely retired when the user requests another unit.
       if (slot.playback || (slot.loading && !slot.loading.background)) {
@@ -537,7 +595,7 @@ export class RewardVideoAdPool {
       slot = undefined;
     }
     if (!slot) {
-      slot = new RewardVideoSlot(host, adUnitId, () => this.safeNow());
+      slot = new RewardVideoSlot(host, spec, () => this.safeNow());
       hostSlots.set(host, slot);
     }
     slot.owners.add(this);
@@ -548,7 +606,9 @@ export class RewardVideoAdPool {
 
 class RewardVideoSlot {
   readonly host: RewardVideoHost;
-  readonly adUnitId: string;
+  readonly spec: RewardVideoSlotSpec;
+  readonly specKey: string;
+  readonly adUnitId: string | undefined;
   private readonly nowProvider: () => number;
   readonly owners = new Set<RewardVideoAdPool>();
   readonly ad: NativeRewardVideoAd;
@@ -574,11 +634,13 @@ class RewardVideoSlot {
     }
   };
 
-  constructor(host: RewardVideoHost, adUnitId: string, nowProvider: () => number = Date.now) {
+  constructor(host: RewardVideoHost, spec: RewardVideoSlotSpec, nowProvider: () => number = Date.now) {
     this.host = host;
-    this.adUnitId = adUnitId;
+    this.spec = spec;
+    this.specKey = spec.key;
+    this.adUnitId = spec.createOptions.adUnitId;
     this.nowProvider = nowProvider;
-    this.ad = host.createRewardedVideoAd({ adUnitId });
+    this.ad = host.createRewardedVideoAd({ ...spec.createOptions });
     try {
       if (typeof this.ad?.onClose !== "function" || typeof this.ad.show !== "function") {
         throw new Error("Incomplete Host rewarded ad API");

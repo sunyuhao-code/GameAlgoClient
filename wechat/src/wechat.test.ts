@@ -391,6 +391,9 @@ test("rewarded video closes report once before business callbacks, retain native
   assert.equal(rewarded, false);
   assert.deepEqual({ revenue: ads[0].payload.revenue, status: ads[0].payload.revenueStatus, trackId: ads[0].payload.trackId, network: ads[0].payload.network },
     { revenue: 0, status: "unavailable", trackId: undefined, network: "wechat" });
+  assert.throws(() => client.createAdSpace({} as never), /Invalid Host rewarded ad options/);
+  assert.throws(() => client.createAdSpace({ orientation: "portrait" } as never), /Invalid Host rewarded ad options/);
+  assert.throws(() => client.createAdSpace({ adUnitId: "wechat-existing-unit", orientation: "portrait" } as never), /Invalid Host rewarded ad options/);
 });
 
 test("portable UTF-8/hash and URL handling work when browser primitives do not exist", t => {

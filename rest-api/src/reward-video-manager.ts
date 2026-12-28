@@ -2,10 +2,12 @@ import type { JsonValue } from "./types.ts";
 import {
   createAbortError,
   DEFAULT_SHOW_LOAD_TIMEOUT_MS,
+  normalizeRewardVideoAdOptions,
   RewardVideoAdPool,
-  validateRewardVideoAdUnit,
+  type RewardVideoAdUnitPolicy,
   type RewardVideoBusyDiagnostics,
   type RewardVideoBusyPhase,
+  type RewardVideoCreateOptions,
   type RewardVideoHost,
   type RewardVideoCallback,
   type RewardVideoPlayback,
@@ -13,8 +15,7 @@ import {
 } from "./reward-video-ad.ts";
 
 export type RewardVideoCloseResult = { isEnded?: boolean; [key: string]: unknown };
-export type RewardVideoAdOptions = {
-  adUnitId: string;
+export type RewardVideoAdCallbacks = {
   onClose?: (result: RewardVideoCloseResult | undefined, ...values: unknown[]) => void | Promise<void>;
   onError?: (...values: unknown[]) => void | Promise<void>;
   /** Per-operation timeout for native load/pending show waits. Defaults to 15000. */
@@ -22,8 +23,8 @@ export type RewardVideoAdOptions = {
   /** Optional AbortSignal to cancel a native load/pending show wait and release its lock. */
   signal?: AbortSignal;
 };
-export type RewardAdSpaceOptions = Pick<RewardVideoAdOptions, "adUnitId">;
-export type RewardVideoAdCallbacks = Omit<RewardVideoAdOptions, "adUnitId">;
+export type RewardVideoAdOptions<TOptions extends RewardVideoCreateOptions = { adUnitId: string }> = TOptions & RewardVideoAdCallbacks;
+export type RewardAdSpaceOptions = { adUnitId: string };
 export type RewardAdSpace = { show(adPlacementId: string, callbacks?: RewardVideoAdCallbacks, payload?: Record<string, JsonValue>): Promise<void> };
 export type RewardVideoFailDetails = {
   errorCode?: string | number;
@@ -34,8 +35,10 @@ export type RewardVideoFailDetails = {
   sawBackground?: boolean;
   sawForeground?: boolean;
 };
-type ManagerOptions = {
-  host: () => RewardVideoHost | undefined;
+type ManagerOptions<TOptions extends RewardVideoCreateOptions = { adUnitId: string }> = {
+  host: () => RewardVideoHost<TOptions> | undefined;
+  allowOmittedAdUnitId?: boolean;
+  allowOrientation?: boolean;
   logger?: (message: string) => void;
   now?: () => number;
   closeId?: (values: unknown[]) => string | undefined;
@@ -126,16 +129,21 @@ function classifyFailReason(phase: "begin" | "load" | "show", error: unknown): s
 }
 
 /** Shared playback state machine; host adapters own revenue and identifier semantics. */
-export class RewardVideoManager {
-  private readonly options: ManagerOptions;
+export class RewardVideoManager<TOptions extends RewardVideoCreateOptions = { adUnitId: string }> {
+  private readonly options: ManagerOptions<TOptions>;
+  private readonly adUnitPolicy: RewardVideoAdUnitPolicy;
   private closed = false;
   private readonly rewardVideoAds: RewardVideoAdPool;
   private readonly rewardVideoCleanups = new Set<() => void>();
   private readonly rewardAdSpaces = new Map<string, RewardAdSpace>();
   private rewardVideoSequence = 0;
 
-  constructor(options: ManagerOptions) {
+  constructor(options: ManagerOptions<TOptions>) {
     this.options = options;
+    this.adUnitPolicy = {
+      allowOmittedAdUnitId: options.allowOmittedAdUnitId === true,
+      allowOrientation: options.allowOrientation === true,
+    };
     this.rewardVideoAds = new RewardVideoAdPool(options.host, options.logger, options.now);
   }
 
@@ -155,20 +163,26 @@ export class RewardVideoManager {
   }
 
   /** Bind a native ad unit and automatically prepare it without blocking startup. */
-  createAdSpace(options: RewardAdSpaceOptions): RewardAdSpace {
+  createAdSpace(options?: TOptions): RewardAdSpace {
     if (this.closed) throw new Error("GameAlgo client is closed");
-    validateRewardVideoAdUnit(options);
-    const { adUnitId } = options;
-    let space = this.rewardAdSpaces.get(adUnitId);
+    const spec = normalizeRewardVideoAdOptions(options, this.adUnitPolicy);
+    let space = this.rewardAdSpaces.get(spec.key);
     if (!space) {
       space = Object.freeze({
         show: async (adPlacementId: string, callbacks: RewardVideoAdCallbacks = {}, payload: Record<string, JsonValue> = {}) => {
           if (!callbacks || typeof callbacks !== "object" || Array.isArray(callbacks)) throw new Error("Invalid Host rewarded ad options");
-          return this.showRewardVideoAd(adPlacementId, { ...callbacks, adUnitId }, payload);
+          const { onClose, onError, loadTimeoutMs, signal } = callbacks;
+          return this.showRewardVideoAd(adPlacementId, {
+            ...spec.createOptions,
+            ...(onClose !== undefined ? { onClose } : {}),
+            ...(onError !== undefined ? { onError } : {}),
+            ...(loadTimeoutMs !== undefined ? { loadTimeoutMs } : {}),
+            ...(signal !== undefined ? { signal } : {}),
+          } as RewardVideoAdOptions<TOptions>, payload);
         },
       });
-      this.rewardAdSpaces.set(adUnitId, space);
-      this.rewardVideoAds.register(adUnitId);
+      this.rewardAdSpaces.set(spec.key, space);
+      this.rewardVideoAds.register(spec);
     }
     return space;
   }
@@ -176,7 +190,7 @@ export class RewardVideoManager {
   /** Compatibility shortcut; new integrations use createAdSpace(...).show(). */
   async showRewardVideoAd(
     adPlacementId: string,
-    options: RewardVideoAdOptions,
+    options?: RewardVideoAdOptions<TOptions>,
     payload: Record<string, JsonValue> = {},
   ): Promise<void> {
     if (this.closed) throw new Error("GameAlgo client is closed");
@@ -184,11 +198,12 @@ export class RewardVideoManager {
     if (!validPlacementId) {
       try { this.options.logger?.(`[GameAlgoSDK] reward ad called with invalid adPlacementId; preserving ad display and fallback ad_view`); } catch { /* Optional diagnostics. */ }
     }
-    validateRewardVideoAdUnit(options);
-    if ((options.onClose !== undefined && typeof options.onClose !== "function")
-      || (options.onError !== undefined && typeof options.onError !== "function")
-      || (options.loadTimeoutMs !== undefined && (typeof options.loadTimeoutMs !== "number" || !Number.isFinite(options.loadTimeoutMs) || options.loadTimeoutMs <= 0))
-      || (options.signal !== undefined && (!options.signal || typeof options.signal !== "object" || typeof options.signal.aborted !== "boolean" || typeof options.signal.addEventListener !== "function"))) {
+    const spec = normalizeRewardVideoAdOptions(options, this.adUnitPolicy);
+    const resolvedOptions = (options ?? {}) as RewardVideoAdCallbacks;
+    if ((resolvedOptions.onClose !== undefined && typeof resolvedOptions.onClose !== "function")
+      || (resolvedOptions.onError !== undefined && typeof resolvedOptions.onError !== "function")
+      || (resolvedOptions.loadTimeoutMs !== undefined && (typeof resolvedOptions.loadTimeoutMs !== "number" || !Number.isFinite(resolvedOptions.loadTimeoutMs) || resolvedOptions.loadTimeoutMs <= 0))
+      || (resolvedOptions.signal !== undefined && (!resolvedOptions.signal || typeof resolvedOptions.signal !== "object" || typeof resolvedOptions.signal.aborted !== "boolean" || typeof resolvedOptions.signal.addEventListener !== "function"))) {
       throw new Error("Invalid Host rewarded ad options");
     }
     if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new Error("Ad payload must be an object");
@@ -201,8 +216,8 @@ export class RewardVideoManager {
       delete snapshot.adElapsedMs;
       delete snapshot.adElapsedSource;
     }
-    const { adUnitId, onClose: gameOnClose, onError: gameOnError, signal } = options;
-    const loadTimeoutMs = options.loadTimeoutMs ?? DEFAULT_SHOW_LOAD_TIMEOUT_MS;
+    const { onClose: gameOnClose, onError: gameOnError, signal } = resolvedOptions;
+    const loadTimeoutMs = resolvedOptions.loadTimeoutMs ?? DEFAULT_SHOW_LOAD_TIMEOUT_MS;
     const requestId = ++this.rewardVideoSequence;
     const log = (message: string): void => {
       try { this.options.logger?.(`[GameAlgoSDK] reward ad requestId=${requestId} ${message}`); } catch { /* Optional diagnostics. */ }
@@ -259,7 +274,7 @@ export class RewardVideoManager {
     let cleaning = false;
     const cleanup = (prepareNext = false, forceRetire = false): void => {
       if (released) {
-        if (prepareNext) this.rewardVideoAds.register(adUnitId);
+        if (prepareNext) this.rewardVideoAds.register(spec);
         return;
       }
       released = true;
@@ -366,7 +381,7 @@ export class RewardVideoManager {
     try {
       phase = "begin";
       if (signal?.aborted) throw createAbortError(signal);
-      playback = this.rewardVideoAds.begin(adUnitId);
+      playback = this.rewardVideoAds.begin(spec);
       ad = playback.ad;
       this.rewardVideoCleanups.add(cleanup);
       if (typeof ad?.onClose !== "function" || typeof ad.show !== "function") throw new Error("Incomplete Host rewarded ad API");
