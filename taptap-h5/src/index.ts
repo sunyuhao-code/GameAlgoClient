@@ -144,10 +144,11 @@ export class GameAlgoWebClient extends GameAlgoRestClient {
       const url = typeof input === "string" ? input : typeof URL === "function" && (input as unknown) instanceof URL ? String(input) : (input as Request).url;
       const isEventBatch = /\/v1\/events\/batch(?:\?|$)/.test(url);
       const isConfig = /\/v1\/config(?:\?|$)/.test(url);
+      const isPreloadAsset = /\/v1\/(?:config-files|scripts)\//.test(url);
       const keepalive = isEventBatch && requestBodyBytes(init.body) <= WEB_KEEPALIVE_BODY_LIMIT_BYTES;
       const request = isEventBatch ? { ...init, keepalive } : init;
-      return isEventBatch || isConfig
-        ? fetchWithDeadline(browserFetch, input, request, isConfig ? 12_000 : 15_000, isConfig)
+      return isEventBatch || isConfig || isPreloadAsset
+        ? fetchWithDeadline(browserFetch, input, request, isEventBatch ? 15_000 : 12_000, isConfig)
         : (browserFetch as GameAlgoFetch)(input, request);
     };
     const sdkVersion = options.sdkVersion ?? GAMEALGO_WEB_SDK_VERSION;

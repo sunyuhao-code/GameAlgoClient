@@ -114,6 +114,7 @@ const WEB_SESSION_STATE_CHECKPOINT_THROTTLE_MS = 1_500;
 const WEB_SESSION_HEARTBEAT_INITIAL_MS = 30_000;
 const WEB_SESSION_HEARTBEAT_INTERVAL_MS = 120_000;
 const MAX_SYNC_SESSION_END_MIRROR = 5;
+const SNAPSHOT_PERSIST_TIMEOUT_MS = 1_000;
 
 const STANDARD_EVENT_TYPES = new Set([
   "_sdk_perf_environment", "_sdk_perf_window", "_sdk_perf_loading", "_sdk_perf_fault",
@@ -181,6 +182,7 @@ export class GameAlgoRestClient {
   private currentIdentity: GameAlgoUserIdentity | null = null;
   private pendingAnonymousIdentity: Promise<GameAlgoUserIdentity> | null = null;
   private readyPromise: Promise<void> | null = null;
+  private readyState: "idle" | "pending" | "resolved" | "rejected" = "idle";
   private didLogUserId = false;
   private legacyMigrationPromise: Promise<void> | null = null;
   private readonly ddaControllers = new Map<string, GameAlgoDDAController>();
@@ -275,7 +277,11 @@ export class GameAlgoRestClient {
       },
     });
     if (internalOptions.autoStart !== false) {
-      this.readyPromise = this.initialize(options);
+      this.readyState = "pending";
+      this.readyPromise = this.initialize(options).then(
+        () => { this.readyState = "resolved"; },
+        (error) => { this.readyState = "rejected"; throw error; },
+      );
       // Games may read local defaults without awaiting startup; keep an offline
       // initialization failure observable through waitForReady, not unhandled.
       void this.readyPromise.catch(() => undefined);
@@ -283,21 +289,31 @@ export class GameAlgoRestClient {
   }
 
   async waitForReady(timeoutMs = 5000): Promise<boolean> {
-    if (!this.readyPromise) return this.snapshot.config !== undefined;
+    if (!this.readyPromise || this.readyState === "rejected") {
+      return this.snapshot.config !== undefined;
+    }
+    if (this.readyState === "resolved") return true;
     let timeout: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([
         this.readyPromise,
         new Promise<never>((_, reject) => {
           timeout = setTimeout(() => reject(new Error("GameAlgo ready timeout")), timeoutMs);
+          timeout.unref?.();
         }),
       ]);
       return true;
     } catch {
-      return false;
+      // If initial startup failed before a later explicit/resume fetchConfig
+      // populated a usable config, surface the recovered ready state.
+      return this.currentReadyState() === "rejected" && this.snapshot.config !== undefined;
     } finally {
       if (timeout) clearTimeout(timeout);
     }
+  }
+
+  private currentReadyState(): "idle" | "pending" | "resolved" | "rejected" {
+    return this.readyState;
   }
 
   executor(key: string): GameAlgoExperimentExecutor {
@@ -1069,12 +1085,31 @@ export class GameAlgoRestClient {
 
   protected async persistSnapshot(): Promise<void> {
     if (!this.storage) return;
-    await this.storage.setItem(this.snapshotCacheKey, JSON.stringify({
+    const serialized = JSON.stringify({
       config: this.snapshot.config,
       configFiles: [...this.snapshot.configFiles.values()],
       updatedAt: this.snapshot.updatedAt,
       userId: this.snapshot.userId,
-    }));
+    });
+    // Optional snapshot caching must not fail or indefinitely block readiness
+    // if browser storage (e.g. an IndexedDB transaction) stalls or errors.
+    const write = Promise.resolve()
+      .then(() => this.storage!.setItem(this.snapshotCacheKey, serialized))
+      .catch((error) => {
+        try { this.log(`snapshot persist failed: ${errorMessage(error)}`); } catch { /* Optional diagnostics. */ }
+      });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        write,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, SNAPSHOT_PERSIST_TIMEOUT_MS);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   private migrateLegacyIdentity(): Promise<void> {
@@ -1897,9 +1932,11 @@ export class GameAlgoEventTracker {
   private inflightBatch: GameEvent[] = [];
   private readonly urgentEventIds = new Set<string>();
   private readonly urgentFlushes = new Map<string, Promise<EventBatchResponse[]>>();
-  // A real Web ad can close before asynchronous identity restoration finishes.
-  // Hold its immutable close envelope; never invent a temporary player ID.
+  // Browser storage restores identity asynchronously on cold start. Hold early
+  // envelopes with their original timestamps/sessions; never invent a temp ID.
+  // Keep ad_view in its own bounded queue so ordinary events cannot evict it.
   private readonly pendingIdentityAds: Array<{ payload: JsonValue; options: TrackEventOptions }> = [];
+  private readonly pendingIdentityEvents: Array<{ eventType: string; payload: JsonValue; options: TrackEventOptions }> = [];
   private readonly pendingIdentitySessionEnds: Array<Omit<GameEvent, "userId">> = [];
   private readonly pendingIdentityCurrencySummaries: Array<Omit<GameEvent, "userId">> = [];
   private readonly currencyAggregator: CurrencyAggregator;
@@ -2177,6 +2214,8 @@ export class GameAlgoEventTracker {
     if (clean(userCreatedAt)) this.userCreatedAt = userCreatedAt;
     if (clean(accountUserId)) this.accountUserId = accountUserId;
     if (clean(this.userId)) {
+      const pendingEvents = this.pendingIdentityEvents.splice(0);
+      for (const event of pendingEvents) this.track(event.eventType, event.payload, event.options);
       const pending = this.pendingIdentityAds.splice(0);
       if (pending.length) {
         try { this.onAdIdentityState?.("released", pending.length); } catch { /* Optional diagnostics. */ }
@@ -2558,20 +2597,30 @@ export class GameAlgoEventTracker {
   track(eventType: string, payload: JsonValue = {}, options: TrackEventOptions = {}): boolean {
     const userId = clean(options.userId ?? this.userId);
     if (!userId) {
-      if (!isBrowserHost(this.platform) || eventType !== "ad_view" || options.userId !== undefined) return false;
+      if (!isBrowserHost(this.platform) || options.userId !== undefined) return false;
       const timestamp = options.timestamp ?? new Date(this.now()).toISOString();
-      this.pendingIdentityAds.push({
-        payload: normalizePayload(payload),
-        options: {
-          ...options,
-          sessionId: clean(options.sessionId) ?? this.sessionId,
-          isDebug: options.isDebug ?? this.isDebug,
-          timestamp,
-          createdLocalAt: options.createdLocalAt ?? localTimestamp(Date.parse(timestamp)),
-        },
+      const bufferedOptions: TrackEventOptions = {
+        ...options,
+        sessionId: clean(options.sessionId) ?? this.sessionId,
+        isDebug: options.isDebug ?? this.isDebug,
+        timestamp,
+        createdLocalAt: options.createdLocalAt ?? localTimestamp(Date.parse(timestamp)),
+      };
+      if (eventType === "ad_view") {
+        this.pendingIdentityAds.push({
+          payload: normalizePayload(payload),
+          options: bufferedOptions,
+        });
+        if (this.pendingIdentityAds.length > this.queueLimit) this.pendingIdentityAds.shift();
+        try { this.onAdIdentityState?.("buffered", this.pendingIdentityAds.length); } catch { /* Optional diagnostics. */ }
+        return true;
+      }
+      this.pendingIdentityEvents.push({
+        eventType,
+        payload: normalizePayload(payload, eventType),
+        options: bufferedOptions,
       });
-      if (this.pendingIdentityAds.length > this.queueLimit) this.pendingIdentityAds.shift();
-      try { this.onAdIdentityState?.("buffered", this.pendingIdentityAds.length); } catch { /* Optional diagnostics. */ }
+      if (this.pendingIdentityEvents.length > this.queueLimit) this.pendingIdentityEvents.shift();
       return true;
     }
     const resolvedSessionId = clean(options.sessionId) ?? this.sessionId;

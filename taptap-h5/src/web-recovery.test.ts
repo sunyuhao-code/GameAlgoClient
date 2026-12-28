@@ -287,3 +287,59 @@ test("a buffered early snapshot cannot inherit a later explicit session's Contex
   assert.equal(original.sessionId, oldSession); assert.equal(original.contextId, "");
   assert.equal(original.accountUserId, "real-account");
 });
+
+test("cold-start gameplay events tracked immediately after init are buffered until identity and context arrive", async t => {
+  const identity = deferred<undefined>();
+  const values = new Map<string, string>();
+  const f = fixture(t, { storage: {
+    getItem: key => key.includes(":identity:") ? identity.promise : values.get(key),
+    setItem: (key, value) => { values.set(key, value); }, removeItem: key => { values.delete(key); },
+  } }, values);
+  assert.equal(f.client.tracker.trackLevelStart({ level_id: "stage_1" }), true);
+  assert.equal(f.client.tracker.trackMilestone("new_user", "进入第一关"), true);
+  identity.resolve(undefined);
+  assert.equal(await f.client.waitForReady(1500), true);
+  await f.client.flush();
+  assert.deepEqual(f.events.map(e => e.eventType), ["level_start", "milestone"]);
+  assert.ok(f.events.every(e => e.contextId === "ctx-recovered" && Boolean(e.userId)));
+});
+
+test("a stalled snapshot persistence write does not hang waitForReady after /v1/config succeeds", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  const values = new Map<string, string>();
+  const stalledSnapshot = deferred<void>();
+  const f = fixture(t, { storage: {
+    getItem: key => values.get(key),
+    setItem: (key, value) => key.includes(":snapshot:") ? stalledSnapshot.promise : void values.set(key, value),
+    removeItem: key => { values.delete(key); },
+  } }, values);
+  const ready = f.client.waitForReady(1500);
+  await turn();
+  t.mock.timers.tick(1000); await turn();
+  assert.equal(await ready, true);
+  assert.equal(f.client.snapshotValue().config?.contextId, "ctx-recovered");
+  stalledSnapshot.resolve();
+});
+
+test("a stalled config-file preload times out without refetching /v1/config and lets waitForReady succeed", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  const stalledFile = deferred<Response>();
+  const f = fixture(t, { preloadConfigFiles: true });
+  f.control.config = () => config("ctx-preload-stall", { configFiles: [{ name: "balance.json", hash: "sha256:abc" }] });
+  f.control.file = () => stalledFile.promise;
+  await turn();
+  assert.equal(f.configs.length, 1);
+  t.mock.timers.tick(12_000); await turn();
+  assert.equal(f.signals.at(-1)?.aborted, true);
+  assert.equal(await f.client.waitForReady(1500), true);
+  assert.equal(f.configs.length, 1, "timed-out preload must not trigger another /v1/config request");
+});
+
+test("waitForReady recovers to true after a later explicit fetchConfig succeeds following an initial terminal failure", async t => {
+  const f = fixture(t);
+  f.control.config = () => Response.json({}, { status: 403 });
+  assert.equal(await f.client.waitForReady(1500), false);
+  f.control.config = () => config("ctx-recovered-later");
+  await f.client.fetchConfig({ forceRefresh: true });
+  assert.equal(await f.client.waitForReady(1500), true);
+});
