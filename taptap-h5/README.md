@@ -417,13 +417,19 @@ configuration or preload files, even when the cached config TTL has expired.
 Configuration is fetched during initialization or when the game explicitly calls
 `fetchConfig()`; TTL expiry alone does not schedule a request.
 An initial request that fails temporarily retries with the same session after
-1, 2, 4, 8, 16 and then at most 30 seconds between attempts. Configuration
-requests have a 12-second deadline covering both headers and body. Network
+1, 2, 4, 8, 16 and then at most 30 seconds between attempts. Configuration and preloaded config-file/script requests have a 12-second deadline covering both headers and body. Network
 failures, timeouts, invalid configuration bodies, HTTP 408/425/429 and 5xx are
 retryable; other HTTP errors such as 401/403 are not. Closing the client or
 switching sessions stops pending retries. A successful explicit fetch also
-finishes recovery. A failed config-file preload does not refetch configuration.
-Cached configuration remains readable while the new session waits for its own
+finishes recovery and allows subsequent `waitForReady()` calls to return true.
+Snapshot cache writes are bounded (1s) so a slow or failing browser storage
+write cannot stall `waitForReady()`. A failed or timed-out config-file preload
+does not refetch configuration.
+Events tracked immediately after `init()` on a fresh browser storage (before
+asynchronous identity restoration completes) are buffered in bounded memory
+lanes—with `ad_view` isolated from ordinary gameplay events—and replayed in
+order with their original timestamps and session IDs once `userIdentity()`
+resolves. Cached configuration remains readable while the new session waits for its own
 Context; queued events bind when recovery succeeds. A usable cached snapshot
 can still make `waitForReady()` return true during this recovery.
 A later hide can report another `session_end`
