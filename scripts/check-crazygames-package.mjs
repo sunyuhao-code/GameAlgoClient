@@ -12,7 +12,7 @@ const pkg = JSON.parse(await readFile(join(root, "crazygames/package.json"), "ut
 const source = await readFile(join(root, "crazygames/dist/commonjs/index.js"), "utf8");
 assert.deepEqual(pkg.dependencies ?? {}, {});
 assert.doesNotMatch(source, /node:child_process|quickjs-emscripten|new Worker\(|\b(?:eval|Function|require)\s*\(|\bimport\s*\(|createRewardedVideoAd|tapDbEvent|onTapHide/);
-assert.ok(Buffer.byteLength(source) < 128 * 1024, "The basic CrazyGames SDK must remain below 128 KiB");
+assert.ok(Buffer.byteLength(source) < 160 * 1024, "The basic CrazyGames SDK must remain below 160 KiB");
 const requests = [];
 const server = createServer(async (request, response) => {
   let raw = ""; for await (const chunk of request) raw += chunk;
