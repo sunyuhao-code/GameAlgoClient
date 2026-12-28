@@ -1410,6 +1410,42 @@ export class GameAlgoRestClient {
 
   // ---------- Cloud Backend V1 (L1 Storage, Shared KV, Short-Code Shares, L2 Actions) ----------
 
+  protected async resolveCloudAuthContext(): Promise<{ headers: Record<string, string>; cacheIdentity?: string }> {
+    return { headers: {} };
+  }
+
+  protected invalidateCloudAuthContext(): void {
+    // Platform subclasses (e.g. TapTap H5) override to clear cached cloud session tokens.
+  }
+
+  private async requestAuthedCloudResponse(
+    explicitUserId: string | undefined,
+    buildRequest: (authHeaders: Record<string, string>) => { url: string; init: GameAlgoHttpRequest },
+    options: { timeoutMs?: number; signal?: AbortSignal } = {},
+  ): Promise<{ response: GameAlgoHttpResponse; cacheIdentity?: string }> {
+    const authCtx = clean(explicitUserId) ? { headers: {} } : await this.resolveCloudAuthContext();
+    const first = buildRequest(authCtx.headers);
+    try {
+      const response = await this.requestCloudResponse(first.url, first.init, options);
+      return { response, cacheIdentity: authCtx.cacheIdentity };
+    } catch (error) {
+      if (
+        !clean(explicitUserId)
+        && Object.keys(authCtx.headers).length > 0
+        && error instanceof GameAlgoApiError
+        && error.status === 401
+        && error.code === "cloud_token_invalid"
+      ) {
+        this.invalidateCloudAuthContext();
+        const refreshed = await this.resolveCloudAuthContext();
+        const retry = buildRequest(refreshed.headers);
+        const response = await this.requestCloudResponse(retry.url, retry.init, options);
+        return { response, cacheIdentity: refreshed.cacheIdentity };
+      }
+      throw error;
+    }
+  }
+
   async listCloudSaves(options: CloudSaveListOptions = {}): Promise<CloudSaveListResponse> {
     this.ensureClientOpen();
     const userId = await this.resolveLeaderboardUserId(options.userId);
@@ -1418,9 +1454,12 @@ export class GameAlgoRestClient {
       ["scope", options.scope],
       ["isDebug", isDebug ? "true" : undefined],
     ]);
-    const response = await this.requestCloudResponse(
-      this.cloudUrl(`/v1/cloud/saves${qs ? `?${qs}` : ""}`),
-      { method: "GET", headers: { "X-GameAlgo-User-Id": userId } },
+    const { response } = await this.requestAuthedCloudResponse(
+      options.userId,
+      (authHeaders) => ({
+        url: this.cloudUrl(`/v1/cloud/saves${qs ? `?${qs}` : ""}`),
+        init: { method: "GET", headers: { ...authHeaders, "X-GameAlgo-User-Id": userId } },
+      }),
       { timeoutMs: options.timeoutMs, signal: options.signal },
     );
     return response.json() as Promise<CloudSaveListResponse>;
@@ -1436,20 +1475,52 @@ export class GameAlgoRestClient {
     const userId = await this.resolveLeaderboardUserId(options.userId);
     const scope = options.scope ?? "public";
     const isDebug = options.isDebug ?? this.tracker.isDebugEnabled();
-    const cacheKey = this.cloudSaveCacheKey(isDebug, userId, scope, cleanSlot);
-    const cached = options.bypassCache ? undefined : this.cloudEtagCache.get(cacheKey);
-    const headers: Record<string, string> = { "X-GameAlgo-User-Id": userId };
-    if (cached?.etag) headers["If-None-Match"] = cached.etag;
+    const authCtx = clean(options.userId) ? { headers: {} } : await this.resolveCloudAuthContext();
+    let cacheKey = this.cloudSaveCacheKey(isDebug, authCtx.cacheIdentity ?? userId, scope, cleanSlot);
+    let cached = options.bypassCache ? undefined : this.cloudEtagCache.get(cacheKey);
+    const buildReq = (authHeaders: Record<string, string>, currentCached: typeof cached) => {
+      const headers: Record<string, string> = { ...authHeaders, "X-GameAlgo-User-Id": userId };
+      if (currentCached?.etag) headers["If-None-Match"] = currentCached.etag;
+      return {
+        url: this.cloudUrl(`/v1/cloud/saves/${encodeURIComponent(cleanSlot)}${qs ? `?${qs}` : ""}`),
+        init: { method: "GET", headers },
+      };
+    };
     const qs = buildLeaderboardQueryString([
       ["scope", options.scope],
       ["isDebug", isDebug ? "true" : undefined],
     ]);
     try {
-      const response = await this.requestCloudResponse(
-        this.cloudUrl(`/v1/cloud/saves/${encodeURIComponent(cleanSlot)}${qs ? `?${qs}` : ""}`),
-        { method: "GET", headers },
-        { timeoutMs: options.timeoutMs, signal: options.signal },
-      );
+      let response: GameAlgoHttpResponse;
+      try {
+        const req = buildReq(authCtx.headers, cached);
+        response = await this.requestCloudResponse(
+          req.url,
+          req.init,
+          { timeoutMs: options.timeoutMs, signal: options.signal },
+        );
+      } catch (error) {
+        if (
+          !clean(options.userId)
+          && Object.keys(authCtx.headers).length > 0
+          && error instanceof GameAlgoApiError
+          && error.status === 401
+          && error.code === "cloud_token_invalid"
+        ) {
+          this.invalidateCloudAuthContext();
+          const refreshed = await this.resolveCloudAuthContext();
+          cacheKey = this.cloudSaveCacheKey(isDebug, refreshed.cacheIdentity ?? userId, scope, cleanSlot);
+          cached = options.bypassCache ? undefined : this.cloudEtagCache.get(cacheKey);
+          const retryReq = buildReq(refreshed.headers, cached);
+          response = await this.requestCloudResponse(
+            retryReq.url,
+            retryReq.init,
+            { timeoutMs: options.timeoutMs, signal: options.signal },
+          );
+        } else {
+          throw error;
+        }
+      }
       const body = await response.json() as CloudSaveReadResult<T>;
       const etag = clean(response.headers?.get?.("etag")) ?? undefined;
       if (body.exists && etag) {
@@ -1522,21 +1593,25 @@ export class GameAlgoRestClient {
     if (options.scope !== undefined) body.scope = options.scope;
     if (options.expectedRevision !== undefined) body.expectedRevision = options.expectedRevision;
     if (isDebug) body.isDebug = true;
-    const response = await this.requestCloudResponse(
-      this.cloudUrl(`/v1/cloud/saves/${encodeURIComponent(cleanSlot)}`),
-      {
-        method: "PUT",
-        headers: {
-          "Content-Type": "application/json",
-          "X-GameAlgo-User-Id": userId,
+    const { response, cacheIdentity } = await this.requestAuthedCloudResponse(
+      options.userId,
+      (authHeaders) => ({
+        url: this.cloudUrl(`/v1/cloud/saves/${encodeURIComponent(cleanSlot)}`),
+        init: {
+          method: "PUT",
+          headers: {
+            ...authHeaders,
+            "Content-Type": "application/json",
+            "X-GameAlgo-User-Id": userId,
+          },
+          body: JSON.stringify(body),
         },
-        body: JSON.stringify(body),
-      },
+      }),
       { timeoutMs: options.timeoutMs, signal: options.signal },
     );
     const result = await response.json() as CloudSaveWriteResult;
     const etag = clean(response.headers?.get?.("etag")) ?? undefined;
-    const cacheKey = this.cloudSaveCacheKey(isDebug, userId, scope, cleanSlot);
+    const cacheKey = this.cloudSaveCacheKey(isDebug, cacheIdentity ?? userId, scope, cleanSlot);
     if (etag) {
       const readSnapshot: CloudSaveReadResult<T> = {
         scope: result.scope,
@@ -1586,7 +1661,8 @@ export class GameAlgoRestClient {
 
     const userId = await this.resolveLeaderboardUserId(options.userId);
     const isDebug = options.isDebug ?? this.tracker.isDebugEnabled();
-    const cacheKey = this.cloudSaveCacheKey(isDebug, userId, "public", cleanSlot);
+    const authCtx = clean(options.userId) ? { headers: {} } : await this.resolveCloudAuthContext();
+    const cacheKey = this.cloudSaveCacheKey(isDebug, authCtx.cacheIdentity ?? userId, "public", cleanSlot);
     const cachedMeta = options.bypassCache ? undefined : this.cloudSaveMetaCache.get(cacheKey);
 
     let currentData: T | null;
@@ -1688,7 +1764,8 @@ export class GameAlgoRestClient {
       seedCloudSaveEtagCache: async (s, seed, opts) => {
         const userId = await this.resolveLeaderboardUserId(opts?.userId);
         const isDebug = opts?.isDebug ?? this.tracker.isDebugEnabled();
-        const cacheKey = this.cloudSaveCacheKey(isDebug, userId, "public", s);
+        const authCtx = clean(opts?.userId) ? { headers: {} } : await this.resolveCloudAuthContext();
+        const cacheKey = this.cloudSaveCacheKey(isDebug, authCtx.cacheIdentity ?? userId, "public", s);
         if (!this.cloudEtagCache.has(cacheKey)) {
           this.setCloudEtagCache(cacheKey, seed.etag, {
             scope: "public",
@@ -1748,13 +1825,16 @@ export class GameAlgoRestClient {
       ["expectedRevision", options.expectedRevision],
       ["isDebug", isDebug ? "true" : undefined],
     ]);
-    const response = await this.requestCloudResponse(
-      this.cloudUrl(`/v1/cloud/saves/${encodeURIComponent(cleanSlot)}${qs ? `?${qs}` : ""}`),
-      { method: "DELETE", headers: { "X-GameAlgo-User-Id": userId } },
+    const { response, cacheIdentity } = await this.requestAuthedCloudResponse(
+      options.userId,
+      (authHeaders) => ({
+        url: this.cloudUrl(`/v1/cloud/saves/${encodeURIComponent(cleanSlot)}${qs ? `?${qs}` : ""}`),
+        init: { method: "DELETE", headers: { ...authHeaders, "X-GameAlgo-User-Id": userId } },
+      }),
       { timeoutMs: options.timeoutMs, signal: options.signal },
     );
     const result = await response.json() as CloudSaveDeleteResult;
-    const cacheKey = this.cloudSaveCacheKey(isDebug, userId, scope, cleanSlot);
+    const cacheKey = this.cloudSaveCacheKey(isDebug, cacheIdentity ?? userId, scope, cleanSlot);
     this.cloudEtagCache.delete(cacheKey);
     this.setCloudSaveMetaCache(cacheKey, {
       exists: false,
@@ -1864,16 +1944,20 @@ export class GameAlgoRestClient {
     if (options.category !== undefined) body.category = options.category;
     if (options.ttlSeconds !== undefined) body.ttlSeconds = options.ttlSeconds;
     if (isDebug) body.isDebug = true;
-    const response = await this.requestCloudResponse(
-      this.cloudUrl("/v1/cloud/shares"),
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-GameAlgo-User-Id": userId,
+    const { response } = await this.requestAuthedCloudResponse(
+      options.userId,
+      (authHeaders) => ({
+        url: this.cloudUrl("/v1/cloud/shares"),
+        init: {
+          method: "POST",
+          headers: {
+            ...authHeaders,
+            "Content-Type": "application/json",
+            "X-GameAlgo-User-Id": userId,
+          },
+          body: JSON.stringify(body),
         },
-        body: JSON.stringify(body),
-      },
+      }),
       { timeoutMs: options.timeoutMs, signal: options.signal },
     );
     return response.json() as Promise<CloudShareCreateResult>;
@@ -1938,9 +2022,12 @@ export class GameAlgoRestClient {
 
     for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
       try {
-        const response = await this.requestCloudResponse(
-          this.cloudUrl(`/v1/cloud/actions/${encodeURIComponent(cleanAction)}`),
-          { method: "POST", headers, body: JSON.stringify(body) },
+        const { response } = await this.requestAuthedCloudResponse(
+          options.userId,
+          (authHeaders) => ({
+            url: this.cloudUrl(`/v1/cloud/actions/${encodeURIComponent(cleanAction)}`),
+            init: { method: "POST", headers: { ...authHeaders, ...headers }, body: JSON.stringify(body) },
+          }),
           { timeoutMs: options.timeoutMs, signal: options.signal },
         );
         return response.json() as Promise<CloudActionInvokeResult<T>>;
@@ -2001,7 +2088,7 @@ export class GameAlgoRestClient {
     }
   }
 
-  private async requestCloudResponse(
+  protected async requestCloudResponse(
     url: string,
     init: GameAlgoHttpRequest,
     options: { timeoutMs?: number; signal?: AbortSignal } = {},
@@ -2051,7 +2138,7 @@ export class GameAlgoRestClient {
     return `${normalizedBaseUrl(this.baseUrl)}/${path.replace(/^\/+/, "")}`;
   }
 
-  private cloudUrl(path: string): string {
+  protected cloudUrl(path: string): string {
     return `${normalizedBaseUrl(this.cloudBaseUrl)}/${path.replace(/^\/+/, "")}`;
   }
 

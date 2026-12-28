@@ -24,7 +24,7 @@ import { TapTapTelemetryRouter, telemetryPath, type TapDbProperties } from "./te
 import { encodeUtf8 } from "../../rest-api/src/utf8.ts";
 import { fetchWithDeadline } from "./http-transport.ts";
 
-export const GAMEALGO_WEB_SDK_VERSION = "2.9.0";
+export const GAMEALGO_WEB_SDK_VERSION = "2.9.1";
 const WEB_KEEPALIVE_BODY_LIMIT_BYTES = 60 * 1024;
 const WEB_EVENT_BATCH_BODY_BUDGET_BYTES = 48 * 1024;
 const TAPDB_CONTEXT_LINK_EVENT = "gamealgo_context_link";
@@ -146,6 +146,12 @@ export class GameAlgoWebClient extends GameAlgoRestClient {
   };
   private readonly rewardVideos: RewardVideoManager<GameAlgoRewardAdSpaceOptions>;
   private readonly tapFsNamespace: string;
+  private readonly cloudAuthStorage: GameAlgoStorage;
+  private readonly cloudAuthStorageKey: string;
+  private readonly cloudAuthClockNow: () => number;
+  private cloudAuthCache?: { token: string; ownerId: string; expiresAtMs: number; miniappId: string };
+  private cloudAuthUnconfiguredMiniappId?: string;
+  private cloudAuthInFlight?: Promise<{ headers: Record<string, string>; cacheIdentity?: string }>;
   readonly matchmaking: GameAlgoMatchmakingClient;
 
   constructor(options: GameAlgoWebClientOptions) {
@@ -197,6 +203,9 @@ export class GameAlgoWebClient extends GameAlgoRestClient {
 
     this.webLogger = typeof options.logger === "function" ? options.logger : undefined;
     this.tapFsNamespace = tapFsNamespace;
+    this.cloudAuthStorage = storage;
+    this.cloudAuthStorageKey = `gamealgo:v1:cloud-auth:taptap:${tapFsNamespace}`;
+    this.cloudAuthClockNow = options.now ?? (() => Date.now());
     this.rewardVideos = new RewardVideoManager<GameAlgoRewardAdSpaceOptions>({
       host: () => (globalThis as { tap?: RewardVideoHost<GameAlgoRewardAdSpaceOptions> }).tap,
       allowOmittedAdUnitId: true,
@@ -385,6 +394,140 @@ export class GameAlgoWebClient extends GameAlgoRestClient {
   }
 
   protected override useAttributionAckCache(): boolean { return !this.telemetryRouter.enabled("tapdb"); }
+
+  protected override invalidateCloudAuthContext(): void {
+    this.cloudAuthCache = undefined;
+    this.cloudAuthUnconfiguredMiniappId = undefined;
+    try {
+      void Promise.resolve(this.cloudAuthStorage.removeItem?.(this.cloudAuthStorageKey)).catch(() => undefined);
+    } catch {
+      // Ignore storage deletion failures.
+    }
+  }
+
+  protected override async resolveCloudAuthContext(): Promise<{ headers: Record<string, string>; cacheIdentity?: string }> {
+    const miniappId = tapRuntimeIdentity().runtimeMiniappId;
+    if (typeof miniappId !== "string" || !miniappId) return { headers: {} };
+    const tap = (globalThis as { tap?: TapLoginHost }).tap;
+    if (typeof tap?.login !== "function") return { headers: {} };
+    if (this.cloudAuthUnconfiguredMiniappId === miniappId) return { headers: {} };
+
+    const nowMs = this.cloudAuthClockNow();
+    const REFRESH_MARGIN_MS = 5 * 60_000;
+    if (
+      this.cloudAuthCache
+      && this.cloudAuthCache.miniappId === miniappId
+      && this.cloudAuthCache.expiresAtMs - nowMs > REFRESH_MARGIN_MS
+    ) {
+      return {
+        headers: { "X-GameAlgo-Cloud-Token": this.cloudAuthCache.token },
+        cacheIdentity: this.cloudAuthCache.ownerId,
+      };
+    }
+
+    if (this.cloudAuthInFlight) return this.cloudAuthInFlight;
+
+    const flight = (async (): Promise<{ headers: Record<string, string>; cacheIdentity?: string }> => {
+      try {
+        const storedRaw = await Promise.resolve(this.cloudAuthStorage.getItem(this.cloudAuthStorageKey)).catch(() => null);
+        if (typeof storedRaw === "string" && storedRaw) {
+          try {
+            const stored = JSON.parse(storedRaw) as Partial<{
+              token: string;
+              ownerId: string;
+              expiresAtMs: number;
+              miniappId: string;
+            }>;
+            if (
+              typeof stored.token === "string"
+              && stored.token
+              && typeof stored.ownerId === "string"
+              && stored.ownerId
+              && typeof stored.expiresAtMs === "number"
+              && stored.miniappId === miniappId
+              && stored.expiresAtMs - this.cloudAuthClockNow() > REFRESH_MARGIN_MS
+            ) {
+              this.cloudAuthCache = {
+                token: stored.token,
+                ownerId: stored.ownerId,
+                expiresAtMs: stored.expiresAtMs,
+                miniappId,
+              };
+              return {
+                headers: { "X-GameAlgo-Cloud-Token": stored.token },
+                cacheIdentity: stored.ownerId,
+              };
+            }
+          } catch {
+            // Corrupt persisted cache; proceed with fresh login exchange.
+          }
+        }
+
+        const code = await invokeTapLoginCode(tap, 5_000);
+        if (!code) return { headers: {} };
+
+        const response = await this.requestCloudResponse(
+          this.cloudUrl("/v1/cloud/auth/taptap"),
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ code, miniappId }),
+          },
+          { timeoutMs: 8_000 },
+        );
+        const payload = await response.json() as {
+          configured?: boolean;
+          cloudToken?: string;
+          ownerId?: string;
+          expiresAt?: string;
+        };
+        if (payload.configured === false) {
+          this.cloudAuthUnconfiguredMiniappId = miniappId;
+          return { headers: {} };
+        }
+        if (
+          payload.configured === true
+          && typeof payload.cloudToken === "string"
+          && payload.cloudToken
+          && typeof payload.ownerId === "string"
+          && payload.ownerId
+        ) {
+          const parsedExp = typeof payload.expiresAt === "string" ? Date.parse(payload.expiresAt) : Number.NaN;
+          const expiresAtMs = Number.isFinite(parsedExp) ? parsedExp : this.cloudAuthClockNow() + 23 * 3600_000;
+          this.cloudAuthCache = {
+            token: payload.cloudToken,
+            ownerId: payload.ownerId,
+            expiresAtMs,
+            miniappId,
+          };
+          try {
+            await Promise.resolve(
+              this.cloudAuthStorage.setItem(this.cloudAuthStorageKey, JSON.stringify(this.cloudAuthCache)),
+            );
+          } catch {
+            // Best-effort persistence only.
+          }
+          return {
+            headers: { "X-GameAlgo-Cloud-Token": payload.cloudToken },
+            cacheIdentity: payload.ownerId,
+          };
+        }
+        return { headers: {} };
+      } catch (error) {
+        this.webLogger?.(
+          `[GameAlgo] TapTap cloud auth fallback to anonymous userId: ${error instanceof Error ? error.message : String(error)}`,
+        );
+        return { headers: {} };
+      }
+    })();
+
+    this.cloudAuthInFlight = flight;
+    try {
+      return await flight;
+    } finally {
+      if (this.cloudAuthInFlight === flight) this.cloudAuthInFlight = undefined;
+    }
+  }
 
   protected override async request(url: string, init: GameAlgoHttpRequest): Promise<GameAlgoHttpResponse> {
     const path = telemetryPath(url, init.method);
@@ -747,6 +890,42 @@ function runtimeMiniappId(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
   const text = value.trim();
   return text.length <= 128 && /^tapmc[a-z0-9]+$/.test(text) ? text : undefined;
+}
+
+type TapLoginHost = {
+  login?: (options: {
+    success?: (result: unknown) => void;
+    fail?: (error: unknown) => void;
+    complete?: (result: unknown) => void;
+  }) => void;
+};
+
+function invokeTapLoginCode(tap: TapLoginHost, timeoutMs = 5_000): Promise<string | undefined> {
+  if (typeof tap.login !== "function") return Promise.resolve(undefined);
+  return new Promise<string | undefined>((resolve) => {
+    let settled = false;
+    const finish = (code?: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(code);
+    };
+    const timer = setTimeout(() => finish(undefined), timeoutMs);
+    timer.unref?.();
+    try {
+      tap.login!({
+        success: (res: unknown) => {
+          const code = res && typeof res === "object" && typeof (res as { code?: unknown }).code === "string"
+            ? (res as { code: string }).code.trim()
+            : "";
+          finish(code || undefined);
+        },
+        fail: () => finish(undefined),
+      });
+    } catch {
+      finish(undefined);
+    }
+  });
 }
 
 function tapRuntimeIdentity(): Record<string, JsonValue> {
