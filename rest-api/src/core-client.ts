@@ -59,11 +59,15 @@ import type {
   LeaderboardSubmitOptions,
   LeaderboardSubmitPeriodResult,
   LeaderboardSubmitResponse,
+  ManagedCloudSave,
+  ManagedCloudSaveNativeBackupAdapter,
+  ManagedCloudSaveOptions,
   Platform,
   TrackEventOptions,
   UserAttributionInput,
   UserAttributionResponse,
 } from "./types.ts";
+import { createManagedCloudSave } from "./managed-cloud-save.ts";
 import { sha256HexSync } from "./sha256.ts";
 import { encodeUtf8 } from "./utf8.ts";
 import { parseHttpBaseUrl, resolveHttpUrl, type HttpBaseUrl } from "./http-url.ts";
@@ -200,6 +204,16 @@ export class GameAlgoRestClient {
     defaultPrimaryPeriodType?: string;
   }>();
   private readonly cloudEtagCache = new Map<string, { etag: string; value: unknown }>();
+  private readonly cloudSaveMetaCache = new Map<string, {
+    exists: boolean;
+    revision: number;
+    data: unknown;
+    deletedAt: string | null;
+    updatedAt: string | null;
+    etag?: string;
+  }>();
+  private readonly managedCloudSaves = new Set<ManagedCloudSave<unknown>>();
+  private readonly cloudSaveNamespaceHash: string;
   readonly config: GameAlgoConfigReader;
   readonly tracker: GameAlgoEventTracker;
 
@@ -245,6 +259,7 @@ export class GameAlgoRestClient {
     this.userIdKey = `gamealgo:v1:identity:${baseCacheNamespace}:${gameKeyHash}:user-id`;
     this.userCreatedAtKey = `gamealgo:v1:identity:${baseCacheNamespace}:${gameKeyHash}:created-at`;
     this.userCreatedLocalAtKey = `gamealgo:v1:identity:${baseCacheNamespace}:${gameKeyHash}:created-local-at`;
+    this.cloudSaveNamespaceHash = sha256HexSync(`${baseCacheNamespace}:${gameKeyHash}`).slice(0, 16);
     this.config = new GameAlgoConfigReader(() => this.snapshot);
     const internalOptions = options as InternalClientOptions;
     this.tracker = new GameAlgoEventTracker({
@@ -274,6 +289,11 @@ export class GameAlgoRestClient {
       onClose: () => {
         this.leaderboardBestCache.clear();
         this.cloudEtagCache.clear();
+        this.cloudSaveMetaCache.clear();
+        for (const handle of Array.from(this.managedCloudSaves)) {
+          handle.dispose();
+        }
+        this.managedCloudSaves.clear();
       },
     });
     if (internalOptions.autoStart !== false) {
@@ -1434,15 +1454,46 @@ export class GameAlgoRestClient {
       const etag = clean(response.headers?.get?.("etag")) ?? undefined;
       if (body.exists && etag) {
         this.setCloudEtagCache(cacheKey, etag, body);
+        this.setCloudSaveMetaCache(cacheKey, {
+          exists: true,
+          revision: body.revision,
+          data: body.data,
+          deletedAt: null,
+          updatedAt: body.updatedAt,
+          etag,
+        });
         return { ...body, etag, notModified: false };
       }
-      if (!body.exists) {
+      if (body.exists) {
+        this.setCloudSaveMetaCache(cacheKey, {
+          exists: true,
+          revision: body.revision,
+          data: body.data,
+          deletedAt: null,
+          updatedAt: body.updatedAt,
+        });
+      } else {
         this.cloudEtagCache.delete(cacheKey);
+        this.setCloudSaveMetaCache(cacheKey, {
+          exists: false,
+          revision: body.revision,
+          data: null,
+          deletedAt: body.deletedAt,
+          updatedAt: body.updatedAt,
+        });
       }
       return { ...body, notModified: false } as CloudSaveReadResult<T>;
     } catch (error) {
       if (error instanceof GameAlgoApiError && error.status === 304 && cached) {
         const cloned = cloneJsonValue(cached.value) as Extract<CloudSaveReadResult<T>, { exists: true }>;
+        this.setCloudSaveMetaCache(cacheKey, {
+          exists: true,
+          revision: cloned.revision,
+          data: cloned.data,
+          deletedAt: null,
+          updatedAt: cloned.updatedAt,
+          etag: cached.etag,
+        });
         return { ...cloned, etag: cached.etag, notModified: true };
       }
       throw error;
@@ -1483,13 +1534,42 @@ export class GameAlgoRestClient {
       },
       { timeoutMs: options.timeoutMs, signal: options.signal },
     );
-    this.cloudEtagCache.delete(this.cloudSaveCacheKey(isDebug, userId, scope, cleanSlot));
-    return response.json() as Promise<CloudSaveWriteResult>;
+    const result = await response.json() as CloudSaveWriteResult;
+    const etag = clean(response.headers?.get?.("etag")) ?? undefined;
+    const cacheKey = this.cloudSaveCacheKey(isDebug, userId, scope, cleanSlot);
+    if (etag) {
+      const readSnapshot: CloudSaveReadResult<T> = {
+        scope: result.scope,
+        slot: result.slot,
+        exists: true,
+        data: cloneJsonValue(data),
+        revision: result.revision,
+        rawBytes: result.rawBytes,
+        encoding: result.encoding,
+        deletedAt: null,
+        updatedAt: result.updatedAt,
+        etag,
+      };
+      this.setCloudEtagCache(cacheKey, etag, readSnapshot);
+    } else {
+      this.cloudEtagCache.delete(cacheKey);
+    }
+    this.setCloudSaveMetaCache(cacheKey, {
+      exists: true,
+      revision: result.revision,
+      data,
+      deletedAt: null,
+      updatedAt: result.updatedAt,
+      ...(etag ? { etag } : {}),
+    });
+    return etag ? { ...result, etag } : result;
   }
 
   /**
    * Read-modify-write helper with built-in CAS optimistic-lock conflict retry.
-   * On HTTP 409 `revision_conflict`, uses `error.details.current` directly to re-run `updater`.
+   * When local revision/data is already cached and `bypassCache` is not set, attempts
+   * an optimistic direct PUT first (0 GETs on single-device updates); on HTTP 409
+   * `revision_conflict`, uses `error.details.current` directly to re-run `updater`.
    */
   async updateCloudSave<T = JsonValue>(
     slot: string,
@@ -1498,30 +1578,56 @@ export class GameAlgoRestClient {
   ): Promise<CloudSaveWriteResult> {
     this.ensureClientOpen();
     if (typeof updater !== "function") throw new Error("updater must be a function");
+    const cleanSlot = clean(slot);
+    if (!cleanSlot) throw new Error("slot is required");
     const maxRetries = options.maxRetries !== undefined && Number.isInteger(options.maxRetries)
       ? Math.max(0, Math.min(10, options.maxRetries))
       : 3;
-    const initial = await this.getCloudSave<T>(slot, {
-      userId: options.userId,
-      isDebug: options.isDebug,
-      timeoutMs: options.timeoutMs,
-      signal: options.signal,
-      bypassCache: true,
-    });
-    let currentData: T | null = initial.exists ? initial.data : null;
-    let currentMeta = {
-      exists: initial.exists,
-      revision: initial.revision,
-      deletedAt: initial.deletedAt,
-      updatedAt: initial.updatedAt,
+
+    const userId = await this.resolveLeaderboardUserId(options.userId);
+    const isDebug = options.isDebug ?? this.tracker.isDebugEnabled();
+    const cacheKey = this.cloudSaveCacheKey(isDebug, userId, "public", cleanSlot);
+    const cachedMeta = options.bypassCache ? undefined : this.cloudSaveMetaCache.get(cacheKey);
+
+    let currentData: T | null;
+    let currentMeta: {
+      exists: boolean;
+      revision: number;
+      deletedAt: string | null;
+      updatedAt: string | null;
     };
+
+    if (cachedMeta) {
+      currentData = cachedMeta.exists ? cloneJsonValue(cachedMeta.data) as T : null;
+      currentMeta = {
+        exists: cachedMeta.exists,
+        revision: cachedMeta.revision,
+        deletedAt: cachedMeta.deletedAt,
+        updatedAt: cachedMeta.updatedAt,
+      };
+    } else {
+      const initial = await this.getCloudSave<T>(cleanSlot, {
+        userId,
+        isDebug,
+        timeoutMs: options.timeoutMs,
+        signal: options.signal,
+        bypassCache: options.bypassCache,
+      });
+      currentData = initial.exists ? initial.data : null;
+      currentMeta = {
+        exists: initial.exists,
+        revision: initial.revision,
+        deletedAt: initial.deletedAt,
+        updatedAt: initial.updatedAt,
+      };
+    }
 
     for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
       const nextData = await updater(currentData, currentMeta);
       try {
-        return await this.putCloudSave<T>(slot, nextData, {
-          userId: options.userId,
-          isDebug: options.isDebug,
+        return await this.putCloudSave<T>(cleanSlot, nextData, {
+          userId,
+          isDebug,
           expectedRevision: currentMeta.revision,
           timeoutMs: options.timeoutMs,
           signal: options.signal,
@@ -1551,6 +1657,76 @@ export class GameAlgoRestClient {
     throw new GameAlgoApiError(409, "Cloud save update exceeded max CAS retries", "revision_conflict");
   }
 
+  /**
+   * Recommended high-level cloud save manager for games.
+   * Handles local-first persistence, optional TapTap native FS A/B backup,
+   * throttled cloud sync, optimistic direct PUT (0 extra GETs), persisted ETag/304,
+   * content-hash dedup, anti-empty-overwrite guard, and large-payload warnings.
+   */
+  createCloudSave<T = JsonValue>(
+    slot: string,
+    options: ManagedCloudSaveOptions<T>,
+  ): ManagedCloudSave<T> {
+    this.ensureClientOpen();
+    const resolvedNativeBackup = options.nativeBackup === undefined
+      ? this.defaultManagedCloudSaveNativeBackup(slot)
+      : options.nativeBackup;
+    const mergedOptions: ManagedCloudSaveOptions<T> = {
+      ...options,
+      nativeBackup: resolvedNativeBackup,
+    };
+    let handle!: ManagedCloudSave<T>;
+    handle = createManagedCloudSave<T>(slot, mergedOptions, {
+      storage: this.storage,
+      now: this.now,
+      logger: (message) => this.log(message),
+      defaultLocalStorageKey: (cleanSlot) => `gamealgo:v1:cloud-save:${this.cloudSaveNamespaceHash}:${cleanSlot}`,
+      defaultDeviceIdKey: () => `gamealgo:v1:cloud-save:${this.cloudSaveNamespaceHash}:device-id`,
+      isClientClosed: () => this.tracker.isClosed(),
+      getCloudSave: (s, opts) => this.getCloudSave(s, opts),
+      putCloudSave: (s, data, opts) => this.putCloudSave(s, data, opts),
+      seedCloudSaveEtagCache: async (s, seed, opts) => {
+        const userId = await this.resolveLeaderboardUserId(opts?.userId);
+        const isDebug = opts?.isDebug ?? this.tracker.isDebugEnabled();
+        const cacheKey = this.cloudSaveCacheKey(isDebug, userId, "public", s);
+        if (!this.cloudEtagCache.has(cacheKey)) {
+          this.setCloudEtagCache(cacheKey, seed.etag, {
+            scope: "public",
+            slot: s,
+            exists: true,
+            data: seed.data,
+            revision: seed.revision,
+            rawBytes: 0,
+            encoding: "json",
+            deletedAt: null,
+            updatedAt: seed.updatedAt ?? new Date(this.now()).toISOString(),
+            etag: seed.etag,
+          });
+        }
+      },
+      isApiError: (error): error is { status: number; code: string; message: string; details?: Record<string, unknown> } =>
+        error instanceof GameAlgoApiError,
+      onDispose: () => {
+        this.managedCloudSaves.delete(handle as ManagedCloudSave<unknown>);
+      },
+    });
+    this.managedCloudSaves.add(handle as ManagedCloudSave<unknown>);
+    return handle;
+  }
+
+  protected defaultManagedCloudSaveNativeBackup(_slot: string): ManagedCloudSaveNativeBackupAdapter | undefined {
+    return undefined;
+  }
+
+  protected async flushManagedCloudSaves(reason: string): Promise<void> {
+    if (this.managedCloudSaves.size === 0) return;
+    await Promise.all(
+      Array.from(this.managedCloudSaves).map((handle) =>
+        handle.flush({ reason }).catch(() => undefined),
+      ),
+    );
+  }
+
   async deleteCloudSave(
     slot: string,
     options: CloudSaveDeleteOptions = {},
@@ -1577,8 +1753,17 @@ export class GameAlgoRestClient {
       { method: "DELETE", headers: { "X-GameAlgo-User-Id": userId } },
       { timeoutMs: options.timeoutMs, signal: options.signal },
     );
-    this.cloudEtagCache.delete(this.cloudSaveCacheKey(isDebug, userId, scope, cleanSlot));
-    return response.json() as Promise<CloudSaveDeleteResult>;
+    const result = await response.json() as CloudSaveDeleteResult;
+    const cacheKey = this.cloudSaveCacheKey(isDebug, userId, scope, cleanSlot);
+    this.cloudEtagCache.delete(cacheKey);
+    this.setCloudSaveMetaCache(cacheKey, {
+      exists: false,
+      revision: result.revision,
+      data: null,
+      deletedAt: result.deletedAt,
+      updatedAt: result.deletedAt,
+    });
+    return result;
   }
 
   async getCloudKv<T = JsonValue>(
@@ -1791,6 +1976,28 @@ export class GameAlgoRestClient {
     if (this.cloudEtagCache.size > 256) {
       const oldestKey = this.cloudEtagCache.keys().next().value;
       if (oldestKey !== undefined) this.cloudEtagCache.delete(oldestKey);
+    }
+  }
+
+  private setCloudSaveMetaCache(
+    key: string,
+    entry: {
+      exists: boolean;
+      revision: number;
+      data: unknown;
+      deletedAt: string | null;
+      updatedAt: string | null;
+      etag?: string;
+    },
+  ): void {
+    this.cloudSaveMetaCache.delete(key);
+    this.cloudSaveMetaCache.set(key, {
+      ...entry,
+      data: entry.data === null || entry.data === undefined ? null : cloneJsonValue(entry.data),
+    });
+    if (this.cloudSaveMetaCache.size > 256) {
+      const oldestKey = this.cloudSaveMetaCache.keys().next().value;
+      if (oldestKey !== undefined) this.cloudSaveMetaCache.delete(oldestKey);
     }
   }
 
