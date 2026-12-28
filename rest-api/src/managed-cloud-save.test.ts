@@ -421,12 +421,12 @@ test("createCloudSave: 409 conflict auto-merges with merge() or pauses safely fo
   }
 });
 
-test("createCloudSave: emits large-payload warning naming top fields and migrates older schema versions", async () => {
+test("createCloudSave: emits large-payload warning naming top/nested fields and migrates older schema versions", async () => {
   const storage = new FakeStorage();
   const warnings: ManagedCloudSavePayloadWarning[] = [];
   const fx1 = createHarness({ storage });
   try {
-    const saveV1 = fx1.client.createCloudSave<{ level: number; hugeReplay: string }>("main", {
+    const saveV1 = fx1.client.createCloudSave<{ level: number; hugeReplay?: string; active?: { g: { pos: number }; log: { recent: string[] } } }>("main", {
       defaultData: () => ({ level: 1, hugeReplay: "" }),
       schemaVersion: 1,
       payloadWarnBytes: 1024,
@@ -438,6 +438,12 @@ test("createCloudSave: emits large-payload warning naming top fields and migrate
     assert.equal(warnings[0].largestFields[0].field, "hugeReplay");
     assert.ok(warnings[0].payloadBytes > 4000);
     assert.ok(fx1.logs.some(l => l.includes("hugeReplay")));
+
+    // Nested dominant field (e.g. active.log inside active) reports the 2-level path cleanly
+    saveV1.set({ level: 10, active: { g: { pos: 12 }, log: { recent: Array.from({ length: 40 }, () => "f".repeat(120)) } } });
+    assert.equal(warnings.length, 2);
+    assert.equal(warnings[1].largestFields[0].field, "active.log");
+    assert.ok(fx1.logs.some(l => l.includes("active.log")));
     saveV1.dispose();
   } finally {
     await fx1.client.tracker.close();

@@ -152,7 +152,7 @@ export function createManagedCloudSave<T = JsonValue>(
     const json = stableJsonStringify(cloudData);
     const bytes = encodeUtf8(json).byteLength;
     const hash = sha256HexSync(json).slice(0, 24);
-    const fields = analyzeTopLevelFields(cloudData, bytes);
+    const fields = analyzeLargestFields(cloudData, bytes);
     return { cloudData, hash, bytes, fields };
   }
 
@@ -1182,12 +1182,41 @@ export function stableJsonStringify(value: unknown): string {
   return `{${keys.map((k) => `${JSON.stringify(k)}:${stableJsonStringify(obj[k])}`).join(",")}}`;
 }
 
-function analyzeTopLevelFields(data: unknown, totalBytes: number): ManagedCloudSavePayloadFieldSize[] {
+function analyzeLargestFields(data: unknown, totalBytes: number): ManagedCloudSavePayloadFieldSize[] {
   if (!data || typeof data !== "object" || Array.isArray(data) || totalBytes <= 0) return [];
   const entries: ManagedCloudSavePayloadFieldSize[] = [];
   for (const [field, value] of Object.entries(data as Record<string, unknown>)) {
     if (value === undefined) continue;
     const bytes = encodeUtf8(JSON.stringify(value)).byteLength;
+    // If a large plain object has a dominant nested field (e.g. active.log), surface the 2nd-level path
+    // so developers can pinpoint transient caches without unpacking unrelated game state.
+    if (
+      value
+      && typeof value === "object"
+      && !Array.isArray(value)
+      && bytes >= totalBytes * 0.25
+    ) {
+      const childKeys = Object.keys(value as Record<string, unknown>);
+      if (childKeys.length > 0 && childKeys.length <= 32) {
+        const childEntries: ManagedCloudSavePayloadFieldSize[] = [];
+        let maxChildBytes = 0;
+        for (const childKey of childKeys) {
+          const childVal = (value as Record<string, unknown>)[childKey];
+          if (childVal === undefined) continue;
+          const childBytes = encodeUtf8(JSON.stringify(childVal)).byteLength;
+          if (childBytes > maxChildBytes) maxChildBytes = childBytes;
+          childEntries.push({
+            field: `${field}.${childKey}`,
+            bytes: childBytes,
+            percent: Math.min(100, Math.round((childBytes / totalBytes) * 1000) / 10),
+          });
+        }
+        if (maxChildBytes >= bytes * 0.35) {
+          entries.push(...childEntries);
+          continue;
+        }
+      }
+    }
     entries.push({
       field,
       bytes,
