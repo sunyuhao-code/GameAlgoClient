@@ -766,8 +766,23 @@ Managed L1 Cloud Storage (saves, shared KV, short-code shares), L2 Cloud Actions
 Use `https://gamegrowth.dirichlet.cn` (domestic) or `https://gamegrowth.dirichlet.ai` (global) as `baseUrl` (or pass `cloudBaseUrl` separately):
 
 ```ts
-// L1: Cloud Saves with automatic weak ETag / 304 caching and CAS optimistic-lock retry
-const save = await gameAlgo.getCloudSave<{ coins: number; level: number }>("main");
+// L1 (Recommended): Managed Cloud Save — local-first + TapTap native FS A/B backup +
+// 60s coalesced cloud sync + direct CAS PUT (0 extra GETs) + persisted ETag/304 +
+// anti-empty-overwrite guard + large-payload field warnings.
+const save = gameAlgo.createCloudSave<{ coins: number; level: number; localReplay?: number[] }>("main", {
+  defaultData: () => ({ coins: 0, level: 1 }),
+  pickCloudData: ({ localReplay: _drop, ...cloud }) => cloud,
+  merge: ({ local, remote }) => ({
+    action: "use_merged",
+    data: { coins: Math.max(local.coins, remote.coins), level: Math.max(local.level, remote.level) },
+  }),
+});
+const loadedSave = await save.load();
+save.set({ coins: loadedSave.data.coins + 100, level: loadedSave.data.level + 1 });
+await save.flush({ force: true }); // optional immediate checkpoint flush; background hide flushes automatically
+
+// L1 (Low-level): direct slot get/put/update with optimistic cached CAS & weak ETag/304
+const rawSave = await gameAlgo.getCloudSave<{ coins: number; level: number }>("main");
 await gameAlgo.updateCloudSave<{ coins: number; level: number }>("main", (cur) => ({
   coins: (cur?.coins ?? 0) + 100,
   level: (cur?.level ?? 1) + 1,

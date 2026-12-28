@@ -111,11 +111,7 @@ test("Cloud Storage L1: saves list/get/ETag-304/put/CAS-update/delete and cache 
     await client.getCloudSave("main");
     assert.equal(calls[4].headers["If-None-Match"], undefined);
 
-    // 5. updateCloudSave automatically resolves 409 revision_conflict using error.details.current
-    queue.push(makeResp(200, {
-      scope: "public", slot: "main", exists: true, data: { coins: 150 }, revision: 2,
-      rawBytes: 15, encoding: "json", deletedAt: null, updatedAt: "2026-12-24T08:01:00.000Z",
-    }));
+    // 5. updateCloudSave uses cached revision/data optimistically (0 extra GETs!) and resolves 409 using error.details.current
     queue.push(makeResp(409, {
       error: "revision_conflict",
       message: "Save revision conflict",
@@ -123,7 +119,7 @@ test("Cloud Storage L1: saves list/get/ETag-304/put/CAS-update/delete and cache 
     }));
     queue.push(makeResp(200, {
       scope: "public", slot: "main", revision: 4, rawBytes: 15, encoding: "json", updatedAt: "2026-12-24T08:02:00.000Z",
-    }));
+    }, { ETag: 'W/"cloud-save-abc-v4"' }));
     const seenRevs: number[] = [];
     const updated = await client.updateCloudSave<{ coins: number }>("main", (cur, meta) => {
       seenRevs.push(meta.revision);
@@ -131,7 +127,19 @@ test("Cloud Storage L1: saves list/get/ETag-304/put/CAS-update/delete and cache 
     });
     assert.deepEqual(seenRevs, [2, 3]);
     assert.equal(updated.revision, 4);
-    assert.deepEqual(calls[7].body, { data: { coins: 250 }, userId: "player_1", expectedRevision: 3 });
+    assert.equal(updated.etag, 'W/"cloud-save-abc-v4"');
+    assert.equal(calls[5].method, "PUT");
+    assert.deepEqual(calls[5].body, { data: { coins: 200 }, userId: "player_1", expectedRevision: 2 });
+    assert.equal(calls[6].method, "PUT");
+    assert.deepEqual(calls[6].body, { data: { coins: 250 }, userId: "player_1", expectedRevision: 3 });
+
+    // PUT with ETag populates cache so immediate GET sends If-None-Match and hits 304!
+    queue.push(makeResp(304, null, { ETag: 'W/"cloud-save-abc-v4"' }));
+    const readAfterPut = await client.getCloudSave<{ coins: number }>("main");
+    assert.equal(readAfterPut.exists, true);
+    assert.equal(readAfterPut.notModified, true);
+    assert.deepEqual(readAfterPut.data, { coins: 250 });
+    assert.equal(calls[7].headers["If-None-Match"], 'W/"cloud-save-abc-v4"');
 
     // 6. deleteCloudSave sends DELETE with expectedRevision
     queue.push(makeResp(200, {

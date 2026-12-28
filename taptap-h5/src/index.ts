@@ -14,6 +14,9 @@ import type {
   UserAttributionResponse,
 } from "../../rest-api/src/types.ts";
 import { GameAlgoBrowserStorage, type GameAlgoBrowserStorageOptions } from "./browser-storage.ts";
+import { TapTapIdentityBackupStorage, TapTapNativeFileBackup } from "./tap-fs-backup.ts";
+import { sha256HexSync } from "../../rest-api/src/sha256.ts";
+import type { ManagedCloudSaveNativeBackupAdapter } from "../../rest-api/src/types.ts";
 import { GameAlgoMatchmakingClient } from "./multiplayer.ts";
 import { RewardVideoManager } from "../../rest-api/src/reward-video-manager.ts";
 import type { RewardVideoHost, RewardVideoOrientation } from "../../rest-api/src/reward-video-ad.ts";
@@ -142,10 +145,15 @@ export class GameAlgoWebClient extends GameAlgoRestClient {
     wake?: () => void;
   };
   private readonly rewardVideos: RewardVideoManager<GameAlgoRewardAdSpaceOptions>;
+  private readonly tapFsNamespace: string;
   readonly matchmaking: GameAlgoMatchmakingClient;
 
   constructor(options: GameAlgoWebClientOptions) {
-    const storage = options.storage ?? new GameAlgoBrowserStorage(options.browserStorage);
+    const tapFsNamespace = sha256HexSync(`${options.baseUrl}\0${options.gameKey}`).slice(0, 16);
+    const storage = options.storage ?? new TapTapIdentityBackupStorage(
+      new GameAlgoBrowserStorage(options.browserStorage),
+      { namespace: tapFsNamespace },
+    );
     const browserFetch = options.fetchImpl ?? globalThis.fetch?.bind(globalThis);
     if (!browserFetch) throw new Error("fetch is required");
     const fetchImpl: GameAlgoFetch = (input, init = {}) => {
@@ -188,6 +196,7 @@ export class GameAlgoWebClient extends GameAlgoRestClient {
     });
 
     this.webLogger = typeof options.logger === "function" ? options.logger : undefined;
+    this.tapFsNamespace = tapFsNamespace;
     this.rewardVideos = new RewardVideoManager<GameAlgoRewardAdSpaceOptions>({
       host: () => (globalThis as { tap?: RewardVideoHost<GameAlgoRewardAdSpaceOptions> }).tap,
       allowOmittedAdUnitId: true,
@@ -275,7 +284,10 @@ export class GameAlgoWebClient extends GameAlgoRestClient {
       this.endSessionAndFlush("taptap_hide");
     };
     this.onLoad = () => { this.attachTapLifecycle(); };
-    this.onOnline = () => this.flushInBackground();
+    this.onOnline = () => {
+      this.flushInBackground();
+      void this.flushManagedCloudSaves("online");
+    };
     if (options.autoLifecycle !== false) this.attachLifecycle();
     if (options.autoUrlAttribution) {
       const attributionOptions = options.autoUrlAttribution === true ? {} : options.autoUrlAttribution;
@@ -524,6 +536,14 @@ export class GameAlgoWebClient extends GameAlgoRestClient {
   async flush(): Promise<void> {
     await this.tracker.flushUrgent();
     await this.tracker.flush();
+    await this.flushManagedCloudSaves("manual_flush");
+  }
+
+  protected override defaultManagedCloudSaveNativeBackup(slot: string): ManagedCloudSaveNativeBackupAdapter | undefined {
+    return new TapTapNativeFileBackup({
+      namespace: this.tapFsNamespace,
+      slot,
+    });
   }
 
   /** @deprecated Hides now report a session-end snapshot during ads as well.
@@ -542,6 +562,7 @@ export class GameAlgoWebClient extends GameAlgoRestClient {
   }
 
   close(): void {
+    void this.flushManagedCloudSaves("close");
     this.closed = true;
     if (this.configRecovery?.timer) clearTimeout(this.configRecovery.timer);
     this.configRecovery?.wake?.();
@@ -631,6 +652,7 @@ export class GameAlgoWebClient extends GameAlgoRestClient {
       if (this.tracker.trackSessionEndSnapshot({ reason })) this.endedSessionId = session;
     }
     this.flushInBackground();
+    void this.flushManagedCloudSaves(reason);
   }
 
   private resumeSession(): void {
@@ -875,6 +897,22 @@ export type {
   CloudSaveUpdater,
   CloudSaveUpdaterMeta,
   CloudSaveWriteResult,
+  ManagedCloudSave,
+  ManagedCloudSaveCloudStatus,
+  ManagedCloudSaveConflict,
+  ManagedCloudSaveDiagnostics,
+  ManagedCloudSaveFlushResult,
+  ManagedCloudSaveLoadResult,
+  ManagedCloudSaveMergeContext,
+  ManagedCloudSaveMergeDecision,
+  ManagedCloudSaveNativeBackupAdapter,
+  ManagedCloudSaveOptions,
+  ManagedCloudSavePayloadFieldSize,
+  ManagedCloudSavePayloadWarning,
+  ManagedCloudSaveSetResult,
+  ManagedCloudSaveSource,
+  ManagedCloudSaveSourceMeta,
+  ManagedCloudSaveSyncState,
   CloudShareCreateOptions,
   CloudShareCreateResult,
   CloudShareGetOptions,

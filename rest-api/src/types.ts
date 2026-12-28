@@ -567,6 +567,7 @@ export type CloudSaveWriteResult = {
   rawBytes: number;
   encoding: CloudPayloadEncoding;
   updatedAt: string;
+  etag?: string;
 };
 
 export type CloudSaveConflictCurrent<T = JsonValue> = {
@@ -591,7 +592,185 @@ export type CloudSaveUpdater<T = JsonValue> = (
 export type CloudSaveUpdateOptions = CloudUserRequestOptions & {
   /** Max CAS conflict retries after initial attempt (default 3, max 10). */
   maxRetries?: number;
+  /** Skip cached revision/data and force an upfront GET before PUT. */
+  bypassCache?: boolean;
 };
+
+export type ManagedCloudSaveSource = "cloud" | "native_fs" | "local" | "empty" | "conflict";
+
+export type ManagedCloudSaveCloudStatus =
+  | "synced"
+  | "not_found"
+  | "not_modified"
+  | "offline"
+  | "error"
+  | "conflict";
+
+export type ManagedCloudSaveSyncState =
+  | "idle"
+  | "loading"
+  | "synced"
+  | "dirty"
+  | "syncing"
+  | "offline"
+  | "blocked"
+  | "conflict";
+
+export type ManagedCloudSaveSourceMeta = {
+  revision: number;
+  seq?: number;
+  savedAt?: number;
+  updatedAt?: string | null;
+  deviceId?: string;
+  schemaVersion?: number;
+};
+
+export type ManagedCloudSaveConflict<T = JsonValue> = {
+  slot: string;
+  local: T;
+  remote: T;
+  localMeta: ManagedCloudSaveSourceMeta;
+  remoteMeta: ManagedCloudSaveSourceMeta;
+};
+
+export type ManagedCloudSaveMergeContext<T = JsonValue> = {
+  slot: string;
+  local: T;
+  remote: T;
+  localMeta: ManagedCloudSaveSourceMeta;
+  remoteMeta: ManagedCloudSaveSourceMeta;
+};
+
+export type ManagedCloudSaveMergeDecision<T = JsonValue> =
+  | { action: "use_local" }
+  | { action: "use_remote" }
+  | { action: "use_merged"; data: T }
+  | { action: "conflict" };
+
+export type ManagedCloudSavePayloadFieldSize = {
+  field: string;
+  bytes: number;
+  percent: number;
+};
+
+export type ManagedCloudSavePayloadWarning = {
+  slot: string;
+  payloadBytes: number;
+  thresholdBytes: number;
+  largestFields: ManagedCloudSavePayloadFieldSize[];
+  message: string;
+};
+
+export type ManagedCloudSaveNativeBackupAdapter = {
+  /** Human-readable name (e.g. "taptap_fs_ab"). */
+  readonly name: string;
+  /** Returns whether the native backup layer is currently available in this runtime. */
+  isAvailable(): boolean;
+  /** Read all surviving raw JSON envelopes (e.g. A/B slots); corrupt/missing entries may be omitted. */
+  readAll(): Promise<string[]>;
+  /** Write a raw JSON envelope (e.g. rotating A/B file) and verify integrity. */
+  write(rawEnvelope: string): Promise<{ ok: boolean; error?: string }>;
+  /** Optional synchronous write used on pagehide / host hide when supported. */
+  writeSync?(rawEnvelope: string): { ok: boolean; error?: string };
+};
+
+export type ManagedCloudSaveOptions<T = JsonValue> = CloudUserRequestOptions & {
+  /** Factory returning an initial save when confirmed empty. */
+  defaultData: () => T;
+  /** Application save schema version stored in local/native envelopes (default 1). */
+  schemaVersion?: number;
+  /** Optional migration handler invoked when loaded envelope schemaVersion < schemaVersion. */
+  migrate?: (data: unknown, fromVersion: number) => T;
+  /** Optional projection removing local-only bulky fields before hashing and uploading to cloud. */
+  pickCloudData?: (data: T) => T;
+  /** Optional conflict resolver invoked when local unsynced edits diverge from remote revision. */
+  merge?: (context: ManagedCloudSaveMergeContext<T>) => ManagedCloudSaveMergeDecision<T> | Promise<ManagedCloudSaveMergeDecision<T>>;
+  /** Minimum interval between automatic cloud syncs in ms (default 60_000, floor 10_000). */
+  minSyncIntervalMs?: number;
+  /** Minimum interval between throttled native FS backups in ms (default 10_000). */
+  nativeBackupIntervalMs?: number;
+  /** Warn when cloud payload exceeds this byte threshold (default 32_768; 0 disables). */
+  payloadWarnBytes?: number;
+  /** Max CAS 409 conflict retries during flush (default 3, max 10). */
+  maxRetries?: number;
+  /** Custom storage key override for local persistence. */
+  localStorageKey?: string;
+  /** Custom native backup adapter, or `false` to disable automatic native FS backup. */
+  nativeBackup?: ManagedCloudSaveNativeBackupAdapter | false;
+  /** Optional callbacks for UI status, conflict prompts, or payload warnings. */
+  onConflict?: (conflict: ManagedCloudSaveConflict<T>) => void;
+  onSyncStateChange?: (state: ManagedCloudSaveSyncState) => void;
+  onPayloadWarning?: (warning: ManagedCloudSavePayloadWarning) => void;
+};
+
+export type ManagedCloudSaveLoadResult<T = JsonValue> = {
+  slot: string;
+  data: T;
+  source: ManagedCloudSaveSource;
+  cloudStatus: ManagedCloudSaveCloudStatus;
+  revision: number;
+  seq: number;
+  canAutoSyncCloud: boolean;
+  cloudWriteBlockedReason?: string;
+  conflict?: ManagedCloudSaveConflict<T>;
+  cloudError?: string;
+};
+
+export type ManagedCloudSaveSetResult = {
+  ok: boolean;
+  seq: number;
+  localWriteOk: boolean;
+  localError?: string;
+  payloadBytes: number;
+  cloudScheduled: boolean;
+  skippedUnchanged: boolean;
+};
+
+export type ManagedCloudSaveFlushResult<T = JsonValue> = {
+  ok: boolean;
+  skipped?: boolean;
+  reason?: string;
+  revision: number;
+  etag?: string;
+  conflict?: ManagedCloudSaveConflict<T>;
+  error?: string;
+};
+
+export type ManagedCloudSaveDiagnostics = {
+  slot: string;
+  schemaVersion: number;
+  seq: number;
+  deviceId: string;
+  syncState: ManagedCloudSaveSyncState;
+  canAutoSyncCloud: boolean;
+  cloudWriteBlockedReason: string | null;
+  lastSyncedRevision: number;
+  hasEtag: boolean;
+  payloadBytes: number;
+  largestFields: ManagedCloudSavePayloadFieldSize[];
+  lastLocalSaveAt: number | null;
+  lastLocalError: string | null;
+  nativeFsAvailable: boolean;
+  lastNativeFsSaveAt: number | null;
+  lastNativeFsError: string | null;
+  lastCloudSyncAt: number | null;
+  lastCloudError: string | null;
+  cloudFlushCount: number;
+  cloudSkippedUnchangedCount: number;
+  cloud304Hits: number;
+  hasPendingConflict: boolean;
+};
+
+export interface ManagedCloudSave<T = JsonValue> {
+  readonly slot: string;
+  load(): Promise<ManagedCloudSaveLoadResult<T>>;
+  get(): T | null;
+  set(data: T, options?: { immediate?: boolean }): ManagedCloudSaveSetResult;
+  flush(options?: { force?: boolean; reason?: string }): Promise<ManagedCloudSaveFlushResult<T>>;
+  resolveConflict(choice: "local" | "remote" | { data: T }): Promise<ManagedCloudSaveFlushResult<T>>;
+  getDiagnostics(): ManagedCloudSaveDiagnostics;
+  dispose(): void;
+}
 
 export type CloudSaveDeleteOptions = CloudUserRequestOptions & {
   scope?: CloudSaveScope;
