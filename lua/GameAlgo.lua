@@ -5570,8 +5570,36 @@ function adFunnel_.cloud.cacheDelete(cacheKey)
     end
 end
 
-function adFunnel_.cloud.saveCacheKey(isDebug, userId, scope, slot)
-    return "save\0" .. (isDebug and "test" or "prod") .. "\0" .. tostring(userId or "") .. "\0" .. tostring(scope or "public") .. "\0" .. tostring(slot or "")
+function adFunnel_.cloud.saveCacheKey(isDebug, userId, scope, slot, accountUserId)
+    local owner = (type(accountUserId) == "string" and accountUserId ~= "") and ("acct:" .. accountUserId) or tostring(userId or "")
+    return "save\0" .. (isDebug and "test" or "prod") .. "\0" .. owner .. "\0" .. tostring(scope or "public") .. "\0" .. tostring(slot or "")
+end
+
+function adFunnel_.cloud.resolveAccountUserId(options)
+    if type(options) == "table" and options.accountUserId ~= nil then
+        local explicit = adFunnel_.trimText(options.accountUserId)
+        return explicit ~= "" and explicit or nil
+    end
+    if type(options) == "table" and options.userId ~= nil and adFunnel_.trimText(options.userId) ~= "" then
+        return nil
+    end
+    local resolved = adFunnel_.trimText(state_.accountUserId)
+    return resolved ~= "" and resolved or nil
+end
+
+function adFunnel_.cloud.buildIdentityHeaders(userId, accountUserId, extra)
+    local headers = { ["X-GameAlgo-User-Id"] = userId }
+    if accountUserId ~= nil and accountUserId ~= "" then
+        headers["X-GameAlgo-Account-User-Id"] = accountUserId
+    end
+    if type(extra) == "table" then
+        for k, v in pairs(extra) do
+            if v ~= nil and tostring(v) ~= "" then
+                headers[k] = tostring(v)
+            end
+        end
+    end
+    return headers
 end
 
 function adFunnel_.cloud.isNonNegInt(value)
@@ -5669,13 +5697,14 @@ function GameAlgo.ListCloudSaves(options, callback)
         safeCallback(callback, "userId is required", nil, nil)
         return false
     end
+    local accountUserId = adFunnel_.cloud.resolveAccountUserId(options)
     local isDebug = options.isDebug
     if isDebug == nil then isDebug = state_.isDebug == true end
     local query = adFunnel_.leaderboard.buildQuery({
         { "scope", options.scope },
         { "isDebug", isDebug and "true" or nil },
     })
-    return adFunnel_.cloud.dispatchHttp("GET", "/v1/cloud/saves" .. query, nil, { ["X-GameAlgo-User-Id"] = userId }, options, callback)
+    return adFunnel_.cloud.dispatchHttp("GET", "/v1/cloud/saves" .. query, nil, adFunnel_.cloud.buildIdentityHeaders(userId, accountUserId), options, callback)
 end
 
 --- Reads a cloud save slot with automatic in-memory ETag / 304 caching.
@@ -5702,13 +5731,14 @@ function GameAlgo.GetCloudSave(slot, options, callback)
         safeCallback(callback, "userId is required", nil, nil)
         return false
     end
+    local accountUserId = adFunnel_.cloud.resolveAccountUserId(options)
     local scope = type(options.scope) == "string" and adFunnel_.trimText(options.scope) or "public"
     if scope == "" then scope = "public" end
     local isDebug = options.isDebug
     if isDebug == nil then isDebug = state_.isDebug == true end
-    local cacheKey = adFunnel_.cloud.saveCacheKey(isDebug, userId, scope, cleanSlot)
+    local cacheKey = adFunnel_.cloud.saveCacheKey(isDebug, userId, scope, cleanSlot, accountUserId)
     local cached = options.bypassCache ~= true and adFunnel_.cloud.cacheGet(cacheKey) or nil
-    local headers = { ["X-GameAlgo-User-Id"] = userId }
+    local headers = adFunnel_.cloud.buildIdentityHeaders(userId, accountUserId)
     if cached and cached.etag then headers["If-None-Match"] = cached.etag end
     local query = adFunnel_.leaderboard.buildQuery({
         { "scope", options.scope },
@@ -5771,6 +5801,7 @@ function GameAlgo.PutCloudSave(slot, data, options, callback)
         safeCallback(callback, "userId is required", nil, nil)
         return false
     end
+    local accountUserId = adFunnel_.cloud.resolveAccountUserId(options)
     local scope = type(options.scope) == "string" and adFunnel_.trimText(options.scope) or "public"
     if scope == "" then scope = "public" end
     local isDebug = options.isDebug
@@ -5779,8 +5810,8 @@ function GameAlgo.PutCloudSave(slot, data, options, callback)
     if options.scope ~= nil then body.scope = options.scope end
     if options.expectedRevision ~= nil then body.expectedRevision = options.expectedRevision end
     if isDebug then body.isDebug = true end
-    local cacheKey = adFunnel_.cloud.saveCacheKey(isDebug, userId, scope, cleanSlot)
-    return adFunnel_.cloud.dispatchHttp("PUT", "/v1/cloud/saves/" .. urlEncode(cleanSlot), body, { ["X-GameAlgo-User-Id"] = userId }, options, callback, function(status)
+    local cacheKey = adFunnel_.cloud.saveCacheKey(isDebug, userId, scope, cleanSlot, accountUserId)
+    return adFunnel_.cloud.dispatchHttp("PUT", "/v1/cloud/saves/" .. urlEncode(cleanSlot), body, adFunnel_.cloud.buildIdentityHeaders(userId, accountUserId), options, callback, function(status)
         if status >= 200 and status < 300 then
             adFunnel_.cloud.cacheDelete(cacheKey)
         end
@@ -5816,6 +5847,7 @@ function GameAlgo.DeleteCloudSave(slot, options, callback)
         safeCallback(callback, "userId is required", nil, nil)
         return false
     end
+    local accountUserId = adFunnel_.cloud.resolveAccountUserId(options)
     local scope = type(options.scope) == "string" and adFunnel_.trimText(options.scope) or "public"
     if scope == "" then scope = "public" end
     local isDebug = options.isDebug
@@ -5825,8 +5857,8 @@ function GameAlgo.DeleteCloudSave(slot, options, callback)
         { "expectedRevision", options.expectedRevision },
         { "isDebug", isDebug and "true" or nil },
     })
-    local cacheKey = adFunnel_.cloud.saveCacheKey(isDebug, userId, scope, cleanSlot)
-    return adFunnel_.cloud.dispatchHttp("DELETE", "/v1/cloud/saves/" .. urlEncode(cleanSlot) .. query, nil, { ["X-GameAlgo-User-Id"] = userId }, options, callback, function(status)
+    local cacheKey = adFunnel_.cloud.saveCacheKey(isDebug, userId, scope, cleanSlot, accountUserId)
+    return adFunnel_.cloud.dispatchHttp("DELETE", "/v1/cloud/saves/" .. urlEncode(cleanSlot) .. query, nil, adFunnel_.cloud.buildIdentityHeaders(userId, accountUserId), options, callback, function(status)
         if status >= 200 and status < 300 then
             adFunnel_.cloud.cacheDelete(cacheKey)
         end
@@ -5990,13 +6022,14 @@ function GameAlgo.CreateCloudShare(data, options, callback)
         safeCallback(callback, "userId is required", nil, nil)
         return false
     end
+    local accountUserId = adFunnel_.cloud.resolveAccountUserId(options)
     local isDebug = options.isDebug
     if isDebug == nil then isDebug = state_.isDebug == true end
     local body = { data = data, userId = userId }
     if options.category ~= nil then body.category = tostring(options.category) end
     if options.ttlSeconds ~= nil then body.ttlSeconds = options.ttlSeconds end
     if isDebug then body.isDebug = true end
-    return adFunnel_.cloud.dispatchHttp("POST", "/v1/cloud/shares", body, { ["X-GameAlgo-User-Id"] = userId }, options, callback)
+    return adFunnel_.cloud.dispatchHttp("POST", "/v1/cloud/shares", body, adFunnel_.cloud.buildIdentityHeaders(userId, accountUserId), options, callback)
 end
 
 --- Publicly reads a short-code share by code (no userId required, ETag / 304 cached).
@@ -6078,6 +6111,7 @@ function GameAlgo.InvokeCloudAction(actionName, input, options, callback)
         safeCallback(callback, "userId is required", nil, nil)
         return false
     end
+    local accountUserId = adFunnel_.cloud.resolveAccountUserId(options)
     local isDebug = options.isDebug
     if isDebug == nil then isDebug = state_.isDebug == true end
     local requestId = type(options.requestId) == "string" and adFunnel_.trimText(options.requestId) or ""
@@ -6085,7 +6119,7 @@ function GameAlgo.InvokeCloudAction(actionName, input, options, callback)
     if input ~= nil then body.input = input end
     if requestId ~= "" then body.requestId = requestId end
     if isDebug then body.isDebug = true end
-    local headers = { ["X-GameAlgo-User-Id"] = userId }
+    local headers = adFunnel_.cloud.buildIdentityHeaders(userId, accountUserId)
     if requestId ~= "" then headers["X-GameAlgo-Idempotency-Key"] = requestId end
     return adFunnel_.cloud.dispatchHttp("POST", "/v1/cloud/actions/" .. urlEncode(cleanAction), body, headers, options, callback)
 end

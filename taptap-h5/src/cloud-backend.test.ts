@@ -202,3 +202,158 @@ test("L3 Server-Authoritative Room: defineJsonRoomProtocol, SERVER_HOST_SEAT, 4K
     room.disconnect();
   }
 });
+
+test("TapTap H5 cloud saves silently exchange tap.login() token, cache it, and refresh on 401 cloud_token_invalid", async () => {
+  const prevTap = (globalThis as { tap?: unknown }).tap;
+  let loginCalls = 0;
+  let authCalls = 0;
+  let saveGets = 0;
+  const seenSaveHeaders: Array<Record<string, string>> = [];
+  const storeMap = new Map<string, string>();
+
+  (globalThis as { tap?: unknown }).tap = {
+    getAccountInfoSync: () => ({ miniProgram: { appId: "tapmcrzvxeomuoithh" } }),
+    login: ({ success }: { success?: (res: { code: string }) => void }) => {
+      loginCalls += 1;
+      success?.({ code: `tap_code_${loginCalls}` });
+    },
+  };
+
+  const client = new GamePropelTapTapH5Client({
+    baseUrl: "https://gamegrowth.dirichlet.cn",
+    gameKey: "ga_live_h5_tap_auth",
+    experimentIntegrationVersion: 1,
+    autoLifecycle: false,
+    autoSessionLifecycle: false,
+    autoSessionHeartbeat: false,
+    autoUrlAttribution: false,
+    storage: {
+      getItem: (k) => storeMap.get(k) ?? null,
+      setItem: (k, v) => { storeMap.set(k, v); },
+      removeItem: (k) => { storeMap.delete(k); },
+    },
+    fetchImpl: async (url: string, init?: GameAlgoHttpRequest) => {
+      if (url.includes("/v1/config")) {
+        return makeResp(200, { configVersion: "cfg-1", contextId: "ctx-1", experiments: [], configFiles: [] });
+      }
+      if (url.includes("/v1/cloud/auth/taptap")) {
+        authCalls += 1;
+        const body = JSON.parse(init?.body ?? "{}") as { code: string; miniappId: string };
+        assert.equal(body.miniappId, "tapmcrzvxeomuoithh");
+        return makeResp(200, {
+          configured: true,
+          openid: "tap_openid_1",
+          ownerId: "tap_h5:tap_openid_1",
+          cloudToken: `gct1.token_${authCalls}.sig`,
+          expiresAt: new Date(Date.now() + 24 * 3600_000).toISOString(),
+        });
+      }
+      if (url.includes("/v1/cloud/saves/main")) {
+        saveGets += 1;
+        const headers = init?.headers ?? {};
+        seenSaveHeaders.push({ ...headers });
+        if (saveGets === 3 && headers["X-GameAlgo-Cloud-Token"] === "gct1.token_1.sig") {
+          return makeResp(401, { error: "cloud_token_invalid", message: "Cloud session token is invalid or expired" });
+        }
+        return makeResp(200, {
+          scope: "public",
+          slot: "main",
+          exists: true,
+          data: { level: 7 },
+          revision: 1,
+          rawBytes: 12,
+          encoding: "json",
+          deletedAt: null,
+          updatedAt: "2026-12-28T10:00:00.000Z",
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    },
+  });
+
+  try {
+    // 1. Concurrent reads coalesce into 1 tap.login() + 1 /v1/cloud/auth/taptap call
+    const [r1, r2] = await Promise.all([
+      client.getCloudSave("main", { bypassCache: true }),
+      client.getCloudSave("main", { bypassCache: true }),
+    ]);
+    assert.equal(r1.exists, true);
+    assert.equal(r2.exists, true);
+    assert.equal(loginCalls, 1);
+    assert.equal(authCalls, 1);
+    assert.equal(seenSaveHeaders[0]["X-GameAlgo-Cloud-Token"], "gct1.token_1.sig");
+    assert.equal(seenSaveHeaders[1]["X-GameAlgo-Cloud-Token"], "gct1.token_1.sig");
+    assert.ok(seenSaveHeaders[0]["X-GameAlgo-User-Id"]);
+
+    // 2. Subsequent 401 cloud_token_invalid automatically invalidates, re-logs in, and retries with token_2
+    const rRefresh = await client.getCloudSave("main", { bypassCache: true });
+    assert.equal(rRefresh.exists, true);
+    assert.equal(loginCalls, 2);
+    assert.equal(authCalls, 2);
+    assert.equal(seenSaveHeaders[seenSaveHeaders.length - 1]["X-GameAlgo-Cloud-Token"], "gct1.token_2.sig");
+
+    // 3. Explicit options.userId bypasses cloud token
+    const r3 = await client.getCloudSave("main", { userId: "explicit_custom_user", bypassCache: true });
+    assert.equal(r3.exists, true);
+    assert.equal(seenSaveHeaders[seenSaveHeaders.length - 1]["X-GameAlgo-Cloud-Token"], undefined);
+    assert.equal(seenSaveHeaders[seenSaveHeaders.length - 1]["X-GameAlgo-User-Id"], "explicit_custom_user");
+  } finally {
+    await client.close();
+    if (prevTap === undefined) delete (globalThis as { tap?: unknown }).tap;
+    else (globalThis as { tap?: unknown }).tap = prevTap;
+  }
+});
+
+test("TapTap H5 cloud saves fall back gracefully to anonymous userId when server returns configured:false", async () => {
+  const prevTap = (globalThis as { tap?: unknown }).tap;
+  let loginCalls = 0;
+  let authCalls = 0;
+  const seenSaveHeaders: Array<Record<string, string>> = [];
+
+  (globalThis as { tap?: unknown }).tap = {
+    getAccountInfoSync: () => ({ miniProgram: { appId: "tapmcunconfigured1" } }),
+    login: ({ success }: { success?: (res: { code: string }) => void }) => {
+      loginCalls += 1;
+      success?.({ code: "code_unconfigured" });
+    },
+  };
+
+  const client = new GamePropelTapTapH5Client({
+    baseUrl: "https://gamegrowth.dirichlet.cn",
+    gameKey: "ga_live_h5_unconfigured",
+    experimentIntegrationVersion: 1,
+    autoLifecycle: false,
+    autoSessionLifecycle: false,
+    autoSessionHeartbeat: false,
+    autoUrlAttribution: false,
+    storage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    fetchImpl: async (url: string, init?: GameAlgoHttpRequest) => {
+      if (url.includes("/v1/config")) {
+        return makeResp(200, { configVersion: "cfg-1", contextId: "ctx-1", experiments: [], configFiles: [] });
+      }
+      if (url.includes("/v1/cloud/auth/taptap")) {
+        authCalls += 1;
+        return makeResp(200, { configured: false });
+      }
+      if (url.includes("/v1/cloud/saves")) {
+        seenSaveHeaders.push({ ...(init?.headers ?? {}) });
+        return makeResp(200, { env: "prod", userId: "anon", saves: [] });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    },
+  });
+
+  try {
+    await client.listCloudSaves();
+    await client.listCloudSaves();
+    assert.equal(loginCalls, 1);
+    assert.equal(authCalls, 1);
+    assert.equal(seenSaveHeaders.length, 2);
+    assert.equal(seenSaveHeaders[0]["X-GameAlgo-Cloud-Token"], undefined);
+    assert.ok(seenSaveHeaders[0]["X-GameAlgo-User-Id"]);
+  } finally {
+    await client.close();
+    if (prevTap === undefined) delete (globalThis as { tap?: unknown }).tap;
+    else (globalThis as { tap?: unknown }).tap = prevTap;
+  }
+});

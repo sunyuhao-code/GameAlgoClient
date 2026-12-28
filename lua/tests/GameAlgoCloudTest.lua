@@ -316,4 +316,54 @@ local badErr = nil
 assertEq(GameAlgo.MgetCloudKv("boss", {}, function(err) badErr = err end), false, "MgetCloudKv empty keys returns false")
 assert(type(badErr) == "string" and badErr:find("at least one key", 1, true), "MgetCloudKv empty error")
 
+-- 9. TapTap Maker accountUserId automatically attaches X-GameAlgo-Account-User-Id alongside legacy X-GameAlgo-User-Id
+GameAlgo.Init({
+    baseUrl = "https://game-algo-sdk.dictapis.cn",
+    cloudBaseUrl = "https://gamegrowth.dirichlet.cn",
+    gameKey = "ga_live_lua_cloud_test",
+    userId = "maker_local_anon_1",
+    accountUserId = "987654321",
+    sessionId = "sess-cloud-2",
+    experimentIntegrationVersion = 1,
+    transport = transport,
+    clock = function() return now end,
+})
+
+nextResponse = {
+    err = nil,
+    response = {
+        status = 200,
+        body = cjson.encode({ env = "prod", userId = "tap_maker:987654321", saves = {} }),
+        headers = {},
+    },
+}
+assert(GameAlgo.ListCloudSaves(function() end))
+assertEq(lastRequest().headers["X-GameAlgo-User-Id"], "maker_local_anon_1", "ListCloudSaves retains legacy userId")
+assertEq(lastRequest().headers["X-GameAlgo-Account-User-Id"], "987654321", "ListCloudSaves sends accountUserId")
+
+nextResponse = {
+    err = nil,
+    response = {
+        status = 200,
+        body = cjson.encode({ scope = "public", slot = "main", revision = 1, rawBytes = 10, encoding = "json", updatedAt = "2026-12-28T00:00:00Z" }),
+        headers = {},
+    },
+}
+assert(GameAlgo.PutCloudSave("main", { lv = 9 }, function() end))
+assertEq(lastRequest().headers["X-GameAlgo-User-Id"], "maker_local_anon_1", "PutCloudSave retains legacy userId")
+assertEq(lastRequest().headers["X-GameAlgo-Account-User-Id"], "987654321", "PutCloudSave sends accountUserId")
+
+-- Explicit userId override without accountUserId omits X-GameAlgo-Account-User-Id
+nextResponse = {
+    err = nil,
+    response = {
+        status = 200,
+        body = cjson.encode({ scope = "public", slot = "main", exists = false, data = cjson.null, revision = 0 }),
+        headers = {},
+    },
+}
+assert(GameAlgo.GetCloudSave("main", { userId = "explicit_override" }, function() end))
+assertEq(lastRequest().headers["X-GameAlgo-User-Id"], "explicit_override", "GetCloudSave explicit userId")
+assertEq(lastRequest().headers["X-GameAlgo-Account-User-Id"], nil, "GetCloudSave explicit userId omits default accountUserId")
+
 print("GameAlgoCloudTest PASSED")
