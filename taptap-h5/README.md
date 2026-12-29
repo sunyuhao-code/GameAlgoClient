@@ -666,11 +666,13 @@ The SDK handles `hostEpoch`, reconnect and migration handshakes. Multiplayer
 does not emit analytics events automatically.
 
 Use the default `latest` input delivery for transient controls where only the
-newest aggregate matters. For low-latency action/party games, set
-`leadingEdge: true` and `intervalMs` down to `16` ms (e.g. `25` ms) so the
-first idle input flushes synchronously on `push()` while burst inputs stay
-trailing-edge throttled. Turn-based actions that must survive a pause or a
-short disconnect can opt into acknowledged, at-least-once delivery:
+newest aggregate matters. `delivery: "latest"` automatically deduplicates identical
+consecutive aggregated payloads (`dedupe: true` by default) so idle movement/state
+loops do not waste worker CPU or block L3 hibernation. For low-latency action/party
+games, set `leadingEdge: true` and `intervalMs` down to `16` ms (e.g. `25` ms) so
+the first idle input flushes synchronously on `push()` while burst inputs stay
+trailing-edge throttled. Turn-based actions that must survive a pause or a short
+disconnect can opt into acknowledged, at-least-once delivery (`dedupe: false` by default):
 
 ```ts
 // Real-time action/party movement (leading-edge immediate flush, 40 Hz cap)
@@ -826,4 +828,9 @@ const room = await connectRoom(matchedRoom.relayUrl, matchedRoom.ticket, protoco
 room.onState(({ sharedState, seatState }) => { /* public table + private hand */ });
 room.onEvent(({ type, payload }) => { /* broadcast or targeted server event */ });
 room.sendInput({ action: "play", cards: ["AS", "AH"] }, { reliable: true });
+
+// Ephemeral open-world / lobby presence (pure Relay memory, 0 worker CPU, does not block 30s L3 hibernation)
+// Built-in canonical dirty-check + 10Hz leading/trailing throttle (safe to call from your frame loop)
+room.setPresence({ x: 120, y: 80, zone: "town", act: "walk" });
+room.onPresence(({ seat, presence, all }) => { /* render nearby peers; presence === null on leave/clear */ });
 ```

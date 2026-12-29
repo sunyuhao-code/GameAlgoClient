@@ -14,6 +14,7 @@ import {
   KEYTABLE_STATE_FLAG,
   MultiplayerMessageType,
   NO_TARGET_SEAT,
+  PRESENCE_CLEAR_FLAG,
   RELIABLE_INPUT_FLAG,
   SERVER_HOST_SEAT,
 } from "./multiplayer-wire.ts";
@@ -900,7 +901,7 @@ test("L3 room negotiates kt1/delta1 features, decodes key-table full/delta share
 
   const joinMsg = JSON.parse(socket.sent[0] as string) as { type: string; features?: string[] };
   assert.equal(joinMsg.type, "join");
-  assert.deepEqual(joinMsg.features, ["kt1", "delta1"]);
+  assert.deepEqual(joinMsg.features, ["kt1", "delta1", "presence1"]);
 
   const states: Array<{ sharedState?: Record<string, unknown>; stateRevision: number }> = [];
   room.onState((st) => states.push(st));
@@ -977,6 +978,138 @@ test("L3 room negotiates kt1/delta1 features, decodes key-table full/delta share
   assert.deepEqual(Object.keys(protoDecoded), ["__proto__", "a"]);
   assert.equal("polluted" in protoDecoded, false);
   assert.deepEqual(Object.getOwnPropertyDescriptor(protoDecoded, "__proto__")?.value, { polluted: 1 });
+});
+
+test("room.setPresence deduplicates unchanged payloads, throttles leading+trailing, receives peer presence, and clears on leave", async (context) => {
+  const { room, socket } = await connectedRoom({
+    seat: 0,
+    hostSeat: 0,
+    roster: [
+      { seat: 0, connected: true, canHost: true },
+      { seat: 1, connected: true, canHost: false },
+    ],
+  });
+  context.after(() => room.disconnect({ reconnect: false, skipLeaveMessage: true }));
+  const joinPayload = JSON.parse(String(socket.sent[0])) as { type: string; features?: string[] };
+  assert.equal(joinPayload.type, "join");
+  assert.ok(joinPayload.features?.includes("presence1"), "join handshake must advertise presence1 capability");
+  socket.sent.length = 0;
+
+  // 1. Leading edge sends immediately; identical payload (even with different key order) sends 0 extra frames
+  room.setPresence({ x: 10, y: 20, act: "idle" }, { intervalMs: 60 });
+  room.setPresence({ act: "idle", y: 20, x: 10 }, { intervalMs: 60 });
+  room.setPresence({ x: 10, y: 20, act: "idle" }, { intervalMs: 60 });
+  let frames = binaryFrames(socket, MultiplayerMessageType.presence);
+  assert.equal(frames.length, 1);
+  assert.deepEqual(JSON.parse(new TextDecoder().decode(frames[0].payload)), { act: "idle", x: 10, y: 20 });
+  assert.deepEqual(room.presence.get(0), { x: 10, y: 20, act: "idle" });
+
+  // 2. Rapid changes inside throttle window coalesce into one trailing frame
+  room.setPresence({ x: 11, y: 20, act: "walk" }, { intervalMs: 60 });
+  room.setPresence({ x: 15, y: 22, act: "walk" }, { intervalMs: 60 });
+  assert.equal(binaryFrames(socket, MultiplayerMessageType.presence).length, 1);
+  await waitFor(() => binaryFrames(socket, MultiplayerMessageType.presence).length === 2, 500);
+  frames = binaryFrames(socket, MultiplayerMessageType.presence);
+  assert.deepEqual(JSON.parse(new TextDecoder().decode(frames[1].payload)), { act: "walk", x: 15, y: 22 });
+
+  // 3. Returning to already-sent state inside throttle window cancels pending flush
+  room.setPresence({ x: 16, y: 22, act: "walk" }, { intervalMs: 60 });
+  room.setPresence({ x: 15, y: 22, act: "walk" }, { intervalMs: 60 });
+  await new Promise((r) => setTimeout(r, 90));
+  assert.equal(binaryFrames(socket, MultiplayerMessageType.presence).length, 2);
+
+  // 4. clearPresence sends PRESENCE_CLEAR_FLAG immediately
+  room.clearPresence();
+  frames = binaryFrames(socket, MultiplayerMessageType.presence);
+  assert.equal(frames.length, 3);
+  assert.equal(frames[2].flags & PRESENCE_CLEAR_FLAG, PRESENCE_CLEAR_FLAG);
+  assert.equal(frames[2].payload.byteLength, 0);
+  assert.equal(room.presence.has(0), false);
+
+  // 5. Receiving remote peer presence & clear / peer leave
+  const events: Array<{ seat: number; presence: Record<string, unknown> | null }> = [];
+  room.onPresence(({ seat, presence }) => events.push({ seat, presence }));
+  const peerFrame = encodeMultiplayerFrame({
+    type: MultiplayerMessageType.presence,
+    flags: 0,
+    targetSeat: 1,
+    hostEpoch: 1,
+    sequence: 1,
+    stateRevision: 0,
+    payload: new TextEncoder().encode(JSON.stringify({ x: 50, y: 80, zone: "forest" })),
+  });
+  socket.receive(peerFrame.buffer.slice(peerFrame.byteOffset, peerFrame.byteOffset + peerFrame.byteLength));
+  await settle();
+  assert.deepEqual(room.presence.get(1), { x: 50, y: 80, zone: "forest" });
+  assert.equal(events.length, 1);
+  assert.equal(events[0].seat, 1);
+
+  // Peer explicit leave clears its presence
+  socket.receive(JSON.stringify({ type: "peer_disconnected", seat: 1, reason: "left" }));
+  await settle();
+  assert.equal(room.presence.has(1), false);
+  assert.equal(events.length, 2);
+  assert.equal(events[1].presence, null);
+});
+
+test("InputQueue latest defaults to dedupe=true while reliable defaults to dedupe=false; sendInput supports opt-in dedupe", async (context) => {
+  const { room, socket } = await connectedRoom({ seat: 1, hostSeat: 0 });
+  context.after(() => room.disconnect({ reconnect: false, skipLeaveMessage: true }));
+  socket.sent.length = 0;
+
+  // 1. latest queue defaults to dedupe: true -> identical consecutive aggregates are skipped
+  const latestQueue = room.createInputQueue({
+    delivery: "latest",
+    intervalMs: 10_000,
+    aggregate: (items) => items[items.length - 1],
+  });
+  context.after(() => latestQueue.close());
+  latestQueue.push({ actions: 1 });
+  latestQueue.flush();
+  latestQueue.push({ actions: 1 });
+  latestQueue.flush();
+  latestQueue.push({ actions: 2 });
+  latestQueue.flush();
+  assert.equal(binaryFrames(socket, MultiplayerMessageType.inputBatch).length, 2);
+
+  // 2. reliable queue defaults to dedupe: false -> identical consecutive discrete actions are all delivered
+  socket.sent.length = 0;
+  const reliableQueue = room.createInputQueue({
+    delivery: "reliable",
+    intervalMs: 10_000,
+    aggregate: (items) => items[items.length - 1],
+  });
+  context.after(() => reliableQueue.close());
+  reliableQueue.push({ actions: 1 });
+  reliableQueue.flush();
+  assert.equal(binaryFrames(socket, MultiplayerMessageType.inputBatch).length, 1);
+  // ACK first batch
+  const ack = encodeMultiplayerFrame({
+    type: MultiplayerMessageType.inputAck,
+    flags: 0,
+    targetSeat: 1,
+    hostEpoch: 1,
+    sequence: 1,
+    stateRevision: 0,
+    payload: new Uint8Array(),
+  });
+  socket.receive(ack.buffer.slice(ack.byteOffset, ack.byteOffset + ack.byteLength));
+  await settle();
+  reliableQueue.push({ actions: 1 });
+  reliableQueue.flush();
+  assert.equal(binaryFrames(socket, MultiplayerMessageType.inputBatch).length, 2);
+
+  // 3. sendInput defaults to dedupe=false, and skips identical payloads when dedupe: true
+  socket.sent.length = 0;
+  room.sendInput({ actions: 3 });
+  room.sendInput({ actions: 3 });
+  assert.equal(binaryFrames(socket, MultiplayerMessageType.inputBatch).length, 2);
+
+  socket.sent.length = 0;
+  room.sendInput({ actions: 4 }, { dedupe: true });
+  room.sendInput({ actions: 4 }, { dedupe: true });
+  room.sendInput({ actions: 5 }, { dedupe: true });
+  assert.equal(binaryFrames(socket, MultiplayerMessageType.inputBatch).length, 2);
 });
 
 async function connectedRoom(input: {

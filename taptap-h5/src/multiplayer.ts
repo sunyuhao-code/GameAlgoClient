@@ -7,11 +7,14 @@ import {
   KEYTABLE_STATE_FLAG,
   MultiplayerMessageType,
   NO_TARGET_SEAT,
+  PRESENCE_CLEAR_FLAG,
   RELIABLE_INPUT_FLAG,
   SERVER_HOST_SEAT,
 } from "./multiplayer-wire.ts";
+import { encodeUtf8 } from "../../rest-api/src/utf8.ts";
 
-const ROOM_WIRE_FEATURES = ["kt1", "delta1"] as const;
+const PRESENCE_PAYLOAD_LIMIT_BYTES = 1024;
+const ROOM_WIRE_FEATURES = ["kt1", "delta1", "presence1"] as const;
 
 export type MultiplayerSocketFactory = (url: string) => WebSocket;
 
@@ -710,11 +713,25 @@ export type MultiplayerRoomMember = {
   profile?: PlayerProfile;
 };
 
+export type MultiplayerPresenceOptions = {
+  /** Minimum send interval in ms (50–1000, default 100). First change after idle sends immediately. */
+  intervalMs?: number;
+  /** Flush immediately without waiting for the throttle window (e.g. on zone change). */
+  immediate?: boolean;
+};
+
+export type MultiplayerPresenceEvent = {
+  seat: number;
+  presence: Record<string, unknown> | null;
+  all: ReadonlyMap<number, Record<string, unknown>>;
+};
+
 type RoomEventMap = {
   initialized: Record<string, unknown>;
   input: { seat: number; input: Record<string, unknown>; sequence: number };
   inputAcknowledged: { sequence: number };
   state: MultiplayerRoomState;
+  presence: MultiplayerPresenceEvent;
   event: { type: string; payload: Record<string, unknown> };
   peerChanged: { type: string; seat: number; reason?: string };
   phase: { phase: string };
@@ -754,6 +771,11 @@ export class MultiplayerRoom {
     return this.authority === "server";
   }
 
+  /** Latest ephemeral presence per seat (self + peers). Pure Relay memory; 0 worker CPU. */
+  get presence(): ReadonlyMap<number, Record<string, unknown>> {
+    return this.presenceMap;
+  }
+
   private socket?: WebSocket;
   private sessionToken?: string;
   private hostSeat = -1;
@@ -781,6 +803,15 @@ export class MultiplayerRoom {
   private pendingHostState?: Record<string, unknown>;
   private hostStateTimer?: ReturnType<typeof setTimeout>;
   private lastHostStateSentAt = 0;
+  private readonly presenceMap = new Map<number, Record<string, unknown>>();
+  private localPresenceValue: Record<string, unknown> | null = null;
+  private pendingPresenceBytes?: Uint8Array;
+  private pendingPresenceKey: string | null | undefined = undefined;
+  private lastSentPresenceKey: string | null = null;
+  private presenceDirty = false;
+  private presenceTimer?: ReturnType<typeof setTimeout>;
+  private lastPresenceSentAt = 0;
+  private lastDedupedInputKey?: string;
   private canHostPreference?: boolean;
   private lifecycleAttached = false;
   private readonly onPageHide = (event?: Event): void => {
@@ -962,6 +993,7 @@ export class MultiplayerRoom {
   onInput(listener: (value: RoomEventMap["input"]) => void): () => void { return this.on("input", listener); }
   onInputAcknowledged(listener: (value: RoomEventMap["inputAcknowledged"]) => void): () => void { return this.on("inputAcknowledged", listener); }
   onState(listener: (value: MultiplayerRoomState) => void): () => void { return this.on("state", listener); }
+  onPresence(listener: (value: MultiplayerPresenceEvent) => void): () => void { return this.on("presence", listener); }
   onEvent(listener: (value: RoomEventMap["event"]) => void): () => void { return this.on("event", listener); }
   onPeerChanged(listener: (value: RoomEventMap["peerChanged"]) => void): () => void { return this.on("peerChanged", listener); }
   onPhase(listener: (value: RoomEventMap["phase"]) => void): () => void { return this.on("phase", listener); }
@@ -973,10 +1005,79 @@ export class MultiplayerRoom {
   onError(listener: (error: Error) => void): () => void { return this.on("error", listener); }
 
   /**
+   * Publishes ephemeral visual/positional presence (e.g. open-world avatar x/y/zone/pose) via Relay memory.
+   * Automatically deduplicates unchanged payloads and throttles updates (default 100ms, leading+trailing).
+   * Bypasses L3 QuickJS worker hooks completely (0 worker CPU and does not prevent 30s room hibernation).
+   */
+  setPresence(value: Record<string, unknown> | null, options: MultiplayerPresenceOptions = {}): void {
+    if (this.closed) return;
+    if (value === null) {
+      clearTimeout(this.presenceTimer);
+      this.presenceTimer = undefined;
+      this.localPresenceValue = null;
+      if (this.seat >= 0) this.presenceMap.delete(this.seat);
+      if (this.lastSentPresenceKey === null && !this.presenceDirty) {
+        this.pendingPresenceBytes = undefined;
+        this.pendingPresenceKey = undefined;
+        return;
+      }
+      this.pendingPresenceBytes = new Uint8Array();
+      this.pendingPresenceKey = null;
+      this.presenceDirty = true;
+      if (this.phase === "active" && this.socket?.readyState === 1) {
+        this.flushPresence();
+      }
+      return;
+    }
+    if (typeof value !== "object" || Array.isArray(value)) {
+      throw new Error("invalid_presence_payload");
+    }
+    const canonical = canonicalJsonString(value);
+    const bytes = encodeUtf8(canonical);
+    if (bytes.byteLength > PRESENCE_PAYLOAD_LIMIT_BYTES) {
+      throw new Error("payload_too_large");
+    }
+    this.localPresenceValue = value;
+    if (this.seat >= 0) this.presenceMap.set(this.seat, value);
+    if (canonical === this.lastSentPresenceKey) {
+      clearTimeout(this.presenceTimer);
+      this.presenceTimer = undefined;
+      this.pendingPresenceBytes = undefined;
+      this.pendingPresenceKey = undefined;
+      this.presenceDirty = false;
+      return;
+    }
+    this.pendingPresenceBytes = bytes;
+    this.pendingPresenceKey = canonical;
+    this.presenceDirty = true;
+    if (this.phase !== "active" || this.socket?.readyState !== 1) return;
+    const intervalMs = boundedInteger(options.intervalMs, 100, 50, 1_000);
+    const wait = options.immediate === true ? 0 : Math.max(0, intervalMs - (Date.now() - this.lastPresenceSentAt));
+    if (wait === 0) {
+      this.flushPresence();
+    } else if (!this.presenceTimer) {
+      this.presenceTimer = setTimeout(() => this.flushPresence(), wait);
+    }
+  }
+
+  /** Clears this client's presence immediately so peers remove its ephemeral state. */
+  clearPresence(): void {
+    this.setPresence(null, { immediate: true });
+  }
+
+  /**
    * Sends a single discrete input directly (handy for turn-based L3 server-authoritative rooms).
+   * Pass `{ dedupe: true }` for idempotent state snapshots so unchanged payloads are skipped.
    * Returns the frame sequence number.
    */
-  sendInput(value: Record<string, unknown>, options: { reliable?: boolean } = {}): number {
+  sendInput(value: Record<string, unknown>, options: { reliable?: boolean; dedupe?: boolean } = {}): number {
+    let dedupeKey: string | undefined;
+    if (options.dedupe === true) {
+      dedupeKey = canonicalJsonString(value);
+      if (dedupeKey === this.lastDedupedInputKey) return this.sequence;
+    } else {
+      this.lastDedupedInputKey = undefined;
+    }
     const payload = this.protocol.encodeInput(value);
     const sequence = ++this.sequence;
     this.sendFrame(
@@ -987,6 +1088,7 @@ export class MultiplayerRoom {
       sequence,
       options.reliable ? RELIABLE_INPUT_FLAG : 0,
     );
+    if (dedupeKey !== undefined) this.lastDedupedInputKey = dedupeKey;
     return sequence;
   }
 
@@ -1121,8 +1223,21 @@ export class MultiplayerRoom {
     this.sessionToken = String(message.sessionToken);
     this.keyTable = [];
     this.sharedStateRevision = 0;
+    this.lastDedupedInputKey = undefined;
+    this.presenceMap.clear();
+    if (this.localPresenceValue !== null && this.seat >= 0) {
+      this.presenceMap.set(this.seat, this.localPresenceValue);
+      const canonical = canonicalJsonString(this.localPresenceValue);
+      this.pendingPresenceBytes = encodeUtf8(canonical);
+      this.pendingPresenceKey = canonical;
+      this.lastSentPresenceKey = null;
+      this.presenceDirty = true;
+    }
     this.reconnectStartedAt = undefined;
     this.reconnectAttempt = 0;
+    if (this.phase === "active" && this.presenceDirty) {
+      this.flushPresence();
+    }
   }
 
   private async onControl(message: Record<string, unknown>): Promise<void> {
@@ -1167,6 +1282,12 @@ export class MultiplayerRoom {
           ];
         }
       }
+      if (message.type === "peer_disconnected" && reason === "left") {
+        const seat = Number(message.seat);
+        if (this.presenceMap.delete(seat)) {
+          this.emit("presence", { seat, presence: null, all: this.presenceMap });
+        }
+      }
       return this.emit("peerChanged", {
         type: String(message.type),
         seat: Number(message.seat),
@@ -1180,6 +1301,9 @@ export class MultiplayerRoom {
     }
     if (message.type === "room_phase") {
       this.phase = String(message.phase);
+      if (this.phase === "active" && this.presenceDirty) {
+        this.flushPresence();
+      }
       return this.emit("phase", { phase: this.phase });
     }
     if (message.type === "room_paused") return this.emit("paused", { reason: typeof message.reason === "string" ? message.reason : undefined });
@@ -1290,6 +1414,20 @@ export class MultiplayerRoom {
       return this.emit("inputAcknowledged", { sequence: frame.sequence });
     }
     if (frame.type === MultiplayerMessageType.gameEvent) return this.emit("event", this.protocol.decodeEvent(frame.payload));
+    if (frame.type === MultiplayerMessageType.presence) {
+      const seat = frame.targetSeat;
+      if ((frame.flags & PRESENCE_CLEAR_FLAG) !== 0 || frame.payload.byteLength === 0) {
+        if (this.presenceMap.delete(seat)) {
+          this.emit("presence", { seat, presence: null, all: this.presenceMap });
+        }
+        return;
+      }
+      const decoded = decodePresencePayload(frame.payload);
+      if (!decoded) return;
+      this.presenceMap.set(seat, decoded);
+      this.emit("presence", { seat, presence: decoded, all: this.presenceMap });
+      return;
+    }
     if (frame.type === MultiplayerMessageType.hostRecovery) {
       const state = this.protocol.decodeHostState(frame.payload);
       this.pendingHostRecovery = false;
@@ -1325,6 +1463,35 @@ export class MultiplayerRoom {
     this.pendingHostState = undefined;
     this.lastHostStateSentAt = Date.now();
     this.sendFrame(MultiplayerMessageType.hostState, this.protocol.encodeHostState(state), NO_TARGET_SEAT, 16 * 1024);
+  }
+
+  private flushPresence(): void {
+    clearTimeout(this.presenceTimer);
+    this.presenceTimer = undefined;
+    if (!this.presenceDirty || this.closed || this.phase !== "active" || this.socket?.readyState !== 1) return;
+    const bytes = this.pendingPresenceBytes;
+    const key = this.pendingPresenceKey;
+    if (bytes === undefined || key === undefined) {
+      this.presenceDirty = false;
+      return;
+    }
+    try {
+      this.sendFrame(
+        MultiplayerMessageType.presence,
+        bytes,
+        NO_TARGET_SEAT,
+        PRESENCE_PAYLOAD_LIMIT_BYTES,
+        undefined,
+        key === null ? PRESENCE_CLEAR_FLAG : 0,
+      );
+      this.lastSentPresenceKey = key;
+      this.lastPresenceSentAt = Date.now();
+      this.presenceDirty = false;
+      this.pendingPresenceBytes = undefined;
+      this.pendingPresenceKey = undefined;
+    } catch {
+      // Keep dirty flag so reconnect/active transition retries automatically.
+    }
   }
 
   private sendFrame(
@@ -1381,14 +1548,19 @@ export class MultiplayerRoom {
     clearTimeout(this.reconnectTimer);
     clearTimeout(this.stateTimer);
     clearTimeout(this.hostStateTimer);
+    clearTimeout(this.presenceTimer);
     clearTimeout(this.visibilityYieldTimer);
     this.reconnectTimer = undefined;
     this.stateTimer = undefined;
     this.hostStateTimer = undefined;
+    this.presenceTimer = undefined;
     this.visibilityYieldTimer = undefined;
     if (dropPending) {
       this.pendingState = undefined;
       this.pendingHostState = undefined;
+      this.pendingPresenceBytes = undefined;
+      this.pendingPresenceKey = undefined;
+      this.presenceDirty = false;
     }
   }
 
@@ -1498,6 +1670,12 @@ export type InputQueueOptions = {
   leadingEdge?: boolean;
   maxQueuedInputs?: number;
   delivery?: "latest" | "reliable";
+  /**
+   * Skip sending when the aggregated payload is identical to the previous sent payload.
+   * Defaults to `true` for `delivery: "latest"` (continuous state/movement) so idle frames
+   * do not waste worker CPU or block L3 hibernation, and `false` for `delivery: "reliable"`.
+   */
+  dedupe?: boolean;
   ackTimeoutMs?: number;
   aggregate: (inputs: readonly Record<string, unknown>[]) => Record<string, unknown> | undefined;
   onError?: (error: Error) => void;
@@ -1517,10 +1695,12 @@ export class MultiplayerInputQueue {
   private readonly leadingEdge: boolean;
   private lastFlushAt = 0;
   private trailingTimer?: ReturnType<typeof setTimeout>;
+  private lastSentKey?: string;
   private readonly timer: ReturnType<typeof setInterval>;
   private readonly room: MultiplayerRoom;
   private readonly options: InputQueueOptions;
   private readonly delivery: "latest" | "reliable";
+  private readonly dedupe: boolean;
   private readonly unsubscribeAck: () => void;
   private readonly unsubscribePhase: () => void;
   private readonly release: () => void;
@@ -1533,9 +1713,14 @@ export class MultiplayerInputQueue {
     this.delivery = options.delivery ?? "latest";
     this.intervalMs = Math.max(16, Math.floor(options.intervalMs ?? 50));
     this.leadingEdge = options.leadingEdge === true;
+    this.dedupe = options.dedupe ?? (this.delivery === "latest");
     this.unsubscribeAck = room.onInputAcknowledged(({ sequence }) => this.acknowledge(sequence));
     this.unsubscribePhase = room.onPhase(({ phase }) => {
-      if (phase !== "active" || this.delivery !== "reliable") return;
+      if (phase !== "active") {
+        this.lastSentKey = undefined;
+        return;
+      }
+      if (this.delivery !== "reliable") return;
       if (this.inFlight) this.inFlight.nextAttemptAt = 0;
       this.flush();
     });
@@ -1589,6 +1774,8 @@ export class MultiplayerInputQueue {
       return;
     }
     if (!result) return;
+    const dedupeKey = this.dedupe ? canonicalJsonString(result) : undefined;
+    if (this.dedupe && dedupeKey === this.lastSentKey) return;
     const firstSequence = pending[0].sequence;
     const lastSequence = pending[pending.length - 1].sequence;
     if (this.delivery === "reliable") {
@@ -1600,12 +1787,14 @@ export class MultiplayerInputQueue {
         lastSequence,
         nextAttemptAt: 0,
       };
+      if (dedupeKey !== undefined) this.lastSentKey = dedupeKey;
       this.transmitReliable(this.inFlight);
       return;
     }
     try {
       this.room.sendAggregatedInput(result, firstSequence, lastSequence);
       this.lastFlushAt = Date.now();
+      if (dedupeKey !== undefined) this.lastSentKey = dedupeKey;
     } catch (error) {
       this.values.unshift(...pending);
       this.options.onError?.(asMultiplayerError(error, "input", "input_send_failed", true));
@@ -1783,4 +1972,62 @@ async function retryOperation<T>(
 
 function delay(milliseconds: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
+}
+
+function canonicalJsonString(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value) ?? "null";
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalJsonString(item === undefined ? null : item)).join(",")}]`;
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  const parts: string[] = [];
+  for (const key of keys) {
+    const v = obj[key];
+    if (v === undefined || typeof v === "function" || typeof v === "symbol") continue;
+    parts.push(`${JSON.stringify(key)}:${canonicalJsonString(v)}`);
+  }
+  return `{${parts.join(",")}}`;
+}
+
+function decodePresencePayload(bytes: Uint8Array): Record<string, unknown> | null {
+  try {
+    const text = typeof TextDecoder !== "undefined"
+      ? new TextDecoder("utf-8", { fatal: true }).decode(bytes)
+      : decodeUtf8Fallback(bytes);
+    const parsed = JSON.parse(text) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function decodeUtf8Fallback(bytes: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < bytes.length; ) {
+    const b0 = bytes[i++];
+    if (b0 < 0x80) {
+      out += String.fromCharCode(b0);
+    } else if ((b0 & 0xe0) === 0xc0 && i < bytes.length) {
+      const b1 = bytes[i++];
+      out += String.fromCharCode(((b0 & 0x1f) << 6) | (b1 & 0x3f));
+    } else if ((b0 & 0xf0) === 0xe0 && i + 1 < bytes.length) {
+      const b1 = bytes[i++];
+      const b2 = bytes[i++];
+      out += String.fromCharCode(((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f));
+    } else if ((b0 & 0xf8) === 0xf0 && i + 2 < bytes.length) {
+      const b1 = bytes[i++];
+      const b2 = bytes[i++];
+      const b3 = bytes[i++];
+      const cp = (((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f)) - 0x10000;
+      out += String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
+    } else {
+      out += "\ufffd";
+    }
+  }
+  return out;
 }
