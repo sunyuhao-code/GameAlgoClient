@@ -12,6 +12,7 @@ import {
   SERVER_HOST_SEAT,
 } from "./multiplayer-wire.ts";
 import { encodeUtf8 } from "../../rest-api/src/utf8.ts";
+import { parseHttpBaseUrl } from "../../rest-api/src/http-url.ts";
 
 const PRESENCE_PAYLOAD_LIMIT_BYTES = 1024;
 const ROOM_WIRE_FEATURES = ["kt1", "delta1", "presence1"] as const;
@@ -176,12 +177,14 @@ export class GameAlgoMatchmakingClient {
   async listLobbies(options: LobbyListOptions): Promise<LobbyPage> {
     const identity = await this.options.identity(options.userId, options.sessionId);
     const credentials = await controllerCredentials(this.options, options, identity);
-    const url = controllerHttpUrl(credentials.controllerUrl);
-    url.pathname = `${url.pathname.replace(/\/+$/, "")}/lobbies`;
-    url.searchParams.set("queueId", options.queueId);
-    url.searchParams.set("protocolHash", options.protocolHash);
-    if (options.limit !== undefined) url.searchParams.set("limit", String(options.limit));
-    if (options.cursor) url.searchParams.set("cursor", options.cursor);
+    const base = controllerHttpUrl(credentials.controllerUrl);
+    const params = [
+      `queueId=${encodeURIComponent(options.queueId)}`,
+      `protocolHash=${encodeURIComponent(options.protocolHash)}`,
+      ...(options.limit !== undefined ? [`limit=${encodeURIComponent(String(options.limit))}`] : []),
+      ...(options.cursor ? [`cursor=${encodeURIComponent(options.cursor)}`] : []),
+    ];
+    const url = `${base}/lobbies?${params.join("&")}`;
     const response = await this.options.fetchImpl(url, {
       headers: { authorization: `Bearer ${credentials.accessToken}` },
     });
@@ -1164,8 +1167,8 @@ export class MultiplayerRoom {
           }
           return;
         }
-        if (event.data instanceof ArrayBuffer) {
-          void this.onBinary(event.data).catch((error) => this.emit("error", asError(error)));
+        if (event.data instanceof ArrayBuffer || Object.prototype.toString.call(event.data) === "[object ArrayBuffer]") {
+          void this.onBinary(event.data as ArrayBuffer).catch((error) => this.emit("error", asError(error)));
           return;
         }
         if (ArrayBuffer.isView(event.data)) {
@@ -1174,7 +1177,9 @@ export class MultiplayerRoom {
             .catch((error) => this.emit("error", asError(error)));
           return;
         }
-        const data = event.data instanceof Blob ? event.data.arrayBuffer() : Promise.resolve(event.data as ArrayBuffer);
+        const data = typeof Blob !== "undefined" && event.data instanceof Blob
+          ? event.data.arrayBuffer()
+          : Promise.resolve(event.data as ArrayBuffer);
         void Promise.resolve(data).then((buffer) => {
           if (this.socket === socket) return this.onBinary(buffer);
         }).catch((error) => this.emit("error", asError(error)));
@@ -1907,12 +1912,11 @@ function defaultSocketFactory(url: string): WebSocket {
   return new WebSocket(url);
 }
 
-function apiUrl(baseUrl: string, path: string): URL {
-  const url = new URL(baseUrl);
-  url.pathname = `${url.pathname.replace(/\/+$/, "")}/${path.replace(/^\/+/, "")}`;
-  url.search = "";
-  url.hash = "";
-  return url;
+function apiUrl(baseUrl: string, path: string): string {
+  const parsed = parseHttpBaseUrl(baseUrl);
+  const basePath = parsed.pathname.replace(/\/+$/, "");
+  const cleanPath = path.replace(/^\/+/, "");
+  return `${parsed.origin}${basePath}/${cleanPath}`;
 }
 
 async function controllerCredentials(
@@ -1945,14 +1949,13 @@ async function controllerCredentials(
   return { accessToken: payload.accessToken, controllerUrl };
 }
 
-function controllerHttpUrl(controllerUrl: string): URL {
-  const url = new URL(controllerUrl);
-  if (url.protocol === "ws:") url.protocol = "http:";
-  else if (url.protocol === "wss:") url.protocol = "https:";
-  else if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("invalid multiplayer controller URL");
-  url.search = "";
-  url.hash = "";
-  return url;
+function controllerHttpUrl(controllerUrl: string): string {
+  let normalized = controllerUrl.trim();
+  if (/^ws:\/\//i.test(normalized)) normalized = `http://${normalized.slice(5)}`;
+  else if (/^wss:\/\//i.test(normalized)) normalized = `https://${normalized.slice(6)}`;
+  else if (!/^https?:\/\//i.test(normalized)) throw new Error("invalid multiplayer controller URL");
+  const parsed = parseHttpBaseUrl(normalized);
+  return `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}`;
 }
 
 function asError(error: unknown): Error {
