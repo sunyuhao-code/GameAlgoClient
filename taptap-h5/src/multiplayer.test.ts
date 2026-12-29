@@ -1112,6 +1112,125 @@ test("InputQueue latest defaults to dedupe=true while reliable defaults to dedup
   assert.equal(binaryFrames(socket, MultiplayerMessageType.inputBatch).length, 2);
 });
 
+test("throttled publishState and commitHostState survive 4012 relay_relocating reconnect without throwing and flush on resume", async (context) => {
+  const sockets: FakeSocket[] = [];
+  const connecting = connectRoom("ws://relay.test/room", "ticket-reloc", protocol, {
+    connectRetries: 0,
+    statePublishIntervalMs: 40,
+    socketFactory: () => {
+      const s = new FakeSocket();
+      sockets.push(s);
+      return s as unknown as WebSocket;
+    },
+  });
+  sockets[0].open();
+  sockets[0].receive(JSON.stringify({
+    type: "welcome",
+    roomId: "room-reloc",
+    seat: 0,
+    hostSeat: 0,
+    hostEpoch: 1,
+    phase: "active",
+    sessionToken: "sess-reloc",
+    roster: [{ seat: 0, connected: true, canHost: true }],
+  }));
+  const room = await connecting;
+  context.after(() => room.disconnect({ reconnect: false, skipLeaveMessage: true }));
+  const errors: Error[] = [];
+  room.onError((error) => errors.push(error));
+
+  // Initial calls send immediately; second calls schedule throttled timers (stateTimer + hostStateTimer).
+  room.publishState({ sharedState: { score: 10 } });
+  room.publishState({ sharedState: { score: 11 } });
+  room.commitHostState({ score: 10 });
+  room.commitHostState({ score: 11 });
+
+  // Server closes with 4012 relay_relocating while throttled timers are pending.
+  sockets[0].close(4012, "relay_relocating");
+
+  // Even calling publishState/commitHostState while disconnected during reconnect must buffer cleanly without throwing.
+  room.publishState({ sharedState: { score: 12 } });
+  room.commitHostState({ score: 12 });
+
+  // Wait past stateTimer/hostStateTimer window before reconnecting to ensure no uncaught timer errors fire.
+  await waitFor(() => sockets.length === 2, 1_500);
+  sockets[1].open();
+  sockets[1].receive(JSON.stringify({
+    type: "welcome",
+    roomId: "room-reloc",
+    seat: 0,
+    hostSeat: 0,
+    hostEpoch: 1,
+    phase: "active",
+    sessionToken: "sess-reloc",
+    roster: [{ seat: 0, connected: true, canHost: true }],
+  }));
+
+  const resumedShared = binaryFrames(sockets[1], MultiplayerMessageType.sharedState);
+  const resumedHost = binaryFrames(sockets[1], MultiplayerMessageType.hostState);
+  assert.equal(resumedShared.length, 1, "buffered sharedState must flush automatically upon welcome");
+  assert.deepEqual(protocol.decodeSharedState(resumedShared[0].payload), { score: 12 });
+  assert.equal(resumedHost.length, 1, "buffered hostState must flush automatically upon welcome");
+  assert.deepEqual(protocol.decodeHostState(resumedHost[0].payload), { score: 12 });
+  assert.deepEqual(errors, []);
+});
+
+test("buffered host state is discarded if host ownership migrated while disconnected", async (context) => {
+  const sockets: FakeSocket[] = [];
+  const connecting = connectRoom("ws://relay.test/room", "ticket-demote", protocol, {
+    connectRetries: 0,
+    statePublishIntervalMs: 50,
+    socketFactory: () => {
+      const s = new FakeSocket();
+      sockets.push(s);
+      return s as unknown as WebSocket;
+    },
+  });
+  sockets[0].open();
+  sockets[0].receive(JSON.stringify({
+    type: "welcome",
+    roomId: "room-demote",
+    seat: 0,
+    hostSeat: 0,
+    hostEpoch: 1,
+    phase: "active",
+    sessionToken: "sess-demote",
+    roster: [
+      { seat: 0, connected: true, canHost: true },
+      { seat: 1, connected: true, canHost: true },
+    ],
+  }));
+  const room = await connecting;
+  context.after(() => room.disconnect({ reconnect: false, skipLeaveMessage: true }));
+
+  room.publishState({ sharedState: { score: 1 } });
+  room.publishState({ sharedState: { score: 2 } });
+  room.commitHostState({ score: 1 });
+  room.commitHostState({ score: 2 });
+  sockets[0].close(1006, "drop");
+
+  await waitFor(() => sockets.length === 2, 1_500);
+  sockets[1].open();
+  // Reconnected as non-host (seat 1 took over hostEpoch 2)
+  sockets[1].receive(JSON.stringify({
+    type: "welcome",
+    roomId: "room-demote",
+    seat: 0,
+    hostSeat: 1,
+    hostEpoch: 2,
+    phase: "active",
+    sessionToken: "sess-demote",
+    roster: [
+      { seat: 0, connected: true, canHost: true },
+      { seat: 1, connected: true, canHost: true },
+    ],
+  }));
+
+  assert.equal(room.isHost, false);
+  assert.equal(binaryFrames(sockets[1], MultiplayerMessageType.sharedState).length, 0);
+  assert.equal(binaryFrames(sockets[1], MultiplayerMessageType.hostState).length, 0);
+});
+
 async function connectedRoom(input: {
   seat: number;
   hostSeat: number;

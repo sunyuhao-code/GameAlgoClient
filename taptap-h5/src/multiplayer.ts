@@ -401,11 +401,15 @@ export class LobbyHandle {
     const intervalMs = boundedInteger(this.request.heartbeatIntervalMs, 10_000, 50, 30_000);
     this.heartbeatTimer = setInterval(() => {
       if (this.socket !== socket || socket.readyState !== 1) return;
-      socket.send(JSON.stringify({
-        type: "heartbeat",
-        sentAt: Date.now(),
-        ...(this.rttMs !== undefined ? { rttMs: this.rttMs } : {}),
-      }));
+      try {
+        socket.send(JSON.stringify({
+          type: "heartbeat",
+          sentAt: Date.now(),
+          ...(this.rttMs !== undefined ? { rttMs: this.rttMs } : {}),
+        }));
+      } catch {
+        // Ignore transient send errors while socket is closing.
+      }
     }, intervalMs);
   }
 
@@ -623,11 +627,15 @@ export class MatchHandle {
     const intervalMs = boundedInteger(this.options.heartbeatIntervalMs, 10_000, 50, 30_000);
     this.heartbeatTimer = setInterval(() => {
       if (this.socket !== socket || socket.readyState !== 1) return;
-      socket.send(JSON.stringify({
-        type: "heartbeat",
-        sentAt: Date.now(),
-        ...(this.rttMs !== undefined ? { rttMs: this.rttMs } : {}),
-      }));
+      try {
+        socket.send(JSON.stringify({
+          type: "heartbeat",
+          sentAt: Date.now(),
+          ...(this.rttMs !== undefined ? { rttMs: this.rttMs } : {}),
+        }));
+      } catch {
+        // Ignore transient send errors while socket is closing.
+      }
     }, intervalMs);
   }
 
@@ -926,7 +934,7 @@ export class MultiplayerRoom {
     this.pendingState = value;
     const wait = Math.max(0, this.statePublishIntervalMs - (Date.now() - this.lastStateSentAt));
     if (wait === 0) this.flushState();
-    else if (!this.stateTimer) this.stateTimer = setTimeout(() => this.flushState(), wait);
+    else if (!this.stateTimer) this.stateTimer = setTimeout(() => this.flushState(true), wait);
   }
 
   commitHostState(value: Record<string, unknown>): void {
@@ -935,7 +943,7 @@ export class MultiplayerRoom {
     this.pendingHostState = value;
     const wait = Math.max(0, 500 - (Date.now() - this.lastHostStateSentAt));
     if (wait === 0) this.flushHostState();
-    else if (!this.hostStateTimer) this.hostStateTimer = setTimeout(() => this.flushHostState(), wait);
+    else if (!this.hostStateTimer) this.hostStateTimer = setTimeout(() => this.flushHostState(true), wait);
   }
 
   sendEvent(type: string, payload: Record<string, unknown>, options: { to?: "all" | { seat: number } } = {}): void {
@@ -1184,8 +1192,10 @@ export class MultiplayerRoom {
           rejectJoin(multiplayerError(event.reason || "room_connection_closed", "room_join", true));
           return;
         }
-        if (!this.closed && this.reconnectEnabled && this.sessionToken) this.scheduleReconnect();
-        else if (!this.closed) {
+        if (!this.closed && this.reconnectEnabled && this.sessionToken) {
+          this.clearTimers(false);
+          this.scheduleReconnect();
+        } else if (!this.closed) {
           this.clearTimers(true);
           this.emit("closed", { reason: event.reason || "connection_closed" });
         }
@@ -1219,6 +1229,10 @@ export class MultiplayerRoom {
       : [];
     this.authority = message.authority === "server" || this.hostSeat === SERVER_HOST_SEAT ? "server" : "host";
     this.isHost = this.authority === "host" && this.seat === this.hostSeat;
+    if (!this.isHost) {
+      this.pendingState = undefined;
+      this.pendingHostState = undefined;
+    }
     this.hostYieldPending = false;
     this.sessionToken = String(message.sessionToken);
     this.keyTable = [];
@@ -1235,9 +1249,7 @@ export class MultiplayerRoom {
     }
     this.reconnectStartedAt = undefined;
     this.reconnectAttempt = 0;
-    if (this.phase === "active" && this.presenceDirty) {
-      this.flushPresence();
-    }
+    this.flushPendingOnActive();
   }
 
   private async onControl(message: Record<string, unknown>): Promise<void> {
@@ -1301,9 +1313,7 @@ export class MultiplayerRoom {
     }
     if (message.type === "room_phase") {
       this.phase = String(message.phase);
-      if (this.phase === "active" && this.presenceDirty) {
-        this.flushPresence();
-      }
+      this.flushPendingOnActive();
       return this.emit("phase", { phase: this.phase });
     }
     if (message.type === "room_paused") return this.emit("paused", { reason: typeof message.reason === "string" ? message.reason : undefined });
@@ -1312,6 +1322,10 @@ export class MultiplayerRoom {
       this.hostSeat = Number(message.hostSeat);
       this.hostEpoch = Number(message.hostEpoch);
       this.isHost = this.seat === this.hostSeat;
+      if (!this.isHost) {
+        this.pendingState = undefined;
+        this.pendingHostState = undefined;
+      }
       this.hostYieldPending = false;
       this.startHeartbeat();
       return;
@@ -1320,6 +1334,10 @@ export class MultiplayerRoom {
       this.hostSeat = Number(message.hostSeat);
       this.hostEpoch = Number(message.hostEpoch);
       this.isHost = this.seat === this.hostSeat;
+      if (!this.isHost) {
+        this.pendingState = undefined;
+        this.pendingHostState = undefined;
+      }
       this.hostYieldPending = false;
       this.startHeartbeat();
       return;
@@ -1441,28 +1459,67 @@ export class MultiplayerRoom {
     this.emit("state", { sharedState: this.sharedState, seatState: this.seatState, stateRevision: this.stateRevision });
   }
 
-  private flushState(): void {
-    if (!this.pendingState || !this.isHost || this.hostYieldPending || this.closed) return;
-    clearTimeout(this.stateTimer);
-    this.stateTimer = undefined;
-    const state = this.pendingState;
-    this.pendingState = undefined;
-    this.lastStateSentAt = Date.now();
-    this.stateRevision += 1;
-    this.sendFrame(MultiplayerMessageType.sharedState, this.protocol.encodeSharedState(state.sharedState), NO_TARGET_SEAT, 4 * 1024);
-    for (const [seat, value] of Object.entries(state.seatStates ?? {})) {
-      this.sendFrame(MultiplayerMessageType.seatState, this.protocol.encodeSeatState(value), Number(seat), 2 * 1024);
+  private flushPendingOnActive(): void {
+    if (this.phase !== "active" || this.closed || this.socket?.readyState !== 1) return;
+    if (this.presenceDirty) this.flushPresence();
+    if (this.isHost && !this.hostYieldPending) {
+      if (this.pendingState) this.flushState(true);
+      if (this.pendingHostState) this.flushHostState(true);
     }
   }
 
-  private flushHostState(): void {
-    if (!this.pendingHostState || !this.isHost || this.hostYieldPending || this.closed) return;
+  private flushState(fromTimer = false): void {
+    clearTimeout(this.stateTimer);
+    this.stateTimer = undefined;
+    if (!this.pendingState || !this.isHost || this.hostYieldPending || this.closed) return;
+    if (this.socket?.readyState !== 1) {
+      if (!fromTimer && !this.reconnectEnabled) throw new Error("room_connection_unavailable");
+      return;
+    }
+    const state = this.pendingState;
+    try {
+      const sharedPayload = this.protocol.encodeSharedState(state.sharedState);
+      if (sharedPayload.byteLength > 4 * 1024) throw new Error("payload_too_large");
+      const seatEntries = Object.entries(state.seatStates ?? {}).map(([seat, value]) => {
+        const payload = this.protocol.encodeSeatState(value);
+        if (payload.byteLength > 2 * 1024) throw new Error("payload_too_large");
+        return { seat: Number(seat), payload };
+      });
+      this.stateRevision += 1;
+      this.sendFrame(MultiplayerMessageType.sharedState, sharedPayload, NO_TARGET_SEAT, 4 * 1024);
+      for (const entry of seatEntries) {
+        this.sendFrame(MultiplayerMessageType.seatState, entry.payload, entry.seat, 2 * 1024);
+      }
+      this.pendingState = undefined;
+      this.lastStateSentAt = Date.now();
+    } catch (error) {
+      if (!fromTimer) throw error;
+      if (error instanceof Error && error.message === "room_connection_unavailable") return;
+      this.pendingState = undefined;
+      this.emit("error", asError(error));
+    }
+  }
+
+  private flushHostState(fromTimer = false): void {
     clearTimeout(this.hostStateTimer);
     this.hostStateTimer = undefined;
+    if (!this.pendingHostState || !this.isHost || this.hostYieldPending || this.closed) return;
+    if (this.socket?.readyState !== 1) {
+      if (!fromTimer && !this.reconnectEnabled) throw new Error("room_connection_unavailable");
+      return;
+    }
     const state = this.pendingHostState;
-    this.pendingHostState = undefined;
-    this.lastHostStateSentAt = Date.now();
-    this.sendFrame(MultiplayerMessageType.hostState, this.protocol.encodeHostState(state), NO_TARGET_SEAT, 16 * 1024);
+    try {
+      const payload = this.protocol.encodeHostState(state);
+      this.sendFrame(MultiplayerMessageType.hostState, payload, NO_TARGET_SEAT, 16 * 1024);
+      this.pendingHostState = undefined;
+      this.lastHostStateSentAt = Date.now();
+    } catch (error) {
+      if (!fromTimer) throw error;
+      if (error instanceof Error && error.message === "room_connection_unavailable") return;
+      this.pendingHostState = undefined;
+      this.emit("error", asError(error));
+    }
   }
 
   private flushPresence(): void {
@@ -1529,13 +1586,17 @@ export class MultiplayerRoom {
 
   private sendHeartbeat(): void {
     if (this.socket?.readyState !== 1) return;
-    this.sendControl({
-      type: "heartbeat",
-      sentAt: Date.now(),
-      foreground: typeof document === "undefined" || document.visibilityState !== "hidden",
-      ...(this.canHostPreference !== undefined ? { canHost: this.canHostPreference } : {}),
-      ...(this.rttMs !== undefined ? { rttMs: this.rttMs } : {}),
-    });
+    try {
+      this.sendControl({
+        type: "heartbeat",
+        sentAt: Date.now(),
+        foreground: typeof document === "undefined" || document.visibilityState !== "hidden",
+        ...(this.canHostPreference !== undefined ? { canHost: this.canHostPreference } : {}),
+        ...(this.rttMs !== undefined ? { rttMs: this.rttMs } : {}),
+      });
+    } catch {
+      // Ignore transient send errors while socket is closing.
+    }
   }
 
   private stopHeartbeat(): void {
