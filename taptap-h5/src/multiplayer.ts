@@ -685,6 +685,7 @@ export type ConnectRoomOptions = {
   connectTimeoutMs?: number;
   retryDelayMs?: number;
   hostYieldDelayMs?: number;
+  statePublishIntervalMs?: number;
 };
 
 export type MultiplayerRoomState = {
@@ -825,6 +826,7 @@ export class MultiplayerRoom {
   private readonly ticket: string;
   private readonly protocol: MultiplayerProtocol;
   private readonly options: ConnectRoomOptions;
+  private readonly statePublishIntervalMs: number;
 
   constructor(
     relayUrl: string,
@@ -839,6 +841,7 @@ export class MultiplayerRoom {
     this.protocolId = protocol.id;
     this.protocolVersion = protocol.version;
     this.reconnectEnabled = options.reconnect !== false;
+    this.statePublishIntervalMs = boundedInteger(options.statePublishIntervalMs, 100, 33, 1_000);
   }
 
   async connect(): Promise<void> {
@@ -882,7 +885,7 @@ export class MultiplayerRoom {
     this.requireHost();
     if (this.hostYieldPending) return;
     this.pendingState = value;
-    const wait = Math.max(0, 100 - (Date.now() - this.lastStateSentAt));
+    const wait = Math.max(0, this.statePublishIntervalMs - (Date.now() - this.lastStateSentAt));
     if (wait === 0) this.flushState();
     else if (!this.stateTimer) this.stateTimer = setTimeout(() => this.flushState(), wait);
   }
@@ -1399,6 +1402,7 @@ export class MultiplayerRoom {
 
 export type InputQueueOptions = {
   intervalMs?: number;
+  leadingEdge?: boolean;
   maxQueuedInputs?: number;
   delivery?: "latest" | "reliable";
   ackTimeoutMs?: number;
@@ -1416,6 +1420,10 @@ export class MultiplayerInputQueue {
     nextAttemptAt: number;
   };
   private nextSequence = 0;
+  private readonly intervalMs: number;
+  private readonly leadingEdge: boolean;
+  private lastFlushAt = 0;
+  private trailingTimer?: ReturnType<typeof setTimeout>;
   private readonly timer: ReturnType<typeof setInterval>;
   private readonly room: MultiplayerRoom;
   private readonly options: InputQueueOptions;
@@ -1430,13 +1438,18 @@ export class MultiplayerInputQueue {
     this.options = options;
     this.release = release;
     this.delivery = options.delivery ?? "latest";
+    this.intervalMs = Math.max(16, Math.floor(options.intervalMs ?? 50));
+    this.leadingEdge = options.leadingEdge === true;
     this.unsubscribeAck = room.onInputAcknowledged(({ sequence }) => this.acknowledge(sequence));
     this.unsubscribePhase = room.onPhase(({ phase }) => {
       if (phase !== "active" || this.delivery !== "reliable") return;
       if (this.inFlight) this.inFlight.nextAttemptAt = 0;
       this.flush();
     });
-    this.timer = setInterval(() => this.flush(), Math.max(50, options.intervalMs ?? 50));
+    this.timer = setInterval(() => {
+      if (this.leadingEdge && !this.inFlight && Date.now() - this.lastFlushAt < this.intervalMs) return;
+      this.flush();
+    }, this.intervalMs);
   }
 
   push(value: Record<string, unknown>): void {
@@ -1450,9 +1463,24 @@ export class MultiplayerInputQueue {
       this.values.shift();
     }
     this.values.push({ sequence: ++this.nextSequence, value });
+    if (this.leadingEdge && !this.closed && this.room.phase === "active" && !this.inFlight) {
+      const wait = Math.max(0, this.intervalMs - (Date.now() - this.lastFlushAt));
+      if (wait === 0) {
+        clearTimeout(this.trailingTimer);
+        this.trailingTimer = undefined;
+        this.flush();
+      } else if (!this.trailingTimer) {
+        this.trailingTimer = setTimeout(() => {
+          this.trailingTimer = undefined;
+          this.flush();
+        }, wait);
+      }
+    }
   }
 
   flush(): void {
+    clearTimeout(this.trailingTimer);
+    this.trailingTimer = undefined;
     if (this.room.phase !== "active") return;
     if (this.inFlight) {
       if (Date.now() >= this.inFlight.nextAttemptAt) this.transmitReliable(this.inFlight);
@@ -1471,6 +1499,7 @@ export class MultiplayerInputQueue {
     const firstSequence = pending[0].sequence;
     const lastSequence = pending[pending.length - 1].sequence;
     if (this.delivery === "reliable") {
+      this.lastFlushAt = Date.now();
       this.inFlight = {
         values: pending,
         aggregate: result,
@@ -1483,6 +1512,7 @@ export class MultiplayerInputQueue {
     }
     try {
       this.room.sendAggregatedInput(result, firstSequence, lastSequence);
+      this.lastFlushAt = Date.now();
     } catch (error) {
       this.values.unshift(...pending);
       this.options.onError?.(asMultiplayerError(error, "input", "input_send_failed", true));
@@ -1492,6 +1522,8 @@ export class MultiplayerInputQueue {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    clearTimeout(this.trailingTimer);
+    this.trailingTimer = undefined;
     clearInterval(this.timer);
     this.unsubscribeAck();
     this.unsubscribePhase();
