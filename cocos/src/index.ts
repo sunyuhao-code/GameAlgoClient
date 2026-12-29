@@ -45,9 +45,13 @@ import type {
   UserAttributionResponse,
 } from "../../rest-api/src/types.ts";
 import {
+  connectRoom as baseConnectRoom,
   GameAlgoMatchmakingClient,
+  type ConnectRoomOptions,
+  type MultiplayerRoom,
   type MultiplayerSocketFactory,
 } from "../../taptap-h5/src/multiplayer.ts";
+import type { MultiplayerProtocol } from "../../taptap-h5/src/multiplayer-protocol.ts";
 import {
   CocosNativeClient,
   type CocosConfigReaderView,
@@ -614,11 +618,31 @@ export {
 
 export { createMiniGameSocketFactory, resolveCocosSocketFactory } from "./multiplayer-socket.ts";
 
+/**
+ * Connects to a multiplayer room with automatic mini-game SocketTask fallback
+ * (`wx.connectSocket` / `tt.connectSocket`) when `globalThis.WebSocket` is absent.
+ */
+export function connectRoom(
+  relayUrl: string,
+  ticket: string,
+  protocol: MultiplayerProtocol,
+  options: ConnectRoomOptions & { wx?: unknown; tt?: unknown } = {},
+): Promise<MultiplayerRoom> {
+  const socketFactory = resolveCocosSocketFactory({
+    explicit: options.socketFactory,
+    wx: options.wx,
+    tt: options.tt,
+  });
+  return baseConnectRoom(relayUrl, ticket, protocol, {
+    ...options,
+    ...(socketFactory ? { socketFactory } : {}),
+  });
+}
+
 // Multiplayer SDK re-exports (shared protocol + room client across all Cocos targets)
 export { defineJsonRoomProtocol, defineMultiplayerProtocol } from "../../taptap-h5/src/multiplayer-protocol.ts";
 export { SERVER_HOST_SEAT } from "../../taptap-h5/src/multiplayer-wire.ts";
 export {
-  connectRoom,
   GameAlgoMatchmakingClient,
   GameAlgoMultiplayerError,
   LobbyHandle,

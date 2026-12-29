@@ -72,7 +72,7 @@ const top = await sdk.getLeaderboard("daily_high", { limit: 20 });
 
 // 6. 联机对战（Matchmaking + Room）
 const protocol = defineJsonRoomProtocol({ id: "v1", version: 1 });
-const match = await sdk.multiplayer.join({ queueId: "casual_1v1", protocolHash: protocol.hash, region: "cn" }).matched;
+const match = await sdk.multiplayer.join({ queueId: "casual_1v1", protocolHash: protocol.hash, region: "cn" }).waitForMatched();
 const room = await connectRoom(match.relayUrl, match.ticket, protocol);
 ```
 
@@ -118,4 +118,5 @@ const room = await connectRoom(match.relayUrl, match.ticket, protocol);
 ```bash
 npm run check:cocos
 npm run check:cocos:pack
+npm run check:cocos:minigame
 ```

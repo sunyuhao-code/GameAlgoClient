@@ -1,3 +1,5 @@
+import { decodeUtf8, encodeUtf8 } from "../../rest-api/src/utf8.ts";
+
 export type MultiplayerPrimitive = "bool" | "u8" | "i8" | "u16" | "i16" | "u32" | "i32" | "f32";
 
 export type MultiplayerFieldSchema = MultiplayerPrimitive | {
@@ -58,12 +60,10 @@ export type JsonRoomProtocolDefinition = {
 export function defineJsonRoomProtocol(definition: JsonRoomProtocolDefinition): MultiplayerProtocol {
   if (!/^[A-Za-z0-9._:-]{1,64}$/.test(definition.id)) throw new Error("protocol id is invalid");
   if (!Number.isSafeInteger(definition.version) || definition.version < 1) throw new Error("protocol version must be positive");
-  const encoder = new TextEncoder();
-  const decoder = new TextDecoder("utf-8", { fatal: true });
-  const encodeJson = (value: Record<string, unknown>): Uint8Array => encoder.encode(JSON.stringify(value ?? {}));
+  const encodeJson = (value: Record<string, unknown>): Uint8Array => encodeUtf8(JSON.stringify(value ?? {}));
   const decodeJson = (value: Uint8Array): Record<string, unknown> => {
     if (value.byteLength === 0) return {};
-    const parsed = JSON.parse(decoder.decode(value)) as unknown;
+    const parsed = JSON.parse(decodeUtf8(value, true)) as unknown;
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
       return parsed as Record<string, unknown>;
     }
@@ -254,7 +254,7 @@ function writeValue(writer: BinaryWriter, schema: MultiplayerFieldSchema, value:
   }
   if (schema.type === "string") {
     if (typeof value !== "string") throw new Error("expected string");
-    const bytes = new TextEncoder().encode(value);
+    const bytes = encodeUtf8(value);
     bounded(bytes.byteLength, schema.maxBytes, "string");
     writer.writeUint16(bytes.byteLength);
     return writer.writeBytes(bytes);
@@ -295,7 +295,7 @@ function readValue(reader: BinaryReader, schema: MultiplayerFieldSchema): unknow
   if (schema.type === "string") {
     const length = reader.readUint16();
     bounded(length, schema.maxBytes, "string");
-    return new TextDecoder("utf-8", { fatal: true }).decode(reader.readBytes(length));
+    return decodeUtf8(reader.readBytes(length), true);
   }
   if (schema.type === "bytes") {
     const length = reader.readUint16();
@@ -354,7 +354,7 @@ function invalid(message: string): never { throw new Error(message); }
 
 function fnv1a64(value: string): string {
   let hash = 0xcbf29ce484222325n;
-  for (const byte of new TextEncoder().encode(value)) {
+  for (const byte of encodeUtf8(value)) {
     hash ^= BigInt(byte);
     hash = BigInt.asUintN(64, hash * 0x100000001b3n);
   }

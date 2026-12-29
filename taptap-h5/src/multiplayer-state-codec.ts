@@ -1,3 +1,5 @@
+import { decodeUtf8 } from "../../rest-api/src/utf8.ts";
+
 const MAX_CODEC_DEPTH = 32;
 
 const TAG_NULL = 0xc0;
@@ -30,7 +32,7 @@ export type StateSparseArrayPatch = {
   readonly entries: ReadonlyArray<readonly [number, unknown]>;
 };
 
-const textDecoder = new TextDecoder("utf-8", { fatal: true });
+// Uses portable decodeUtf8 so mini-game runtimes without global TextDecoder can load safely.
 
 function isSparseArrayPatch(value: unknown): value is StateSparseArrayPatch {
   return (
@@ -125,7 +127,7 @@ export function decodeKeyTableValue(data: Uint8Array, keyTable: readonly string[
   const readF64 = () => { need(8); const v = view.getFloat64(pos, false); pos += 8; return v; };
   const readStr = (len: number) => {
     need(len);
-    const s = textDecoder.decode(data.subarray(pos, pos + len));
+    const s = decodeUtf8(data.subarray(pos, pos + len), true);
     pos += len;
     return s;
   };

@@ -66,7 +66,7 @@ export class GamePropelBootstrap extends Component {
   async startQuickMatch(): Promise<void> {
     if (!this.sdk) return;
     const protocol = defineJsonRoomProtocol({ id: "demo_v1", version: 1 });
-    const match = await this.sdk.multiplayer.join({ queueId: "casual_1v1", protocolHash: protocol.hash, region: "cn" }).matched;
+    const match = await this.sdk.multiplayer.join({ queueId: "casual_1v1", protocolHash: protocol.hash, region: "cn" }).waitForMatched();
     const room = await connectRoom(match.relayUrl, match.ticket, protocol);
     room.onState(({ sharedState }) => {
       void sharedState;
