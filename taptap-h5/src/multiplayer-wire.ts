@@ -14,6 +14,8 @@ export const MultiplayerMessageType = {
 } as const;
 
 export const RELIABLE_INPUT_FLAG = 1;
+export const KEYTABLE_STATE_FLAG = 2;
+export const DELTA_STATE_FLAG = 4;
 
 export type MultiplayerFrame = {
   type: number;
