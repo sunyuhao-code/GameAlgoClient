@@ -11,6 +11,7 @@ import {
 import { encodeUtf8 } from "../../rest-api/src/utf8.ts";
 
 const PRESENCE_PAYLOAD_LIMIT_BYTES = 1024;
+const ROOM_WIRE_FEATURES = ["presence1"] as const;
 
 export type MultiplayerSocketFactory = (url: string) => WebSocket;
 
@@ -878,7 +879,7 @@ export class MultiplayerRoom {
     let lastError: GameAlgoMultiplayerError | undefined;
     for (let attempt = 0; attempt <= retries; attempt += 1) {
       try {
-        await this.openSocket({ type: "join", ticket: this.ticket });
+        await this.openSocket({ type: "join", ticket: this.ticket, features: [...ROOM_WIRE_FEATURES] });
         return;
       } catch (error) {
         lastError = asMultiplayerError(error, "room_join", "room_connection_failed", true);
@@ -1511,7 +1512,7 @@ export class MultiplayerRoom {
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = undefined;
       if (this.closed || !this.reconnectEnabled || !this.sessionToken) return;
-      void this.openSocket({ type: "resume", sessionToken: this.sessionToken }).catch(() => {
+      void this.openSocket({ type: "resume", sessionToken: this.sessionToken, features: [...ROOM_WIRE_FEATURES] }).catch(() => {
         if (!this.closed && this.reconnectEnabled) this.scheduleReconnect();
       });
     }, delayMs);

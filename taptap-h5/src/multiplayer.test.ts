@@ -848,6 +848,9 @@ test("room.setPresence deduplicates unchanged payloads, throttles leading+traili
     ],
   });
   context.after(() => room.disconnect({ reconnect: false, skipLeaveMessage: true }));
+  const joinPayload = JSON.parse(String(socket.sent[0])) as { type: string; features?: string[] };
+  assert.equal(joinPayload.type, "join");
+  assert.ok(joinPayload.features?.includes("presence1"), "join handshake must advertise presence1 capability");
   socket.sent.length = 0;
 
   // 1. Leading edge sends immediately; identical payload (even with different key order) sends 0 extra frames
