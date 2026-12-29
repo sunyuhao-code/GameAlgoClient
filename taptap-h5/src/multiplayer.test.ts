@@ -837,14 +837,69 @@ test("yieldHost suppresses in-flight host writes until migration resolves and re
   assert.ok(socket.sent.length > sentRightAfterYield, "host should resume publishing after no_host_candidate");
 });
 
+test("ConnectRoomOptions.statePublishIntervalMs supports 30Hz host publish and InputQueue leadingEdge flushes immediately with sub-50ms floor", async (context) => {
+  const { room: hostRoom, socket: hostSocket } = await connectedRoom({
+    seat: 0,
+    hostSeat: 0,
+    statePublishIntervalMs: 33,
+  });
+  context.after(() => hostRoom.disconnect({ reconnect: false, skipLeaveMessage: true }));
+  hostSocket.sent.length = 0;
+
+  hostRoom.publishState({ sharedState: { score: 1 } });
+  assert.equal(binaryFrames(hostSocket, MultiplayerMessageType.sharedState).length, 1, "first publishState sends immediately");
+  hostRoom.publishState({ sharedState: { score: 2 } });
+  assert.equal(binaryFrames(hostSocket, MultiplayerMessageType.sharedState).length, 1, "second immediate publishState coalesces");
+  await new Promise((r) => setTimeout(r, 55));
+  assert.equal(
+    binaryFrames(hostSocket, MultiplayerMessageType.sharedState).length,
+    2,
+    "statePublishIntervalMs: 33 flushes trailing state before legacy 100ms throttle",
+  );
+
+  const { room: peerRoom, socket: peerSocket } = await connectedRoom({ seat: 1, hostSeat: 0 });
+  context.after(() => peerRoom.disconnect({ reconnect: false, skipLeaveMessage: true }));
+  peerSocket.sent.length = 0;
+
+  const queue = peerRoom.createInputQueue({
+    intervalMs: 20,
+    leadingEdge: true,
+    aggregate: (items) => items[items.length - 1],
+  });
+  context.after(() => queue.close());
+
+  queue.push({ actions: 1 });
+  assert.equal(
+    binaryFrames(peerSocket, MultiplayerMessageType.inputBatch).length,
+    1,
+    "leadingEdge flushes idle input synchronously on push()",
+  );
+
+  queue.push({ actions: 2 });
+  assert.equal(
+    binaryFrames(peerSocket, MultiplayerMessageType.inputBatch).length,
+    1,
+    "burst input within intervalMs waits for trailing throttle edge",
+  );
+
+  await new Promise((r) => setTimeout(r, 38));
+  assert.equal(
+    binaryFrames(peerSocket, MultiplayerMessageType.inputBatch).length,
+    2,
+    "trailing input flushes at sub-50ms intervalMs (20ms)",
+  );
+});
+
 async function connectedRoom(input: {
   seat: number;
   hostSeat: number;
+  statePublishIntervalMs?: number;
   roster?: Array<{ seat: number; userId?: string; connected: boolean; canHost: boolean; teamIndex?: number; profile?: Record<string, string | number | boolean> }>;
 }): Promise<{ room: MultiplayerRoom; socket: FakeSocket }> {
   const socket = new FakeSocket();
   const connecting = connectRoom("ws://relay.test/room", "ticket", protocol, {
     connectRetries: 0,
+    statePublishIntervalMs: input.statePublishIntervalMs,
     socketFactory: () => socket as unknown as WebSocket,
   });
   socket.open();
