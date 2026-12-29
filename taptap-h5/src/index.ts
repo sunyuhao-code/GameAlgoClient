@@ -1043,6 +1043,8 @@ export type {
   MatchJoinOptions,
   MultiplayerAuthority,
   MultiplayerErrorPhase,
+  MultiplayerPresenceEvent,
+  MultiplayerPresenceOptions,
   MultiplayerRoomState,
   MultiplayerRoomMember,
   MultiplayerSocketFactory,

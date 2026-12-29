@@ -11,9 +11,11 @@ export const MultiplayerMessageType = {
   gameEvent: 6,
   hostRecovery: 7,
   inputAck: 8,
+  presence: 9,
 } as const;
 
 export const RELIABLE_INPUT_FLAG = 1;
+export const PRESENCE_CLEAR_FLAG = 8;
 
 export type MultiplayerFrame = {
   type: number;
