@@ -47,13 +47,16 @@ jobs:
       - run: npm run check:douyin
       - run: npm run check:douyin:pack
 
+      - run: npm run check:cocos
+      - run: npm run check:cocos:pack
+
       - name: Publish GamePropel packages and the legacy Web entry
         shell: bash
         run: |
           set -euo pipefail
           # Publish the independent host packages before the legacy entry, which uses its
           # existing trusted publisher in the old npm organization.
-          for package_directory in taptap-h5 wechat crazygames douyin web; do
+          for package_directory in taptap-h5 wechat crazygames douyin cocos web; do
             package_name="$(node -p "require('./$package_directory/package.json').name")"
             package_version="$(node -p "require('./$package_directory/package.json').version")"
             if npm view "$package_name@$package_version" version >/dev/null 2>&1; then
