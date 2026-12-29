@@ -905,6 +905,25 @@ test("L3 room negotiates kt1/delta1 features, decodes key-table full/delta share
     socket.sent.some((v) => typeof v === "string" && JSON.parse(v).type === "resync"),
     "client must send resync when delta baseRevision mismatches",
   );
+
+  // __proto__ as an own key must be decoded/patched as an own enumerable property without mutating prototype
+  socket.receive(JSON.stringify({ type: "key_table", reset: true, keys: ["__proto__", "polluted", "a"] }));
+  // fixmap(2): key0(__proto__) -> fixmap(1){ key1(polluted): 1 }, key2(a): 1
+  const protoFull = new Uint8Array([0x82, 0x00, 0x81, 0x01, 0x01, 0x02, 0x01]);
+  socket.receive(encodeMultiplayerFrame({
+    type: MultiplayerMessageType.sharedState,
+    flags: KEYTABLE_STATE_FLAG,
+    targetSeat: NO_TARGET_SEAT,
+    hostEpoch: 1,
+    sequence: 3,
+    stateRevision: 3,
+    payload: protoFull,
+  }).buffer);
+  const protoDecoded = states[states.length - 1]?.sharedState as Record<string, unknown>;
+  assert.equal(Object.getPrototypeOf(protoDecoded), Object.prototype);
+  assert.deepEqual(Object.keys(protoDecoded), ["__proto__", "a"]);
+  assert.equal("polluted" in protoDecoded, false);
+  assert.deepEqual(Object.getOwnPropertyDescriptor(protoDecoded, "__proto__")?.value, { polluted: 1 });
 });
 
 async function connectedRoom(input: {

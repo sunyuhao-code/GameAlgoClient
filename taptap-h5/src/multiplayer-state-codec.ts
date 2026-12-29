@@ -41,6 +41,23 @@ function isSparseArrayPatch(value: unknown): value is StateSparseArrayPatch {
   );
 }
 
+function setOwnProperty(obj: Record<string, unknown>, key: string, value: unknown): void {
+  if (key === "__proto__") {
+    Object.defineProperty(obj, key, {
+      value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  } else {
+    obj[key] = value;
+  }
+}
+
+function hasOwn(obj: Record<string, unknown>, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value) && !isSparseArrayPatch(value);
 }
@@ -51,7 +68,7 @@ function clonePlainValue(value: unknown, depth: number): unknown {
   const src = value as Record<string, unknown>;
   const dst: Record<string, unknown> = {};
   for (const key of Object.keys(src)) {
-    if (src[key] !== undefined) dst[key] = clonePlainValue(src[key], depth + 1);
+    if (src[key] !== undefined) setOwnProperty(dst, key, clonePlainValue(src[key], depth + 1));
   }
   return dst;
 }
@@ -73,13 +90,19 @@ export function applyStatePatch(prev: unknown, patch: unknown, depth = 0): unkno
     return out;
   }
   const patchObj = patch as Record<string, unknown>;
-  const out: Record<string, unknown> = isPlainObject(prev) ? { ...prev } : {};
+  const out: Record<string, unknown> = {};
+  if (isPlainObject(prev)) {
+    for (const key of Object.keys(prev)) {
+      setOwnProperty(out, key, prev[key]);
+    }
+  }
   for (const key of Object.keys(patchObj)) {
     const val = patchObj[key];
     if (val === STATE_DELETE_SENTINEL) {
       delete out[key];
     } else {
-      out[key] = applyStatePatch(out[key], val, depth + 1);
+      const existing = hasOwn(out, key) ? out[key] : undefined;
+      setOwnProperty(out, key, applyStatePatch(existing, val, depth + 1));
     }
   }
   return out;
@@ -145,7 +168,7 @@ export function decodeKeyTableValue(data: Uint8Array, keyTable: readonly string[
       const obj: Record<string, unknown> = {};
       for (let i = 0; i < len; i += 1) {
         const k = readKey();
-        obj[k] = readVal(depth + 1);
+        setOwnProperty(obj, k, readVal(depth + 1));
       }
       return obj;
     }
@@ -191,7 +214,7 @@ export function decodeKeyTableValue(data: Uint8Array, keyTable: readonly string[
         const obj: Record<string, unknown> = {};
         for (let i = 0; i < len; i += 1) {
           const k = readKey();
-          obj[k] = readVal(depth + 1);
+          setOwnProperty(obj, k, readVal(depth + 1));
         }
         return obj;
       }
@@ -200,7 +223,7 @@ export function decodeKeyTableValue(data: Uint8Array, keyTable: readonly string[
         const obj: Record<string, unknown> = {};
         for (let i = 0; i < len; i += 1) {
           const k = readKey();
-          obj[k] = readVal(depth + 1);
+          setOwnProperty(obj, k, readVal(depth + 1));
         }
         return obj;
       }
