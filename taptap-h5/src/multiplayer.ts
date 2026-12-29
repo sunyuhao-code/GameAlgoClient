@@ -1,12 +1,17 @@
 import type { MultiplayerProtocol } from "./multiplayer-protocol.ts";
+import { applyStatePatch, decodeKeyTableValue } from "./multiplayer-state-codec.ts";
 import {
   decodeMultiplayerFrame,
+  DELTA_STATE_FLAG,
   encodeMultiplayerFrame,
+  KEYTABLE_STATE_FLAG,
   MultiplayerMessageType,
   NO_TARGET_SEAT,
   RELIABLE_INPUT_FLAG,
   SERVER_HOST_SEAT,
 } from "./multiplayer-wire.ts";
+
+const ROOM_WIRE_FEATURES = ["kt1", "delta1"] as const;
 
 export type MultiplayerSocketFactory = (url: string) => WebSocket;
 
@@ -765,6 +770,9 @@ export class MultiplayerRoom {
   private readonly lastReliableInputSequenceBySeat = new Map<number, number>();
   private reliableInputQueue?: MultiplayerInputQueue;
   private sharedState?: Record<string, unknown>;
+  private sharedStateRevision = 0;
+  private keyTable: string[] = [];
+  private lastResyncSentAt = 0;
   private seatState?: Record<string, unknown>;
   private pendingState?: { sharedState: Record<string, unknown>; seatStates?: Record<number, Record<string, unknown>> };
   private stateTimer?: ReturnType<typeof setTimeout>;
@@ -846,7 +854,7 @@ export class MultiplayerRoom {
     let lastError: GameAlgoMultiplayerError | undefined;
     for (let attempt = 0; attempt <= retries; attempt += 1) {
       try {
-        await this.openSocket({ type: "join", ticket: this.ticket });
+        await this.openSocket({ type: "join", ticket: this.ticket, features: [...ROOM_WIRE_FEATURES] });
         return;
       } catch (error) {
         lastError = asMultiplayerError(error, "room_join", "room_connection_failed", true);
@@ -1043,7 +1051,17 @@ export class MultiplayerRoom {
           }
           return;
         }
-        const data = event.data instanceof ArrayBuffer ? event.data : event.data instanceof Blob ? event.data.arrayBuffer() : Promise.resolve(event.data as ArrayBuffer);
+        if (event.data instanceof ArrayBuffer) {
+          void this.onBinary(event.data).catch((error) => this.emit("error", asError(error)));
+          return;
+        }
+        if (ArrayBuffer.isView(event.data)) {
+          const view = event.data as ArrayBufferView;
+          void this.onBinary(new Uint8Array(view.buffer, view.byteOffset, view.byteLength))
+            .catch((error) => this.emit("error", asError(error)));
+          return;
+        }
+        const data = event.data instanceof Blob ? event.data.arrayBuffer() : Promise.resolve(event.data as ArrayBuffer);
         void Promise.resolve(data).then((buffer) => {
           if (this.socket === socket) return this.onBinary(buffer);
         }).catch((error) => this.emit("error", asError(error)));
@@ -1098,11 +1116,17 @@ export class MultiplayerRoom {
     this.isHost = this.authority === "host" && this.seat === this.hostSeat;
     this.hostYieldPending = false;
     this.sessionToken = String(message.sessionToken);
+    this.keyTable = [];
+    this.sharedStateRevision = 0;
     this.reconnectStartedAt = undefined;
     this.reconnectAttempt = 0;
   }
 
   private async onControl(message: Record<string, unknown>): Promise<void> {
+    if (message.type === "key_table") {
+      this.applyKeyTableSync(message);
+      return;
+    }
     if (message.type === "heartbeat_ack") {
       this.rttMs = updateRttEwma(this.rttMs, message.sentAt);
       return;
@@ -1196,7 +1220,49 @@ export class MultiplayerRoom {
     const frame = decodeMultiplayerFrame(value);
     if (frame.type === MultiplayerMessageType.roomInit) return this.emit("initialized", this.protocol.decodeRoomInit(frame.payload));
     if (frame.type === MultiplayerMessageType.sharedState) {
-      this.sharedState = this.protocol.decodeSharedState(frame.payload);
+      const isKeyTable = (frame.flags & KEYTABLE_STATE_FLAG) !== 0;
+      const isDelta = (frame.flags & DELTA_STATE_FLAG) !== 0;
+      if (!isKeyTable && !isDelta) {
+        this.sharedState = this.protocol.decodeSharedState(frame.payload);
+        this.sharedStateRevision = frame.stateRevision;
+        return this.emitState(frame.stateRevision);
+      }
+      if (isDelta) {
+        if (this.sharedState === undefined || frame.sequence !== this.sharedStateRevision) {
+          this.requestResync();
+          return;
+        }
+        let patch: unknown;
+        try {
+          patch = decodeKeyTableValue(frame.payload, this.keyTable);
+        } catch (error) {
+          if (error instanceof Error && error.message === "key_table_out_of_sync") {
+            this.requestResync();
+            return;
+          }
+          throw error;
+        }
+        try {
+          this.sharedState = applyStatePatch(this.sharedState, patch) as Record<string, unknown>;
+        } catch {
+          this.requestResync();
+          return;
+        }
+        this.sharedStateRevision = frame.stateRevision;
+        return this.emitState(frame.stateRevision);
+      }
+      let decoded: unknown;
+      try {
+        decoded = decodeKeyTableValue(frame.payload, this.keyTable);
+      } catch (error) {
+        if (error instanceof Error && error.message === "key_table_out_of_sync") {
+          this.requestResync();
+          return;
+        }
+        throw error;
+      }
+      this.sharedState = decoded as Record<string, unknown>;
+      this.sharedStateRevision = frame.stateRevision;
       return this.emitState(frame.stateRevision);
     }
     if (frame.type === MultiplayerMessageType.seatState) {
@@ -1323,6 +1389,33 @@ export class MultiplayerRoom {
     }
   }
 
+  private applyKeyTableSync(message: Record<string, unknown>): void {
+    const incoming = Array.isArray(message.keys)
+      ? message.keys.filter((item): item is string => typeof item === "string")
+      : [];
+    if (message.reset === true) {
+      this.keyTable = incoming;
+      return;
+    }
+    const from = Number(message.from);
+    if (Number.isInteger(from) && from === this.keyTable.length) {
+      this.keyTable.push(...incoming);
+      return;
+    }
+    this.requestResync();
+  }
+
+  private requestResync(): void {
+    const now = Date.now();
+    if (now - this.lastResyncSentAt < 250 || this.socket?.readyState !== 1) return;
+    this.lastResyncSentAt = now;
+    try {
+      this.sendControl({ type: "resync" });
+    } catch {
+      // Best-effort resync request.
+    }
+  }
+
   private scheduleReconnect(): void {
     const startedAt = this.reconnectStartedAt ?? Date.now();
     this.reconnectStartedAt = startedAt;
@@ -1338,7 +1431,7 @@ export class MultiplayerRoom {
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = undefined;
       if (this.closed || !this.reconnectEnabled || !this.sessionToken) return;
-      void this.openSocket({ type: "resume", sessionToken: this.sessionToken }).catch(() => {
+      void this.openSocket({ type: "resume", sessionToken: this.sessionToken, features: [...ROOM_WIRE_FEATURES] }).catch(() => {
         if (!this.closed && this.reconnectEnabled) this.scheduleReconnect();
       });
     }, delayMs);

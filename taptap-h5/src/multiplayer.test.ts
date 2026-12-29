@@ -9,9 +9,13 @@ import {
 } from "./multiplayer.ts";
 import {
   decodeMultiplayerFrame,
+  DELTA_STATE_FLAG,
   encodeMultiplayerFrame,
+  KEYTABLE_STATE_FLAG,
   MultiplayerMessageType,
+  NO_TARGET_SEAT,
   RELIABLE_INPUT_FLAG,
+  SERVER_HOST_SEAT,
 } from "./multiplayer-wire.ts";
 
 const protocol = defineMultiplayerProtocol({
@@ -835,6 +839,72 @@ test("yieldHost suppresses in-flight host writes until migration resolves and re
   socket.receive(JSON.stringify({ type: "error", code: "no_host_candidate" }));
   room.publishState({ sharedState: { score: 4 } });
   assert.ok(socket.sent.length > sentRightAfterYield, "host should resume publishing after no_host_candidate");
+});
+
+test("L3 room negotiates kt1/delta1 features, decodes key-table full/delta sharedState, and auto-resyncs on mismatch", async (context) => {
+  const { room, socket } = await connectedRoom({ seat: 0, hostSeat: SERVER_HOST_SEAT });
+  context.after(() => room.disconnect({ reconnect: false, skipLeaveMessage: true }));
+
+  const joinMsg = JSON.parse(socket.sent[0] as string) as { type: string; features?: string[] };
+  assert.equal(joinMsg.type, "join");
+  assert.deepEqual(joinMsg.features, ["kt1", "delta1"]);
+
+  const states: Array<{ sharedState?: Record<string, unknown>; stateRevision: number }> = [];
+  room.onState((st) => states.push(st));
+
+  // Server sends initial key_table(reset: true) + kt1 full frame: { tick: 1, players: [{ x: 10.5, score: 0 }] }
+  socket.receive(JSON.stringify({ type: "key_table", reset: true, keys: ["tick", "players", "x", "score"] }));
+  // fixmap(2): key0(tick)->1, key1(players)->fixarray(1)[fixmap(2): key2(x)->scaled10(105), key3(score)->0]
+  const fullPayload = new Uint8Array([0x82, 0x00, 0x01, 0x01, 0x91, 0x82, 0x02, 0xc4, 0x00, 0x69, 0x03, 0x00]);
+  socket.receive(encodeMultiplayerFrame({
+    type: MultiplayerMessageType.sharedState,
+    flags: KEYTABLE_STATE_FLAG,
+    targetSeat: NO_TARGET_SEAT,
+    hostEpoch: 1,
+    sequence: 1,
+    stateRevision: 1,
+    payload: fullPayload,
+  }).buffer);
+  assert.equal(states.length, 1);
+  assert.deepEqual(states[0]?.sharedState, { tick: 1, players: [{ x: 10.5, score: 0 }] });
+
+  // Server appends new key "winner" (ID 4) and sends delta frame against baseRev=1 -> rev=2:
+  // { tick: 2, players: sparseArray([0 -> { x: 12.0 }]), winner: 0 }
+  socket.receive(JSON.stringify({ type: "key_table", from: 4, keys: ["winner"] }));
+  const deltaPayload = new Uint8Array([
+    0x83,
+    0x00, 0x02, // tick: 2
+    0x01, 0xc5, 0x01, 0x00, 0x81, 0x02, 0x0c, // players: sparse[1]: idx=0 -> { x: 12 }
+    0x04, 0x00, // winner: 0
+  ]);
+  socket.receive(encodeMultiplayerFrame({
+    type: MultiplayerMessageType.sharedState,
+    flags: KEYTABLE_STATE_FLAG | DELTA_STATE_FLAG,
+    targetSeat: NO_TARGET_SEAT,
+    hostEpoch: 1,
+    sequence: 1, // baseRevision
+    stateRevision: 2,
+    payload: deltaPayload,
+  }).buffer);
+  assert.equal(states.length, 2);
+  assert.deepEqual(states[1]?.sharedState, { tick: 2, players: [{ x: 12, score: 0 }], winner: 0 });
+
+  // Stale/gapped delta (baseRevision=99 !== 2) must NOT corrupt state and must send { type: "resync" }
+  socket.sent.length = 0;
+  socket.receive(encodeMultiplayerFrame({
+    type: MultiplayerMessageType.sharedState,
+    flags: KEYTABLE_STATE_FLAG | DELTA_STATE_FLAG,
+    targetSeat: NO_TARGET_SEAT,
+    hostEpoch: 1,
+    sequence: 99,
+    stateRevision: 100,
+    payload: deltaPayload,
+  }).buffer);
+  assert.equal(states.length, 2, "mismatched delta must be ignored");
+  assert.ok(
+    socket.sent.some((v) => typeof v === "string" && JSON.parse(v).type === "resync"),
+    "client must send resync when delta baseRevision mismatches",
+  );
 });
 
 async function connectedRoom(input: {
