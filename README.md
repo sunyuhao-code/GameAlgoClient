@@ -1,6 +1,6 @@
 # GameGrowth Client
 
-本仓库是 GameGrowth（原 GamePropel / GameAlgo）的公开客户端仓库，包含 iOS SDK、Android SDK、微信小游戏 SDK、CrazyGames SDK、TapTap H5 SDK、TapTap Maker / Lua SDK、Godot SDK、底层 TypeScript HTTP helper 和协议定义。现有 H5 SDK 统一归为 TapTap H5；其他小游戏宿主使用独立 SDK，共享协议与底层核心逻辑。CLI 在独立的 [GameAlgoCli 仓库](https://github.com/sunyuhao-code/GameAlgoCli)维护和发布。
+本仓库是 GameGrowth（原 GamePropel / GameAlgo）的公开客户端仓库，包含 iOS SDK、Android SDK、Unity SDK、Cocos Creator 3.x SDK、微信小游戏 SDK、抖音小游戏 SDK、CrazyGames SDK、TapTap H5 SDK、TapTap Maker / Lua SDK、Godot SDK、底层 TypeScript HTTP helper 和协议定义。现有 H5 SDK 统一归为 TapTap H5；其他小游戏宿主使用独立 SDK，共享协议与底层核心逻辑。CLI 在独立的 [GameAlgoCli 仓库](https://github.com/sunyuhao-code/GameAlgoCli)维护和发布。
 
 产品能力、接入流程、埋点、实验、报表与优化方法由服务端在线文档统一维护，不在本仓库保留副本。
 
@@ -95,6 +95,8 @@ web/        旧 @gamealgo/web 兼容入口
 wechat/     微信小游戏 SDK（@gamepropel/sdk-wechat）
 crazygames/ CrazyGames HTML5 SDK（@gamepropel/sdk-crazygames）
 douyin/     抖音小游戏 SDK（@gamepropel/sdk-douyin）
+cocos/      Cocos Creator 3.x 全平台统一 SDK（@gamepropel/sdk-cocos）
+unity/      Unity Android / iOS UPM SDK（com.gamepropel.sdk）
 rest-api/   底层 TypeScript HTTP helper 和协议示例
 lua/        TapTap Maker / Lua SDK
 godot/      Godot 4 GDScript SDK
@@ -150,7 +152,7 @@ Android 模拟器／真机的 instrumentation 命令见 `android/README.md`；We
 
 Android AAR、Godot 发布包（`gamealgo-godot-<version>.zip`，含 iOS / Android 运行时二进制）和 Web npm 包由语义化版本 tag（`v1.2.3` 或 `1.2.3`）触发 `.github/workflows/release.yml` 构建，并附加到对应 GitHub Release。三个平台在各自的 runner 上并行构建，由同一个 `publish` job 统一发布。任一平台构建失败就不会发布，不会留下只有一部分产物的 Release。
 
-GitHub Release 成功后，独立的 `.github/workflows/publish.yml` 使用 `environment: npm` 和 OIDC trusted publishing，按顺序发布 `@gamepropel/sdk-taptap-h5`、`@gamepropel/sdk-wechat`、`@gamepropel/sdk-crazygames`、`@gamepropel/sdk-douyin` 和 `@gamealgo/web` 兼容入口。TapTap H5 与旧 Web 兼容包版本一致，兼容包精确依赖同版本的 TapTap H5 包；微信、CrazyGames 和抖音包版本独立，已发布版本会安全跳过。整仓 Release tag 与 npm 包版本独立。五个 npm 包都需要把 `sunyuhao-code/GameAlgoClient`、`publish.yml` 和 `npm` environment 配置为 trusted publisher；新包首次创建时先完成 npm 侧初始化。
+GitHub Release 成功后，独立的 `.github/workflows/publish.yml` 使用 `environment: npm` 和 OIDC trusted publishing，按顺序发布 `@gamepropel/sdk-taptap-h5`、`@gamepropel/sdk-wechat`、`@gamepropel/sdk-crazygames`、`@gamepropel/sdk-douyin`、`@gamepropel/sdk-cocos` 和 `@gamealgo/web` 兼容入口。TapTap H5 与旧 Web 兼容包版本一致，兼容包精确依赖同版本的 TapTap H5 包；微信、CrazyGames、抖音和 Cocos 包版本独立，已发布版本会安全跳过。整仓 Release tag 与 npm 包版本独立。六个 npm 包都需要把 `sunyuhao-code/GameAlgoClient`、`publish.yml` 和 `npm` environment 配置为 trusted publisher；新包首次创建时先完成 npm 侧初始化。
 
 仅更新 JavaScript npm 包时，在 **Publish JavaScript npm** 工作流上手动运行 `workflow_dispatch` 即可，无需创建整仓 Release tag 或重发原生平台产物。Maker / Lua SDK 从仓库源码同步，不依赖 npm 发布。
 
@@ -168,3 +170,6 @@ CrazyGames 独立客户端使用 `platform=crazygames`，见 [接入文档](./cr
 抖音小游戏客户端见 [接入说明](./douyin/README.md) 和 [服务端对接](./douyin/SERVER_HANDOFF.md)。
 该包通过相同的 GitHub trusted publisher 流程发布；广告关闭计数包含宿主的分享兜底。
 目前完成本地协议及安装验证，抖音 IDE 和真机验证待账号、AppID 和广告位准备后进行。
+
+Cocos Creator 3.x 统一客户端（`@gamepropel/sdk-cocos`）见 [接入说明](./cocos/README.md) 和 [启动示例](./cocos/examples/GamePropelBootstrap.ts)。
+该包按运行环境自动路由到 TapTap H5 / Web（`platform=web`）、微信小游戏（`platform=wechat`）、抖音小游戏（`platform=douyin`）与 Android / iOS 原生 JSB 桥接（`platform=android|ios`），支持配置实验、DDA、事件埋点、激励广告、云存档、排行榜与实时联机；包通过相同的 GitHub trusted publisher 流程发布。
