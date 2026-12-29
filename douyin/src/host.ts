@@ -1,4 +1,5 @@
 import type { RewardVideoHost } from "../../rest-api/src/reward-video-ad.ts";
+import type { MiniGameSocketTask } from "../../taptap-h5/src/minigame-socket.ts";
 
 export type DouyinNetworkStatus = { isConnected: boolean; networkType?: string };
 export type DouyinHost = {
@@ -25,6 +26,7 @@ export type DouyinHost = {
   onNetworkStatusChange?: (callback: (status: DouyinNetworkStatus) => void) => void;
   offNetworkStatusChange?: (callback: (status: DouyinNetworkStatus) => void) => void;
   createRewardedVideoAd?: RewardVideoHost["createRewardedVideoAd"];
+  connectSocket?: (options: { url: string }) => MiniGameSocketTask;
 };
 
 export function getDouyinHost(explicit?: DouyinHost): DouyinHost {

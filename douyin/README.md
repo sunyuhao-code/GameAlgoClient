@@ -1,7 +1,7 @@
 # GameGrowth 抖音小游戏 SDK
 
 独立包 `@gamepropel/sdk-douyin`，入口 `GamePropelDouyinClient`。
-支持 `tt` 原生网络、存储、生命周期、参数/JSON 配置及激励广告。
+支持 `tt` 原生网络、存储、生命周期、参数/JSON 配置、激励广告、云服务（L1 云存档 / `ManagedCloudSave` / 共享 KV / 短码分享 / L2 云函数 / 排行榜）及轻实时联机（`client.matchmaking` / `client.connectRoom`，自动适配 `tt.connectSocket`）。
 没有浏览器 fetch/DOM、Node、QuickJS/WASM 或其他宿主 SDK 的运行时依赖。
 
 ## 已有进度玩家
@@ -31,7 +31,7 @@ gamePropel.waitForReady(5000).then(ready => {
 ```
 
 正式使用需要服务端接受 `platform=douyin`，并在抖音开发者后台配置 HTTPS
-request 合法域名。`tt.request` 使用对象类型的 JSON data 和 `dataType=string`；
+request 合法域名（使用实时联机时同时配置 `socket` 合法域名）。`tt.request` 使用对象类型的 JSON data 和 `dataType=string`；
 SDK 保留 URL 路径前缀及 `X-GameAlgo-Key`，不尝试伪装成微信或 TapTap 平台。
 设备信息由 `tt.getSystemInfoSync()` 提供，游戏 AppID 来自
 `tt.getEnvInfoSync().microapp.appId`，不会由调用方参数或 URL 猜测。

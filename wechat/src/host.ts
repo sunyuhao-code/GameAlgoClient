@@ -1,4 +1,5 @@
 import type { RewardVideoHost } from "../../rest-api/src/reward-video-ad.ts";
+import type { MiniGameSocketTask } from "../../taptap-h5/src/minigame-socket.ts";
 
 export type WechatRequestResult = { statusCode: number; data: unknown; header?: Record<string, unknown> };
 export type WechatNetworkStatus = { isConnected: boolean; networkType?: string };
@@ -32,6 +33,7 @@ export type WechatHost = {
   onNetworkStatusChange?: (callback: (result: WechatNetworkStatus) => void) => void;
   offNetworkStatusChange?: (callback: (result: WechatNetworkStatus) => void) => void;
   createRewardedVideoAd?: RewardVideoHost["createRewardedVideoAd"];
+  connectSocket?: (options: { url: string }) => MiniGameSocketTask;
 };
 
 export function getWechatHost(explicit?: WechatHost): WechatHost {
