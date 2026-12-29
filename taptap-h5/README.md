@@ -763,7 +763,9 @@ const myLastWeek = await gameAlgo.getMyRank("endless_score", {
 
 Managed L1 Cloud Storage (saves, shared KV, short-code shares), L2 Cloud Actions (Rust QuickJS sandbox), and L3 Server-Authoritative Rooms require a **Pro or Enterprise** organization plan in **both `prod` and `test` (`isDebug: true`)** environments (Free plans receive HTTP `403 forbidden` with `details.feature = "cloud_backend"`).
 
-Use `https://gamegrowth.dirichlet.cn` (domestic) or `https://gamegrowth.dirichlet.ai` (global) as `baseUrl` (or pass `cloudBaseUrl` separately):
+Use `https://game-algo-sdk.dictapis.cn` (domestic TapTap H5 network allowlist; do **not** use `https://gamegrowth.dirichlet.cn` inside TapTap H5 mini-games or the host WebView will block requests with `Load failed`) or `https://gamegrowth.dirichlet.ai` (global) as `baseUrl` (or pass `cloudBaseUrl` separately).
+
+> **Cross-device / reinstall cloud save binding (`2.9.1+`)**: Configure the game's TapTap MiniApp ID and MiniApp Secret once via `gamegrowth cloud-auth taptap set --miniapp-id <tapmc...> --secret-stdin` (or in Dashboard → Game Settings). The SDK will then silently run `tap.login()`, exchange a 24-hour signed `X-GameAlgo-Cloud-Token` for the player's TapTap `openid`, and automatically adopt existing anonymous `userId` cloud saves on first read without overwriting newer account saves.
 
 ```ts
 // L1 (Recommended): Managed Cloud Save — local-first + TapTap native FS A/B backup +
