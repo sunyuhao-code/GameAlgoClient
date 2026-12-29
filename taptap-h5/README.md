@@ -658,16 +658,32 @@ expose the server-assigned teams. A member Lobby snapshot includes each
 member's game-scoped `userId`; public listings do not expose member identity.
 Lobby metadata is immutable, limited to 16 scalar fields and 512 encoded bytes.
 
-Non-host players send only aggregated input. The host publishes complete
-public and per-seat snapshots at up to 10 Hz and a self-contained recovery
-snapshot at up to 1 Hz. The SDK handles `hostEpoch`, reconnect and migration
-handshakes. Multiplayer does not emit analytics events automatically.
+Non-host players send only aggregated input. By default the host publishes
+complete public and per-seat snapshots at up to 10 Hz (`statePublishIntervalMs: 100`)
+and a self-contained recovery snapshot at up to 1 Hz; real-time action/party
+games can pass `statePublishIntervalMs: 33` (up to 30 Hz) to `connectRoom()`.
+The SDK handles `hostEpoch`, reconnect and migration handshakes. Multiplayer
+does not emit analytics events automatically.
 
 Use the default `latest` input delivery for transient controls where only the
-newest aggregate matters. Turn-based actions that must survive a pause or a
-short disconnect can opt into acknowledged, at-least-once delivery:
+newest aggregate matters. `delivery: "latest"` automatically deduplicates identical
+consecutive aggregated payloads (`dedupe: true` by default) so idle movement/state
+loops do not waste worker CPU or block L3 hibernation. For low-latency action/party
+games, set `leadingEdge: true` and `intervalMs` down to `16` ms (e.g. `25` ms) so
+the first idle input flushes synchronously on `push()` while burst inputs stay
+trailing-edge throttled. Turn-based actions that must survive a pause or a short
+disconnect can opt into acknowledged, at-least-once delivery (`dedupe: false` by default):
 
 ```ts
+// Real-time action/party movement (leading-edge immediate flush, 40 Hz cap)
+const move = room.createInputQueue({
+  delivery: "latest",
+  intervalMs: 25,
+  leadingEdge: true,
+  aggregate: (pending) => pending[pending.length - 1],
+});
+
+// Turn-based discrete action (acknowledged, at-least-once delivery)
 const actions = room.createInputQueue({
   delivery: "reliable",
   intervalMs: 50,
@@ -803,10 +819,18 @@ const draw = await gameAlgo.invokeCloudAction<{ prize: string; coins: number }>(
 );
 
 // L3: Server-authoritative multiplayer rooms (`authority: "server"`)
+// For real-time action/party games, use Input-Reactive `onInput` (return `sharedState`
+// immediately on input, optional `onTick` down to 33ms/30Hz) + `leadingEdge: true`
+// input queue + continuous-timeline client-side prediction for single-hop RTT (~37ms).
 import { connectRoom, defineJsonRoomProtocol } from "@gamepropel/sdk-taptap-h5";
 const protocol = defineJsonRoomProtocol({ id: "doudizhu-l3", version: 1 });
 const room = await connectRoom(matchedRoom.relayUrl, matchedRoom.ticket, protocol);
 room.onState(({ sharedState, seatState }) => { /* public table + private hand */ });
 room.onEvent(({ type, payload }) => { /* broadcast or targeted server event */ });
 room.sendInput({ action: "play", cards: ["AS", "AH"] }, { reliable: true });
+
+// Ephemeral open-world / lobby presence (pure Relay memory, 0 worker CPU, does not block 30s L3 hibernation)
+// Built-in canonical dirty-check + 10Hz leading/trailing throttle (safe to call from your frame loop)
+room.setPresence({ x: 120, y: 80, zone: "town", act: "walk" });
+room.onPresence(({ seat, presence, all }) => { /* render nearby peers; presence === null on leave/clear */ });
 ```
