@@ -10,7 +10,7 @@ export type WechatHost = {
   }) => void;
   request(options: {
     url: string;
-    method: "GET" | "POST";
+    method: "GET" | "POST" | "PUT" | "DELETE";
     data?: string;
     header?: Record<string, string>;
     timeout: number;

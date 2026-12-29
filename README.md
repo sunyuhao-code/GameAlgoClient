@@ -60,6 +60,7 @@ gamegrowth experiment run create --help
 ## SDK 入口
 
 - [Unity SDK（Android / iOS）](./unity/README.md)
+- [Cocos Creator 3.x SDK（全平台统一入口）](./cocos/README.md)
 - [iOS SDK](./ios/README.md)
 - [Android SDK](./android/README.md)
 - [微信小游戏 SDK](./wechat/README.md)

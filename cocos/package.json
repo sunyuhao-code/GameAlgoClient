@@ -1,0 +1,39 @@
+{
+  "name": "@gamepropel/sdk-cocos",
+  "version": "1.0.0",
+  "description": "GameGrowth unified SDK for Cocos Creator 3.x (TapTap H5/Web, WeChat, Douyin, Android/iOS Native)",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sunyuhao-code/GameAlgoClient.git",
+    "directory": "cocos"
+  },
+  "homepage": "https://github.com/sunyuhao-code/GameAlgoClient/tree/main/cocos#readme",
+  "bugs": {
+    "url": "https://github.com/sunyuhao-code/GameAlgoClient/issues"
+  },
+  "type": "module",
+  "main": "./dist/commonjs/index.js",
+  "module": "./dist/index.js",
+  "types": "./dist/types/cocos/src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/types/cocos/src/index.d.ts",
+      "import": "./dist/index.js",
+      "require": "./dist/commonjs/index.js"
+    }
+  },
+  "files": [
+    "dist/",
+    "native/",
+    "examples/",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "node ../scripts/build-cocos.mjs",
+    "prepack": "npm run build"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "license": "ISC"
+}

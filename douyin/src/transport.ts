@@ -11,7 +11,7 @@ export class GamePropelDouyinTransport {
     if (!Number.isFinite(timeoutMs) || timeoutMs < 1 || timeoutMs > 60_000) throw new Error("Invalid requestTimeoutMs");
     this.fetch = (url, init = {}) => new Promise<GameAlgoHttpResponse>((resolve, reject) => {
       if (this.closed) { reject(new Error("GamePropel client is closed")); return; }
-      if (init.method !== undefined && init.method !== "GET" && init.method !== "POST") { reject(new Error("Unsupported Douyin request method")); return; }
+      if (init.method !== undefined && init.method !== "GET" && init.method !== "POST" && init.method !== "PUT" && init.method !== "DELETE") { reject(new Error("Unsupported Douyin request method")); return; }
       let data: Record<string, unknown> | unknown[] = {};
       try {
         if (init.body) {

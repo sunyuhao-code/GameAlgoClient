@@ -4,7 +4,7 @@ export type DouyinNetworkStatus = { isConnected: boolean; networkType?: string }
 export type DouyinHost = {
   request(options: {
     url: string;
-    method: "GET" | "POST";
+    method: "GET" | "POST" | "PUT" | "DELETE";
     data: Record<string, unknown> | unknown[];
     header?: Record<string, string>;
     timeout: number;

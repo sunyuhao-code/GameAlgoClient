@@ -11,7 +11,7 @@ export class GameAlgoWechatTransport {
     if (!Number.isFinite(timeoutMs) || timeoutMs < 1 || timeoutMs > 120_000) throw new Error("Invalid requestTimeoutMs");
     this.fetch = (url, init = {}) => new Promise<GameAlgoHttpResponse>((resolve, reject) => {
       if (this.closed) { reject(new Error("GameAlgo client is closed")); return; }
-      if (init.method !== undefined && init.method !== "GET" && init.method !== "POST") {
+      if (init.method !== undefined && init.method !== "GET" && init.method !== "POST" && init.method !== "PUT" && init.method !== "DELETE") {
         reject(new Error("Unsupported WeChat request method")); return;
       }
       let settled = false;
