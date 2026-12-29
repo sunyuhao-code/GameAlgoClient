@@ -11,7 +11,7 @@ for (const entry of ["index", "performance", "performance-delivery"]) await buil
   publicDir: false,
   logLevel: "warn",
   build: {
-    outDir: resolve(root, "wechat/dist"), emptyOutDir: entry === "index", target: "es2019", sourcemap: true,
+    outDir: resolve(root, "wechat/dist"), emptyOutDir: entry === "index", target: "es2020", sourcemap: true,
     lib: { entry: resolve(root, `wechat/src/${entry}.ts`) },
     rollupOptions: {
       output: [

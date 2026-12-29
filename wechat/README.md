@@ -5,15 +5,13 @@
 native local storage, `wx.onHide/onShow` and rewarded-video APIs. It fixes
 `platform=wechat`; iOS/Android/desktop are separate `device.os` values.
 
+Version 1.8.0 adds full Cloud Backend APIs (L1 Cloud Save / `createManagedCloudSave`, shared KV, short-code shares, L2 Cloud Actions, Leaderboards) and lightweight real-time multiplayer (`client.matchmaking` and `client.connectRoom`, automatically adapted to `wx.connectSocket` — configure the relay `wss://` hostname under WeChat's `socket` legal domains).
+
 Version 1.2.0 requires `experimentIntegrationVersion` to be an explicit positive integer (`>= 1`) at initialization.
 
 Version 1.1.1 adds optional `isOldUser` at initialization, preserves its first explicit value across restarts, and carries it over when the first config resolves an OpenID identity.
 
-Version 1.1.0 supports events, durable offline queues, foreground time,
-optional first-install OpenID identity, configuration files in JSON and
-parameter-based A/B experiments. It does not
-execute remote JavaScript/WASM, provide multiplayer or retrieve individual ad
-revenue. The TapTap H5 package is a different SDK.
+The SDK supports events, durable offline queues, foreground time, optional first-install OpenID identity, configuration files in JSON, parameter-based A/B experiments, Cloud Backend / Leaderboards, and real-time multiplayer. It does not execute remote JavaScript/WASM or retrieve individual ad revenue. The TapTap H5 package is a different SDK.
 
 The `GameAlgoWechatClient`, `initGameAlgoWechat`, and `GAMEALGO_WECHAT_*` names
 remain aliases for existing integrations. Storage keys and the wire protocol

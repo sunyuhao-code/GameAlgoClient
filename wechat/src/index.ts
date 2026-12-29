@@ -1,13 +1,22 @@
 import { GameAlgoRestClient } from "../../rest-api/src/core-client.ts";
 import { RewardVideoManager, type RewardAdSpace, type RewardAdSpaceOptions } from "../../rest-api/src/reward-video-manager.ts";
 import type { ConfigResponse, FetchConfigOptions, GameAlgoRestClientOptions, GameAlgoUserIdentity, JsonValue } from "../../rest-api/src/types.ts";
+import { createMiniGameSocketFactory } from "../../taptap-h5/src/minigame-socket.ts";
+import {
+  connectRoom as connectRawRoom,
+  GameAlgoMatchmakingClient,
+  type ConnectRoomOptions,
+  type MultiplayerRoom,
+  type MultiplayerSocketFactory,
+} from "../../taptap-h5/src/multiplayer.ts";
+import type { MultiplayerProtocol } from "../../taptap-h5/src/multiplayer-protocol.ts";
 import { getWechatHost, type WechatHost, type WechatNetworkStatus } from "./host.ts";
 import { GameAlgoWechatStorage } from "./storage.ts";
 import { GameAlgoWechatTransport } from "./transport.ts";
 import { isNewWechatIdentity } from "./identity.ts";
 
-export const GAMEALGO_WECHAT_SDK_VERSION = "1.7.0";
-export const GAMEALGO_WECHAT_CAPABILITIES = Object.freeze({ config: true, parameterExperiments: true, remoteScripts: false, multiplayer: false });
+export const GAMEALGO_WECHAT_SDK_VERSION = "1.8.0";
+export const GAMEALGO_WECHAT_CAPABILITIES = Object.freeze({ config: true, parameterExperiments: true, remoteScripts: false, multiplayer: true, cloudBackend: true, leaderboards: true });
 
 export type GameAlgoWechatClientOptions = Omit<GameAlgoRestClientOptions,
   "platform" | "fetchImpl" | "scriptRuntime" | "scriptRuntimeBinaryPath" | "storage" | "sdkVersion" | "eventPersistOnEnqueue"> & {
@@ -18,6 +27,10 @@ export type GameAlgoWechatClientOptions = Omit<GameAlgoRestClientOptions,
   autoSessionLifecycle?: boolean;
   /** Maximum wait for a first-install wx.login code; failure keeps the anonymous ID. */
   wechatLoginTimeoutMs?: number;
+  /** Override the multiplayer controller URL (defaults to baseUrl). */
+  multiplayerControllerUrl?: string;
+  /** Optional custom WebSocket factory for multiplayer (defaults to wx.connectSocket). */
+  multiplayerSocketFactory?: MultiplayerSocketFactory;
 };
 type RefreshOptions = FetchConfigOptions & { preloadConfigFiles?: boolean | string[] };
 
@@ -29,6 +42,8 @@ export class GameAlgoWechatClient extends GameAlgoRestClient {
   private readonly defaultPreload: boolean | string[];
   private readonly autoSessionLifecycle: boolean;
   private readonly ads: RewardVideoManager;
+  private readonly socketFactory?: MultiplayerSocketFactory;
+  readonly matchmaking: GameAlgoMatchmakingClient;
   private readonly releases: Array<() => void> = [];
   private background = false;
   private closed = false;
@@ -48,6 +63,7 @@ export class GameAlgoWechatClient extends GameAlgoRestClient {
     this.tracker.recordBackgroundEntered();
     this.endSessionSnapshot();
     this.flushInBackground();
+    void this.flushManagedCloudSaves("wechat_hide");
   };
   private readonly onShow = (): void => {
     if (this.closed) return;
@@ -63,7 +79,10 @@ export class GameAlgoWechatClient extends GameAlgoRestClient {
     if (rotated || (wasHidden && !this.snapshotValue().config)) void this.refresh({ forceRefresh: true }).catch(() => undefined);
   };
   private readonly onNetwork = (result: WechatNetworkStatus): void => {
-    if (!this.closed && result.isConnected) this.flushInBackground();
+    if (!this.closed && result.isConnected) {
+      this.flushInBackground();
+      void this.flushManagedCloudSaves("online");
+    }
   };
 
   constructor(options: GameAlgoWechatClientOptions) {
@@ -107,6 +126,19 @@ export class GameAlgoWechatClient extends GameAlgoRestClient {
         return this.tracker.trackAdPlacement(id, 0, "wechat", { ...payload, revenueStatus: "unavailable" });
       },
     });
+    this.socketFactory = options.multiplayerSocketFactory
+      ?? (typeof host.connectSocket === "function" ? createMiniGameSocketFactory(host) : undefined);
+    this.matchmaking = new GameAlgoMatchmakingClient({
+      apiBaseUrl: options.baseUrl,
+      gameKey: options.gameKey,
+      controllerUrl: options.multiplayerControllerUrl,
+      fetchImpl: transport.fetch as unknown as typeof fetch,
+      socketFactory: this.socketFactory,
+      identity: async (userId, sessionId) => ({
+        userId: (await this.userIdentity(userId)).userId,
+        sessionId: sessionId?.trim() || this.tracker.currentSessionId(),
+      }),
+    });
     if (options.autoLifecycle !== false) {
       this.subscribe(() => host.onHide?.(this.onHide), () => host.offHide?.(this.onHide));
       this.subscribe(() => host.onShow?.(this.onShow), () => host.offShow?.(this.onShow));
@@ -120,9 +152,20 @@ export class GameAlgoWechatClient extends GameAlgoRestClient {
 
   createAdSpace(options: RewardAdSpaceOptions): RewardAdSpace { return this.ads.createAdSpace(options); }
 
+  connectRoom(
+    relayUrl: string,
+    ticket: string,
+    protocol: MultiplayerProtocol,
+    options: ConnectRoomOptions = {},
+  ): Promise<MultiplayerRoom> {
+    const socketFactory = options.socketFactory ?? this.socketFactory;
+    return connectRawRoom(relayUrl, ticket, protocol, socketFactory ? { ...options, socketFactory } : options);
+  }
+
   async flush(): Promise<void> {
     await this.tracker.flushUrgent();
     await this.tracker.flush();
+    await this.flushManagedCloudSaves("manual_flush");
   }
 
   /** Pure memory read; explicit session rotation does not reset this lifetime clock. */
@@ -256,6 +299,7 @@ export class GameAlgoWechatClient extends GameAlgoRestClient {
     this.closed = true;
     this.cancelLogin?.();
     this.ads.close();
+    void this.flushManagedCloudSaves("close");
     for (const release of this.releases.splice(0)) { try { release(); } catch { /* Closed guards suppress retained host callbacks. */ } }
     this.tracker.close();
     this.transport.close();
@@ -280,6 +324,20 @@ export class GameAlgoWechatClient extends GameAlgoRestClient {
 
 export function initGameAlgoWechat(options: GameAlgoWechatClientOptions): GameAlgoWechatClient { return GameAlgoWechatClient.init(options); }
 
+export function connectRoom(
+  relayUrl: string,
+  ticket: string,
+  protocol: MultiplayerProtocol,
+  options: ConnectRoomOptions = {},
+): Promise<MultiplayerRoom> {
+  if (options.socketFactory || typeof WebSocket !== "undefined") {
+    return connectRawRoom(relayUrl, ticket, protocol, options);
+  }
+  const wxHost = (globalThis as { wx?: WechatHost }).wx;
+  const socketFactory = typeof wxHost?.connectSocket === "function" ? createMiniGameSocketFactory(wxHost) : undefined;
+  return connectRawRoom(relayUrl, ticket, protocol, socketFactory ? { ...options, socketFactory } : options);
+}
+
 function normalizeOs(value?: string): string | undefined {
   const os = value?.trim().toLowerCase();
   if (os === "mac") return "macos";
@@ -294,6 +352,41 @@ function sanitizeDevice(value?: Record<string, JsonValue>): Record<string, JsonV
 
 export { GameAlgoWechatStorage } from "./storage.ts";
 export { GameAlgoWechatTransport } from "./transport.ts";
+export { createMiniGameSocketFactory } from "../../taptap-h5/src/minigame-socket.ts";
+export { defineJsonRoomProtocol, defineMultiplayerProtocol } from "../../taptap-h5/src/multiplayer-protocol.ts";
+export { SERVER_HOST_SEAT } from "../../taptap-h5/src/multiplayer-wire.ts";
+export {
+  GameAlgoMatchmakingClient,
+  GameAlgoMultiplayerError,
+  LobbyHandle,
+  MatchHandle,
+  MultiplayerInputQueue,
+  MultiplayerRoom,
+} from "../../taptap-h5/src/multiplayer.ts";
+export type { MiniGameSocketHost, MiniGameSocketTask } from "../../taptap-h5/src/minigame-socket.ts";
+export type { JsonRoomProtocolDefinition, MultiplayerFieldSchema, MultiplayerPrimitive, MultiplayerProtocol, MultiplayerProtocolDefinition, MultiplayerStructSchema } from "../../taptap-h5/src/multiplayer-protocol.ts";
+export type {
+  ConnectRoomOptions,
+  CreateLobbyOptions,
+  GameAlgoMatchmakingClientOptions,
+  InputQueueOptions,
+  JoinLobbyOptions,
+  LobbyListOptions,
+  LobbyMetadata,
+  LobbyPage,
+  LobbySnapshot,
+  LobbySummary,
+  MatchedRoom,
+  MatchJoinOptions,
+  MultiplayerAuthority,
+  MultiplayerErrorPhase,
+  MultiplayerPresenceEvent,
+  MultiplayerPresenceOptions,
+  MultiplayerRoomMember,
+  MultiplayerRoomState,
+  MultiplayerSocketFactory,
+  PlayerProfile,
+} from "../../taptap-h5/src/multiplayer.ts";
 export type { WechatHost } from "./host.ts";
 export type { RewardAdSpace as GameAlgoWechatRewardAdSpace, RewardAdSpaceOptions as GameAlgoWechatRewardAdSpaceOptions, RewardVideoAdCallbacks as GameAlgoWechatRewardVideoAdCallbacks, RewardVideoCloseResult as GameAlgoWechatRewardVideoCloseResult } from "../../rest-api/src/reward-video-manager.ts";
 export type {
@@ -356,6 +449,22 @@ export type {
   LeaderboardSubmitPeriodResult,
   LeaderboardSubmitResponse,
   LeaderboardUpdateStrategy,
+  ManagedCloudSave,
+  ManagedCloudSaveCloudStatus,
+  ManagedCloudSaveConflict,
+  ManagedCloudSaveDiagnostics,
+  ManagedCloudSaveFlushResult,
+  ManagedCloudSaveLoadResult,
+  ManagedCloudSaveMergeContext,
+  ManagedCloudSaveMergeDecision,
+  ManagedCloudSaveNativeBackupAdapter,
+  ManagedCloudSaveOptions,
+  ManagedCloudSavePayloadFieldSize,
+  ManagedCloudSavePayloadWarning,
+  ManagedCloudSaveSetResult,
+  ManagedCloudSaveSource,
+  ManagedCloudSaveSourceMeta,
+  ManagedCloudSaveSyncState,
 } from "../../rest-api/src/types.ts";
 
 /** Brand aliases use the same implementation, identity and durable queue. */

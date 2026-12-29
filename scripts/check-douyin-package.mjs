@@ -15,7 +15,7 @@ const source = await readFile(join(root, "douyin/dist/commonjs/index.js"), "utf8
 assert.doesNotMatch(source, /node:child_process|RustProcessScriptRuntime|quickjs-emscripten|new Worker\(|\b(?:eval|Function|require)\s*\(|\bimport\s*\(/,
   "The Douyin bundle must not load browser, dynamic-code or Node runtimes");
 assert.deepEqual(pkg.dependencies ?? {}, {}, "The standalone Douyin package has no runtime dependencies");
-assert.ok(Buffer.byteLength(source) < 160 * 1024, "The standalone adapter must remain below 160 KiB without a script runtime");
+assert.ok(Buffer.byteLength(source) < 260 * 1024, "The standalone adapter must remain below 260 KiB without a script runtime");
 
 const requests = [];
 const server = createServer(async (request, response) => {
@@ -24,11 +24,27 @@ const server = createServer(async (request, response) => {
   const body = raw ? JSON.parse(raw) : {};
   requests.push({ url: request.url, body, headers: request.headers });
   response.setHeader("content-type", "application/json");
-  response.end(JSON.stringify(request.url.endsWith("/v1/config")
-    ? { contextId: "ctx-douyin-pack", gameId: "pack-test", environment: "live", configVersion: "1", ttlSeconds: 60, configFiles: [], experiments: [
+  if (request.url.endsWith("/v1/config")) {
+    response.end(JSON.stringify({ contextId: "ctx-douyin-pack", gameId: "pack-test", environment: "live", configVersion: "1", ttlSeconds: 60, configFiles: [], experiments: [
       { key: "difficulty", experimentId: "exp-pack", variant: "a", config: { difficulty: 3 } },
-    ] }
-    : { ok: true, accepted: body.events?.length ?? 1, rejected: [] }));
+    ] }));
+  } else if (request.url.includes("/v1/cloud/saves/main")) {
+    if (request.method === "PUT") {
+      response.end(JSON.stringify({ ok: true, slot: "main", revision: 1, updatedAt: "2026-12-29T00:00:00Z", sizeBytes: 18 }));
+    } else if (request.method === "DELETE") {
+      response.end(JSON.stringify({ ok: true, deleted: true, slot: "main" }));
+    } else {
+      response.end(JSON.stringify({ ok: true, exists: true, slot: "main", revision: 1, data: { level: 9 }, updatedAt: "2026-12-29T00:00:00Z" }));
+    }
+  } else if (request.url.includes("/v1/cloud/actions/daily_bonus")) {
+    response.end(JSON.stringify({ ok: true, action: "daily_bonus", result: { gold: 50 }, durationMs: 3 }));
+  } else if (request.url.includes("/v1/leaderboards/high_score/submit")) {
+    response.end(JSON.stringify({ ok: true, boardKey: "high_score", sortOrder: "desc", env: "live", playerId: "dy-player", primaryPeriod: { periodType: "all_time", periodKey: "all_time", rank: 1, score: 1200, isNewBest: true }, periods: [] }));
+  } else if (request.url.includes("/v1/multiplayer/credentials")) {
+    response.end(JSON.stringify({ ok: true, accessToken: "mp-dy-token", controllerUrl: `http://127.0.0.1:${server.address().port}/algo_sdk`, expiresAt: Date.now() + 60_000 }));
+  } else {
+    response.end(JSON.stringify({ ok: true, accepted: body.events?.length ?? 1, rejected: [] }));
+  }
 });
 await new Promise(resolveReady => server.listen(0, "127.0.0.1", resolveReady));
 const values = new Map();
@@ -37,7 +53,7 @@ const nativeFetch = globalThis.fetch;
 const tt = {
   request(options) {
     const controller = new AbortController();
-    void nativeFetch(options.url, { method: options.method, headers: options.header, body: options.method === "POST" ? JSON.stringify(options.data) : undefined, signal: controller.signal })
+    void nativeFetch(options.url, { method: options.method, headers: options.header, body: (options.method === "POST" || options.method === "PUT") ? JSON.stringify(options.data) : undefined, signal: controller.signal })
       .then(async result => options.success({ statusCode: result.status, data: await result.text(), header: Object.fromEntries(result.headers) }))
       .catch(error => options.fail(error));
     return { abort() { controller.abort(); } };
@@ -47,18 +63,35 @@ const tt = {
   removeStorageSync: key => { values.delete(key); },
   onHide: callback => { hide.add(callback); }, offHide: callback => { hide.delete(callback); },
   onShow: callback => { show.add(callback); }, offShow: callback => { show.delete(callback); },
+  connectSocket(options) {
+    socketUrls.push(options.url);
+    const task = {
+      send() {},
+      close() { task._close?.({ code: 1000, reason: "" }); },
+      onOpen(cb) { task._open = cb; queueMicrotask(() => cb({})); },
+      onMessage(cb) { task._message = cb; },
+      onError(cb) { task._error = cb; },
+      onClose(cb) { task._close = cb; },
+    };
+    return task;
+  },
 };
+const socketUrls = [];
 const exports = {};
 runInNewContext(source, {
   module: { exports }, exports, tt, console, setTimeout, clearTimeout, setInterval, clearInterval,
   fetch: undefined, URL: undefined, Headers: undefined, Response: undefined,
-  TextEncoder: undefined, crypto: undefined, Worker: undefined, WebAssembly: undefined,
+  TextEncoder: undefined, TextDecoder: undefined, WebSocket: undefined, Blob: undefined,
+  crypto: undefined, Worker: undefined, WebAssembly: undefined,
   process: undefined, Buffer: undefined, require: undefined, window: undefined, document: undefined,
 }, { filename: "gamepropel-douyin.js", timeout: 5000 });
 let client;
 const directory = await mkdtemp(join(tmpdir(), "gamealgo-douyin-pack-"));
 try {
   assert.equal(exports.GAMEPROPEL_DOUYIN_SDK_VERSION, pkg.version);
+  assert.equal(exports.GAMEPROPEL_DOUYIN_CAPABILITIES.multiplayer, true);
+  assert.equal(exports.GAMEPROPEL_DOUYIN_CAPABILITIES.cloudBackend, true);
+  assert.equal(exports.GAMEPROPEL_DOUYIN_CAPABILITIES.leaderboards, true);
   assert.equal(typeof exports.initGamePropelDouyin, "function");
   client = exports.GamePropelDouyinClient.init({ baseUrl: `http://127.0.0.1:${server.address().port}/algo_sdk`, gameKey: "ga_live_pack_test", experimentIntegrationVersion: 1, eventFlushIntervalMs: 0 });
   assert.equal(await client.waitForReady(), true);
@@ -74,6 +107,24 @@ try {
   assert.ok(requests.flatMap(request => request.body.events ?? []).some(event => event.payload?.level_id === "关卡🙂"));
   assert.ok(requests.flatMap(request => request.body.events ?? []).some(event => event.eventType === "session_end"));
 
+  const saved = await client.putCloudSave("main", { level: 9 });
+  assert.equal(saved.revision, 1);
+  const loaded = await client.getCloudSave("main");
+  assert.equal(loaded.data.level, 9);
+  const deleted = await client.deleteCloudSave("main");
+  assert.equal(deleted.deleted, true);
+  const action = await client.invokeCloudAction("daily_bonus", { day: 1 });
+  assert.equal(action.result.gold, 50);
+  const score = await client.submitScore("high_score", 1200);
+  assert.equal(score.primaryPeriod.rank, 1);
+  const socket = exports.createMiniGameSocketFactory(tt)("wss://relay.example/ws");
+  await new Promise(resolveOpen => socket.addEventListener("open", resolveOpen));
+  assert.equal(socketUrls[0], "wss://relay.example/ws");
+  assert.equal(typeof client.matchmaking.join, "function");
+  assert.equal(typeof client.connectRoom, "function");
+  assert.equal(typeof exports.connectRoom, "function");
+  assert.equal(typeof exports.defineJsonRoomProtocol, "function");
+
   const { stdout } = await run("npm", ["pack", "./douyin", "--ignore-scripts", "--pack-destination", directory, "--json"], { cwd: root });
   const result = JSON.parse(stdout);
   const [packed] = Array.isArray(result) ? result : Object.values(result);
@@ -84,7 +135,7 @@ try {
   await writeFile(join(directory, "cjs.cjs"), `const sdk = require("@gamepropel/sdk-douyin"); if (typeof sdk.GamePropelDouyinClient.init !== "function") throw new Error("Invalid CJS package");`);
   await run(process.execPath, [join(directory, "esm.mjs")]);
   await run(process.execPath, [join(directory, "cjs.cjs")]);
-  await writeFile(join(directory, "types.mts"), `import { GamePropelDouyinClient, type GamePropelDouyinClientOptions } from "@gamepropel/sdk-douyin"; declare const options: GamePropelDouyinClientOptions; const sdk = GamePropelDouyinClient.init(options); sdk.getForegroundTimeMs(); sdk.flush(); sdk.createAdSpace({adUnitId:"type-only"}).show("type-only");`);
+  await writeFile(join(directory, "types.mts"), `import { GamePropelDouyinClient, connectRoom, defineJsonRoomProtocol, type GamePropelDouyinClientOptions } from "@gamepropel/sdk-douyin"; declare const options: GamePropelDouyinClientOptions; const sdk = GamePropelDouyinClient.init(options); sdk.getForegroundTimeMs(); sdk.flush(); sdk.createAdSpace({adUnitId:"type-only"}).show("type-only"); void sdk.putCloudSave("main", { level: 1 }); void sdk.invokeCloudAction("bonus", {}); void sdk.submitScore("board", 10); const proto = defineJsonRoomProtocol({ id: "t", version: 1 }); void sdk.matchmaking.listLobbies({ queueId: "casual", protocolHash: proto.hash }); void sdk.connectRoom("wss://r", "t", proto); void connectRoom("wss://r", "t", proto);`);
   await run(process.execPath, [join(root, "node_modules/typescript/bin/tsc"), "--noEmit", "--strict", "--skipLibCheck", "--lib", "ES2022", "--target", "ES2022", "--module", "NodeNext", join(directory, "types.mts")]);
   console.log(`Douyin package passed: version=${pkg.version}, standalone CJS=${Buffer.byteLength(source)} bytes (gzip=${gzipSync(source).length}), restricted JS host, real HTTP, ESM/CJS install, and types`);
 } finally {
