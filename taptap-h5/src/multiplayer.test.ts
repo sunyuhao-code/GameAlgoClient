@@ -1435,13 +1435,13 @@ test("Phase 2: host approval (joinRequest/admit/kick) and allowHostMigration: fa
   assert.equal(hostRoom.roster.find((m) => m.seat === 1)?.approved, false);
 
   hostRoom.admit(1);
-  assert.ok(hostSocket.sent.some((v) => typeof v === "string" && v === JSON.stringify({ type: "admit", seat: 1 })));
+  assert.ok(hostSocket.sent.some((v) => typeof v === "string" && v === JSON.stringify({ type: "admit", seat: 1, hostEpoch: 1 })));
   hostSocket.receive(JSON.stringify({ type: "member_admitted", seat: 1, userId: "guest-u" }));
   assert.deepEqual(admitted, [1]);
   assert.equal(hostRoom.roster.find((m) => m.seat === 1)?.approved, true);
 
   hostRoom.kick(1, "afk");
-  assert.ok(hostSocket.sent.some((v) => typeof v === "string" && v === JSON.stringify({ type: "kick", seat: 1, reason: "afk" })));
+  assert.ok(hostSocket.sent.some((v) => typeof v === "string" && v === JSON.stringify({ type: "kick", seat: 1, hostEpoch: 1, reason: "afk" })));
   hostSocket.receive(JSON.stringify({ type: "peer_kicked", seat: 1, reason: "afk" }));
   assert.equal(hostRoom.roster.some((m) => m.seat === 1), false);
   assert.deepEqual(peerChanges, [{ type: "peer_kicked", seat: 1, reason: "afk" }]);

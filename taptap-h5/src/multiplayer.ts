@@ -1127,7 +1127,7 @@ export class MultiplayerRoom {
   admit(seat: number): void {
     this.requireHost();
     if (!Number.isInteger(seat) || seat < 0) throw new Error("invalid_target_seat");
-    this.sendControl({ type: "admit", seat });
+    this.sendControl({ type: "admit", seat, hostEpoch: this.hostEpoch });
   }
 
   /** Kicks a seat from a Host room (works for both pending and admitted members). */
@@ -1137,6 +1137,7 @@ export class MultiplayerRoom {
     this.sendControl({
       type: "kick",
       seat,
+      hostEpoch: this.hostEpoch,
       ...(typeof reason === "string" && reason.trim() ? { reason: reason.trim() } : {}),
     });
   }
