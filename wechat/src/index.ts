@@ -354,6 +354,8 @@ export { GameAlgoWechatStorage } from "./storage.ts";
 export { GameAlgoWechatTransport } from "./transport.ts";
 export { createMiniGameSocketFactory } from "../../taptap-h5/src/minigame-socket.ts";
 export { defineJsonRoomProtocol, defineMultiplayerProtocol } from "../../taptap-h5/src/multiplayer-protocol.ts";
+export { BinaryReader, BinaryWriter } from "../../taptap-h5/src/binary-codec.ts";
+export { gunzipBytes, inflateRawBytes } from "../../taptap-h5/src/gzip-inflate.ts";
 export { SERVER_HOST_SEAT } from "../../taptap-h5/src/multiplayer-wire.ts";
 export {
   GameAlgoMatchmakingClient,
@@ -379,6 +381,7 @@ export type {
   MatchedRoom,
   MatchJoinOptions,
   MultiplayerAuthority,
+  MultiplayerChunkEvent,
   MultiplayerErrorPhase,
   MultiplayerEventSendOptions,
   MultiplayerJoinRequestEvent,

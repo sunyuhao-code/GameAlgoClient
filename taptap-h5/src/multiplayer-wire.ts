@@ -12,6 +12,9 @@ export const MultiplayerMessageType = {
   hostRecovery: 7,
   inputAck: 8,
   presence: 9,
+  chunkFull: 10,
+  chunkDelta: 11,
+  chunkEvict: 12,
 } as const;
 
 export const RELIABLE_INPUT_FLAG = 1;
@@ -21,6 +24,7 @@ export const PRESENCE_CLEAR_FLAG = 8;
 export const RAW_BINARY_FLAG = 16;
 export const MULTICAST_MASK_FLAG = 32;
 export const VOLATILE_FLAG = 64;
+export const COMPRESSED_FLAG = 128;
 
 export type MultiplayerFrame = {
   type: number;
@@ -79,4 +83,25 @@ export function decodeMultiplayerFrame(value: ArrayBuffer | Uint8Array): Multipl
     stateRevision: view.getUint32(16, true),
     payload: bytes.subarray(MULTIPLAYER_FRAME_HEADER_BYTES),
   };
+}
+
+export function decodeChunkFramePayload(payload: Uint8Array): { chunkId: number; body: Uint8Array } {
+  if (payload.byteLength < 4) throw new Error("invalid chunk payload");
+  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  return {
+    chunkId: view.getUint32(0, true),
+    body: payload.subarray(4),
+  };
+}
+
+export function decodeChunkEvictPayload(payload: Uint8Array): number[] {
+  if (payload.byteLength < 2) throw new Error("invalid chunk evict payload");
+  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  const count = view.getUint16(0, true);
+  if (payload.byteLength < 2 + count * 4) throw new Error("invalid chunk evict payload");
+  const out: number[] = new Array(count);
+  for (let i = 0; i < count; i++) {
+    out[i] = view.getUint32(2 + i * 4, true);
+  }
+  return out;
 }

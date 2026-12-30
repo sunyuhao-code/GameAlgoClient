@@ -1017,6 +1017,8 @@ function requestBodyBytes(body: BodyInit | null | undefined): number {
 export { GameAlgoBrowserStorage } from "./browser-storage.ts";
 export { defineJsonRoomProtocol, defineMultiplayerProtocol } from "./multiplayer-protocol.ts";
 export { SERVER_HOST_SEAT } from "./multiplayer-wire.ts";
+export { BinaryReader, BinaryWriter } from "./binary-codec.ts";
+export { gunzipBytes, inflateRawBytes } from "./gzip-inflate.ts";
 export {
   connectRoom,
   GameAlgoMatchmakingClient,
@@ -1042,6 +1044,7 @@ export type {
   MatchedRoom,
   MatchJoinOptions,
   MultiplayerAuthority,
+  MultiplayerChunkEvent,
   MultiplayerErrorPhase,
   MultiplayerEventSendOptions,
   MultiplayerJoinRequestEvent,
