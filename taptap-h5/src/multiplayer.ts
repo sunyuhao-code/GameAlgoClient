@@ -2104,7 +2104,7 @@ export class MultiplayerRoom {
   }
 
   private async emitAsync<K extends keyof RoomEventMap>(type: K, value: RoomEventMap[K]): Promise<void> {
-    const results = [...(this.listeners.get(type) ?? [])].map(async (listener) => listener(value as never));
+    const results = Array.from(this.listeners.get(type) ?? []).map(async (listener) => listener(value as never));
     try {
       await Promise.all(results);
     } catch (error) {

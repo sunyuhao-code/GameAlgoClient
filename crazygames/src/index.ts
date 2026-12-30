@@ -5,7 +5,7 @@ import { getCrazyGamesHost, type CrazyGamesHost, type CrazyGamesAdType } from ".
 import { GamePropelCrazyGamesStorage, type GamePropelCrazyGamesStorageOptions } from "./storage.ts";
 import { CrazyGamesTransport } from "./transport.ts";
 
-export const GAMEPROPEL_CRAZYGAMES_SDK_VERSION = "1.6.0";
+export const GAMEPROPEL_CRAZYGAMES_SDK_VERSION = "1.6.1";
 export const GAMEPROPEL_CRAZYGAMES_CAPABILITIES = Object.freeze({
   config: true, parameterExperiments: true, remoteScripts: false, multiplayer: false,
   rewardedAds: true, midgameAds: true, impressionRevenue: false,
@@ -112,7 +112,7 @@ export class GamePropelCrazyGamesClient extends GameAlgoRestClient {
       (file.name.endsWith(".json") || file.contentType?.includes("application/json"))
       && (!Array.isArray(preload) || preload.includes(file.name)));
     const hashes = new Map(jsonFiles.map(file => [file.name, file.hash]));
-    const names = [...new Set(jsonFiles.map(file => file.name))];
+    const names = Array.from(new Set(jsonFiles.map(file => file.name)));
     if (names.length > 0) {
       await Promise.all(names.map(name => this.fetchConfigFile(name, { expectedHash: hashes.get(name), persist: false })));
       await this.persistSnapshot();

@@ -108,7 +108,7 @@ export class DouyinRewardAds {
   close(): void {
     if (this.closed) return;
     this.closed = true;
-    for (const slot of [...this.owned]) {
+    for (const slot of Array.from(this.owned)) {
       slot.owners.delete(this); this.owned.delete(slot);
       if (slot.owners.size === 0 || slot.activeOwner === this) this.destroy(slot);
     }
