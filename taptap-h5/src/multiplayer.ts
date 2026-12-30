@@ -22,12 +22,12 @@ import { gunzipBytes } from "./gzip-inflate.ts";
 import { decodeUtf8, encodeUtf8 } from "../../rest-api/src/utf8.ts";
 import { parseHttpBaseUrl } from "../../rest-api/src/http-url.ts";
 
-const ROOM_INIT_PAYLOAD_LIMIT_BYTES = 16 * 1024;
-const SHARED_STATE_PAYLOAD_LIMIT_BYTES = 16 * 1024;
-const SEAT_STATE_PAYLOAD_LIMIT_BYTES = 4 * 1024;
-const HOST_STATE_PAYLOAD_LIMIT_BYTES = 32 * 1024;
-const INPUT_PAYLOAD_LIMIT_BYTES = 4 * 1024;
-const GAME_EVENT_PAYLOAD_LIMIT_BYTES = 8 * 1024;
+const ROOM_INIT_PAYLOAD_LIMIT_BYTES = 64 * 1024;
+const SHARED_STATE_PAYLOAD_LIMIT_BYTES = 64 * 1024;
+const SEAT_STATE_PAYLOAD_LIMIT_BYTES = 64 * 1024;
+const HOST_STATE_PAYLOAD_LIMIT_BYTES = 128 * 1024;
+const INPUT_PAYLOAD_LIMIT_BYTES = 16 * 1024;
+const GAME_EVENT_PAYLOAD_LIMIT_BYTES = 32 * 1024;
 const PRESENCE_PAYLOAD_LIMIT_BYTES = 1024;
 const ROOM_SNAPSHOT_MAX_BYTES = 2 * 1024 * 1024;
 const ROOM_WIRE_FEATURES = ["kt1", "delta1", "presence1", "binary1", "gzip1", "world1"] as const;
