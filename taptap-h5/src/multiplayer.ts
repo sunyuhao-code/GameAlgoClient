@@ -765,38 +765,28 @@ export type MultiplayerPresenceEvent = {
   all: ReadonlyMap<number, Record<string, unknown>>;
 };
 
-export type MultiplayerBinaryPresenceEvent = {
-  seat: number;
-  data: Uint8Array | null;
-  all: ReadonlyMap<number, Uint8Array>;
-};
-
 export type MultiplayerEventSendOptions = {
   /** Target recipient(s): `"all"` (default), single `{ seat }`, or multicast `{ seats }`. */
   to?: "all" | { seat: number } | { seats: readonly number[] };
-  /** Shorthand alias for `to: { seats }`. */
-  targetSeats?: readonly number[];
   /** Mark frame as volatile so Relay may drop it under egress pressure without blocking reliable traffic. */
   volatile?: boolean;
 };
 
-export type MultiplayerBinaryInputOptions = {
+export type MultiplayerRawSendOptions = {
+  /** Host-only recipient routing: `"all"` (default), single `{ seat }`, or multicast `{ seats }`. */
+  to?: "all" | { seat: number } | { seats: readonly number[] };
+  /** Request reliable delivery with ACK (for non-host peer-to-host frames). */
   reliable?: boolean;
+  /** Mark frame as volatile so Relay may drop it under egress pressure without blocking reliable traffic. */
   volatile?: boolean;
 };
 
-export type MultiplayerBinaryEvent = {
-  data: Uint8Array;
-  fromSeat: number;
-  sequence: number;
-  volatile: boolean;
-};
-
-export type MultiplayerBinaryInput = {
+export type MultiplayerRawMessage = {
   seat: number;
   data: Uint8Array;
   sequence: number;
   reliable: boolean;
+  volatile: boolean;
 };
 
 export type MultiplayerJoinRequestEvent = {
@@ -854,13 +844,11 @@ export type MultiplayerRoomStats = {
 type RoomEventMap = {
   initialized: Record<string, unknown>;
   input: { seat: number; input: Record<string, unknown>; sequence: number };
-  binaryInput: MultiplayerBinaryInput;
   inputAcknowledged: { sequence: number };
   state: MultiplayerRoomState;
   presence: MultiplayerPresenceEvent;
-  binaryPresence: MultiplayerBinaryPresenceEvent;
   event: { type: string; payload: Record<string, unknown> };
-  binaryEvent: MultiplayerBinaryEvent;
+  raw: MultiplayerRawMessage;
   peerChanged: { type: string; seat: number; reason?: string };
   joinRequest: MultiplayerJoinRequestEvent;
   memberAdmitted: MultiplayerMemberAdmittedEvent;
@@ -912,11 +900,6 @@ export class MultiplayerRoom {
     return this.presenceMap;
   }
 
-  /** Latest raw binary presence per seat (when using `setBinaryPresence`). */
-  get binaryPresence(): ReadonlyMap<number, Uint8Array> {
-    return this.binaryPresenceMap;
-  }
-
   private socket?: WebSocket;
   private sessionToken?: string;
   private hostSeat = -1;
@@ -945,12 +928,9 @@ export class MultiplayerRoom {
   private hostStateTimer?: ReturnType<typeof setTimeout>;
   private lastHostStateSentAt = 0;
   private readonly presenceMap = new Map<number, Record<string, unknown>>();
-  private readonly binaryPresenceMap = new Map<number, Uint8Array>();
   private localPresenceValue: Record<string, unknown> | null = null;
-  private localBinaryPresence: Uint8Array | null = null;
   private pendingPresenceBytes?: Uint8Array;
   private pendingPresenceKey: string | null | undefined = undefined;
-  private pendingPresenceRawBinary = false;
   private lastSentPresenceKey: string | null = null;
   private presenceDirty = false;
   private presenceTimer?: ReturnType<typeof setTimeout>;
@@ -1105,32 +1085,29 @@ export class MultiplayerRoom {
   }
 
   /**
-   * Host-only zero-overhead binary event broadcast (up to 8 KiB).
-   * Bypasses JSON/schema encoding; delivered to `onBinaryEvent` on clients supporting `binary1`.
+   * Sends a zero-overhead raw binary frame bypassing JSON/schema encoding.
+   * - Host calls broadcast/multicast up to 8 KiB (`to`: `"all"` | `{ seat }` | `{ seats }`, `volatile`).
+   * - Non-host calls send up to 4 KiB to the Host (`reliable`, `volatile`).
+   * Delivered to `onRaw` on receivers supporting `binary1`.
    */
-  sendBinaryEvent(data: Uint8Array | ArrayBuffer, options: MultiplayerEventSendOptions = {}): void {
-    this.requireHost();
-    if (this.hostYieldPending) return;
+  sendRaw(data: Uint8Array | ArrayBuffer, options: MultiplayerRawSendOptions = {}): number {
     const bytes = toUint8Array(data);
-    const routing = resolveEventRouting(options);
-    if (!routing) return;
-    this.sendFrame(
-      MultiplayerMessageType.gameEvent,
-      bytes,
-      routing.targetSeat,
-      GAME_EVENT_PAYLOAD_LIMIT_BYTES,
-      undefined,
-      routing.flags | RAW_BINARY_FLAG,
-      routing.targetMask,
-    );
-  }
-
-  /**
-   * Sends a raw binary input frame (up to 4 KiB) to the Host without JSON/schema encoding.
-   * Delivered to `onBinaryInput` on the Host.
-   */
-  sendBinaryInput(data: Uint8Array | ArrayBuffer, options: MultiplayerBinaryInputOptions = {}): number {
-    const bytes = toUint8Array(data);
+    if (this.isHost) {
+      if (this.hostYieldPending) return this.sequence;
+      const routing = resolveEventRouting(options);
+      if (!routing) return this.sequence;
+      const sequence = ++this.sequence;
+      this.sendFrame(
+        MultiplayerMessageType.gameEvent,
+        bytes,
+        routing.targetSeat,
+        GAME_EVENT_PAYLOAD_LIMIT_BYTES,
+        sequence,
+        routing.flags | RAW_BINARY_FLAG,
+        routing.targetMask,
+      );
+      return sequence;
+    }
     const sequence = ++this.sequence;
     let flags = RAW_BINARY_FLAG;
     if (options.reliable) flags |= RELIABLE_INPUT_FLAG;
@@ -1296,13 +1273,11 @@ export class MultiplayerRoom {
 
   onInitialized(listener: (value: Record<string, unknown>) => void): () => void { return this.on("initialized", listener); }
   onInput(listener: (value: RoomEventMap["input"]) => void): () => void { return this.on("input", listener); }
-  onBinaryInput(listener: (value: MultiplayerBinaryInput) => void): () => void { return this.on("binaryInput", listener); }
   onInputAcknowledged(listener: (value: RoomEventMap["inputAcknowledged"]) => void): () => void { return this.on("inputAcknowledged", listener); }
   onState(listener: (value: MultiplayerRoomState) => void): () => void { return this.on("state", listener); }
   onPresence(listener: (value: MultiplayerPresenceEvent) => void): () => void { return this.on("presence", listener); }
-  onBinaryPresence(listener: (value: MultiplayerBinaryPresenceEvent) => void): () => void { return this.on("binaryPresence", listener); }
   onEvent(listener: (value: RoomEventMap["event"]) => void): () => void { return this.on("event", listener); }
-  onBinaryEvent(listener: (value: MultiplayerBinaryEvent) => void): () => void { return this.on("binaryEvent", listener); }
+  onRaw(listener: (value: MultiplayerRawMessage) => void): () => void { return this.on("raw", listener); }
   onPeerChanged(listener: (value: RoomEventMap["peerChanged"]) => void): () => void { return this.on("peerChanged", listener); }
   onJoinRequest(listener: (value: MultiplayerJoinRequestEvent) => void): () => void { return this.on("joinRequest", listener); }
   onMemberAdmitted(listener: (value: MultiplayerMemberAdmittedEvent) => void): () => void { return this.on("memberAdmitted", listener); }
@@ -1327,20 +1302,14 @@ export class MultiplayerRoom {
       clearTimeout(this.presenceTimer);
       this.presenceTimer = undefined;
       this.localPresenceValue = null;
-      this.localBinaryPresence = null;
-      if (this.seat >= 0) {
-        this.presenceMap.delete(this.seat);
-        this.binaryPresenceMap.delete(this.seat);
-      }
+      if (this.seat >= 0) this.presenceMap.delete(this.seat);
       if (this.lastSentPresenceKey === null && !this.presenceDirty) {
         this.pendingPresenceBytes = undefined;
         this.pendingPresenceKey = undefined;
-        this.pendingPresenceRawBinary = false;
         return;
       }
       this.pendingPresenceBytes = new Uint8Array();
       this.pendingPresenceKey = null;
-      this.pendingPresenceRawBinary = false;
       this.presenceDirty = true;
       if (this.approved && this.phase === "active" && this.socket?.readyState === 1) {
         this.flushPresence();
@@ -1356,73 +1325,17 @@ export class MultiplayerRoom {
       throw new Error("payload_too_large");
     }
     this.localPresenceValue = value;
-    this.localBinaryPresence = null;
-    if (this.seat >= 0) {
-      this.presenceMap.set(this.seat, value);
-      this.binaryPresenceMap.delete(this.seat);
-    }
-    const key = `j:${canonical}`;
-    if (key === this.lastSentPresenceKey) {
+    if (this.seat >= 0) this.presenceMap.set(this.seat, value);
+    if (canonical === this.lastSentPresenceKey) {
       clearTimeout(this.presenceTimer);
       this.presenceTimer = undefined;
       this.pendingPresenceBytes = undefined;
       this.pendingPresenceKey = undefined;
-      this.pendingPresenceRawBinary = false;
       this.presenceDirty = false;
       return;
     }
     this.pendingPresenceBytes = bytes;
-    this.pendingPresenceKey = key;
-    this.pendingPresenceRawBinary = false;
-    this.presenceDirty = true;
-    if (!this.approved || this.phase !== "active" || this.socket?.readyState !== 1) return;
-    const intervalMs = boundedInteger(options.intervalMs, 100, 50, 1_000);
-    const wait = options.immediate === true ? 0 : Math.max(0, intervalMs - (Date.now() - this.lastPresenceSentAt));
-    if (wait === 0) {
-      this.flushPresence();
-    } else if (!this.presenceTimer) {
-      this.presenceTimer = setTimeout(() => this.flushPresence(), wait);
-    }
-  }
-
-  /**
-   * Publishes raw binary ephemeral presence (up to 1 KiB) via Relay memory.
-   * Deduplicates unchanged byte payloads and throttles updates (default 100ms).
-   */
-  setBinaryPresence(data: Uint8Array | ArrayBuffer | null, options: MultiplayerPresenceOptions = {}): void {
-    if (this.closed) return;
-    if (data === null) {
-      this.setPresence(null, options);
-      return;
-    }
-    const bytes = toUint8Array(data);
-    if (bytes.byteLength === 0) {
-      this.setPresence(null, options);
-      return;
-    }
-    if (bytes.byteLength > PRESENCE_PAYLOAD_LIMIT_BYTES) {
-      throw new Error("payload_too_large");
-    }
-    const copy = new Uint8Array(bytes);
-    const key = `b:${bytesToHex(copy)}`;
-    this.localBinaryPresence = copy;
-    this.localPresenceValue = null;
-    if (this.seat >= 0) {
-      this.binaryPresenceMap.set(this.seat, copy);
-      this.presenceMap.delete(this.seat);
-    }
-    if (key === this.lastSentPresenceKey) {
-      clearTimeout(this.presenceTimer);
-      this.presenceTimer = undefined;
-      this.pendingPresenceBytes = undefined;
-      this.pendingPresenceKey = undefined;
-      this.pendingPresenceRawBinary = false;
-      this.presenceDirty = false;
-      return;
-    }
-    this.pendingPresenceBytes = copy;
-    this.pendingPresenceKey = key;
-    this.pendingPresenceRawBinary = true;
+    this.pendingPresenceKey = canonical;
     this.presenceDirty = true;
     if (!this.approved || this.phase !== "active" || this.socket?.readyState !== 1) return;
     const intervalMs = boundedInteger(options.intervalMs, 100, 50, 1_000);
@@ -1578,24 +1491,7 @@ export class MultiplayerRoom {
     this.hostEpoch = Number(message.hostEpoch);
     this.phase = String(message.phase || "joining");
     this.teamIndex = Number.isSafeInteger(message.teamIndex) ? Number(message.teamIndex) : undefined;
-    this.roster = Array.isArray(message.roster)
-      ? message.roster.flatMap((value) => {
-        if (typeof value !== "object" || value === null) return [];
-        const item = value as Record<string, unknown>;
-        if (!Number.isSafeInteger(item.seat)) return [];
-        return [{
-          seat: Number(item.seat),
-          ...(typeof item.userId === "string" && item.userId ? { userId: item.userId } : {}),
-          connected: item.connected === true,
-          canHost: item.canHost === true,
-          approved: item.approved !== false,
-          ...(Number.isSafeInteger(item.teamIndex) ? { teamIndex: Number(item.teamIndex) } : {}),
-          ...(item.profile && typeof item.profile === "object" && !Array.isArray(item.profile)
-            ? { profile: item.profile as PlayerProfile }
-            : {}),
-        }];
-      })
-      : [];
+    this.roster = parseRoster(message.roster);
     this.authority = message.authority === "server" || this.hostSeat === SERVER_HOST_SEAT ? "server" : "host";
     this.isHost = this.authority === "host" && this.seat === this.hostSeat;
     this.approved = message.approved !== false;
@@ -1614,20 +1510,11 @@ export class MultiplayerRoom {
     this.sharedStateRevision = 0;
     this.lastDedupedInputKey = undefined;
     this.presenceMap.clear();
-    this.binaryPresenceMap.clear();
     if (this.localPresenceValue !== null && this.seat >= 0) {
       this.presenceMap.set(this.seat, this.localPresenceValue);
       const canonical = canonicalJsonString(this.localPresenceValue);
       this.pendingPresenceBytes = encodeUtf8(canonical);
-      this.pendingPresenceKey = `j:${canonical}`;
-      this.pendingPresenceRawBinary = false;
-      this.lastSentPresenceKey = null;
-      this.presenceDirty = true;
-    } else if (this.localBinaryPresence !== null && this.seat >= 0) {
-      this.binaryPresenceMap.set(this.seat, this.localBinaryPresence);
-      this.pendingPresenceBytes = this.localBinaryPresence;
-      this.pendingPresenceKey = `b:${bytesToHex(this.localBinaryPresence)}`;
-      this.pendingPresenceRawBinary = true;
+      this.pendingPresenceKey = canonical;
       this.lastSentPresenceKey = null;
       this.presenceDirty = true;
     }
@@ -1672,6 +1559,13 @@ export class MultiplayerRoom {
       }
       return this.emit("joinRequest", { seat, ...(userId ? { userId } : {}), ...(profile ? { profile } : {}) });
     }
+    if (message.type === "join_request_cancelled") {
+      const seat = Number(message.seat);
+      if (Number.isSafeInteger(seat)) {
+        this.roster = this.roster.filter((member) => member.seat !== seat || member.approved);
+      }
+      return;
+    }
     if (message.type === "member_admitted") {
       const seat = Number(message.seat);
       const userId = typeof message.userId === "string" && message.userId ? message.userId : undefined;
@@ -1680,6 +1574,9 @@ export class MultiplayerRoom {
         : undefined;
       if (seat === this.seat) {
         this.approved = true;
+        if (Array.isArray(message.roster)) {
+          this.roster = parseRoster(message.roster);
+        }
         this.flushPendingOnActive();
       }
       if (Number.isSafeInteger(seat)) {
@@ -1710,9 +1607,6 @@ export class MultiplayerRoom {
       this.roster = this.roster.filter((member) => member.seat !== seat);
       if (this.presenceMap.delete(seat)) {
         this.emit("presence", { seat, presence: null, all: this.presenceMap });
-      }
-      if (this.binaryPresenceMap.delete(seat)) {
-        this.emit("binaryPresence", { seat, data: null, all: this.binaryPresenceMap });
       }
       return this.emit("peerChanged", { type: "peer_kicked", seat, reason });
     }
@@ -1758,9 +1652,6 @@ export class MultiplayerRoom {
         const seat = Number(message.seat);
         if (this.presenceMap.delete(seat)) {
           this.emit("presence", { seat, presence: null, all: this.presenceMap });
-        }
-        if (this.binaryPresenceMap.delete(seat)) {
-          this.emit("binaryPresence", { seat, data: null, all: this.binaryPresenceMap });
         }
       }
       return this.emit("peerChanged", {
@@ -1887,7 +1778,13 @@ export class MultiplayerRoom {
       if (!reliable || frame.sequence > previous) {
         if (reliable) this.lastReliableInputSequenceBySeat.set(frame.targetSeat, frame.sequence);
         if (isRawBinary) {
-          this.emit("binaryInput", { seat: frame.targetSeat, data: frame.payload, sequence: frame.sequence, reliable });
+          this.emit("raw", {
+            seat: frame.targetSeat,
+            data: frame.payload,
+            sequence: frame.sequence,
+            reliable,
+            volatile: (frame.flags & VOLATILE_FLAG) !== 0,
+          });
         } else {
           const input = this.protocol.decodeInput(frame.payload);
           this.emit("input", { seat: frame.targetSeat, input, sequence: frame.sequence });
@@ -1903,10 +1800,11 @@ export class MultiplayerRoom {
     }
     if (frame.type === MultiplayerMessageType.gameEvent) {
       if ((frame.flags & RAW_BINARY_FLAG) !== 0) {
-        return this.emit("binaryEvent", {
+        return this.emit("raw", {
+          seat: this.hostSeat,
           data: frame.payload,
-          fromSeat: this.hostSeat,
           sequence: frame.sequence,
+          reliable: false,
           volatile: (frame.flags & VOLATILE_FLAG) !== 0,
         });
       }
@@ -1918,14 +1816,6 @@ export class MultiplayerRoom {
         if (this.presenceMap.delete(seat)) {
           this.emit("presence", { seat, presence: null, all: this.presenceMap });
         }
-        if (this.binaryPresenceMap.delete(seat)) {
-          this.emit("binaryPresence", { seat, data: null, all: this.binaryPresenceMap });
-        }
-        return;
-      }
-      if ((frame.flags & RAW_BINARY_FLAG) !== 0) {
-        this.binaryPresenceMap.set(seat, frame.payload);
-        this.emit("binaryPresence", { seat, data: frame.payload, all: this.binaryPresenceMap });
         return;
       }
       const decoded = decodePresencePayload(frame.payload);
@@ -2016,7 +1906,6 @@ export class MultiplayerRoom {
     if (!this.presenceDirty || !this.approved || this.closed || this.phase !== "active" || this.socket?.readyState !== 1) return;
     const bytes = this.pendingPresenceBytes;
     const key = this.pendingPresenceKey;
-    const isRawBinary = this.pendingPresenceRawBinary;
     if (bytes === undefined || key === undefined) {
       this.presenceDirty = false;
       return;
@@ -2028,14 +1917,13 @@ export class MultiplayerRoom {
         NO_TARGET_SEAT,
         PRESENCE_PAYLOAD_LIMIT_BYTES,
         undefined,
-        key === null ? PRESENCE_CLEAR_FLAG : (isRawBinary ? RAW_BINARY_FLAG : 0),
+        key === null ? PRESENCE_CLEAR_FLAG : 0,
       );
       this.lastSentPresenceKey = key;
       this.lastPresenceSentAt = Date.now();
       this.presenceDirty = false;
       this.pendingPresenceBytes = undefined;
       this.pendingPresenceKey = undefined;
-      this.pendingPresenceRawBinary = false;
     } catch {
       // Keep dirty flag so reconnect/active transition retries automatically.
     }
@@ -2118,7 +2006,6 @@ export class MultiplayerRoom {
       this.pendingHostState = undefined;
       this.pendingPresenceBytes = undefined;
       this.pendingPresenceKey = undefined;
-      this.pendingPresenceRawBinary = false;
       this.presenceDirty = false;
     }
   }
@@ -2474,11 +2361,31 @@ function extractErrorDetails(message: Record<string, unknown>): Record<string, u
   return Object.keys(details).length > 0 ? details : undefined;
 }
 
+function parseRoster(raw: unknown): MultiplayerRoomMember[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap((value) => {
+    if (typeof value !== "object" || value === null) return [];
+    const item = value as Record<string, unknown>;
+    if (!Number.isSafeInteger(item.seat)) return [];
+    return [{
+      seat: Number(item.seat),
+      ...(typeof item.userId === "string" && item.userId ? { userId: item.userId } : {}),
+      connected: item.connected === true,
+      canHost: item.canHost === true,
+      approved: item.approved !== false,
+      ...(Number.isSafeInteger(item.teamIndex) ? { teamIndex: Number(item.teamIndex) } : {}),
+      ...(item.profile && typeof item.profile === "object" && !Array.isArray(item.profile)
+        ? { profile: item.profile as PlayerProfile }
+        : {}),
+    }];
+  });
+}
+
 function resolveEventRouting(
   options: MultiplayerEventSendOptions,
 ): { targetSeat: number; targetMask: number; flags: number } | null {
   const volatileFlag = options.volatile === true ? VOLATILE_FLAG : 0;
-  const seats = options.targetSeats ?? (typeof options.to === "object" && options.to !== null && "seats" in options.to ? options.to.seats : undefined);
+  const seats = typeof options.to === "object" && options.to !== null && "seats" in options.to ? options.to.seats : undefined;
   if (seats !== undefined) {
     if (seats.length === 0) return null;
     const targetMask = seatsToBitmask(seats);
@@ -2497,14 +2404,6 @@ function toUint8Array(data: Uint8Array | ArrayBuffer): Uint8Array {
     return new Uint8Array(data);
   }
   throw new Error("invalid_binary_payload");
-}
-
-function bytesToHex(bytes: Uint8Array): string {
-  let out = "";
-  for (let i = 0; i < bytes.length; i += 1) {
-    out += bytes[i].toString(16).padStart(2, "0");
-  }
-  return out;
 }
 
 function relaySnapshotUrl(relayUrl: string, suffix: string): string {

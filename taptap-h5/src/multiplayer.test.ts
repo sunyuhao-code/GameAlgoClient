@@ -1283,7 +1283,7 @@ test("joinLobby automatically retries on retryable room_not_active error", async
   assert.equal(sockets.length, 2);
 });
 
-test("Phase 1: unified payload limits, multicast/volatile/raw-binary frames, structured rate_limited details, and getStats", async (context) => {
+test("Phase 1: unified payload limits, sendRaw/onRaw multicast & volatile frames, structured rate_limited details, and getStats", async (context) => {
   const { room, socket } = await connectedRoom({
     seat: 0,
     hostSeat: 0,
@@ -1296,28 +1296,39 @@ test("Phase 1: unified payload limits, multicast/volatile/raw-binary frames, str
   });
   context.after(() => room.disconnect({ reconnect: false, skipLeaveMessage: true }));
 
+  const { room: peerRoom, socket: peerSocket } = await connectedRoom({
+    seat: 2,
+    hostSeat: 0,
+    roster: [
+      { seat: 0, connected: true, canHost: true },
+      { seat: 2, connected: true, canHost: false },
+    ],
+  });
+  context.after(() => peerRoom.disconnect({ reconnect: false, skipLeaveMessage: true }));
+
   const joinMsg = JSON.parse(socket.sent.find((v): v is string => typeof v === "string" && v.includes('"type":"join"'))!);
   assert.ok(joinMsg.features.includes("binary1"), "join handshake must negotiate binary1");
   socket.sent.length = 0;
+  peerSocket.sent.length = 0;
 
-  // Send 2 KiB binary input (> old 512 B host limit, <= new 4 KiB unified limit)
+  // Non-host peer sends 2 KiB raw binary input via sendRaw (> old 512 B host limit, <= new 4 KiB unified limit)
   const bigInput = new Uint8Array(2048);
   bigInput.fill(0x5a);
-  room.sendBinaryInput(bigInput, { reliable: true, volatile: true });
-  const inputFrames = binaryFrames(socket, MultiplayerMessageType.inputBatch);
+  peerRoom.sendRaw(bigInput, { reliable: true, volatile: true });
+  const inputFrames = binaryFrames(peerSocket, MultiplayerMessageType.inputBatch);
   assert.equal(inputFrames.length, 1);
   assert.equal(inputFrames[0].payload.byteLength, 2048);
   assert.equal(inputFrames[0].flags & RAW_BINARY_FLAG, RAW_BINARY_FLAG);
   assert.equal(inputFrames[0].flags & RELIABLE_INPUT_FLAG, RELIABLE_INPUT_FLAG);
   assert.equal(inputFrames[0].flags & VOLATILE_FLAG, VOLATILE_FLAG);
 
-  // Multicast + volatile raw binary event (6 KiB > old 512 B host limit, <= new 8 KiB unified limit)
+  // Host sends multicast + volatile raw binary event via sendRaw (6 KiB > old 512 B host limit, <= new 8 KiB unified limit)
   const bigEvent = new Uint8Array(6144);
   bigEvent[0] = 0xab;
   bigEvent[6143] = 0xcd;
-  room.sendBinaryEvent(bigEvent, { targetSeats: [1, 3], volatile: true });
+  room.sendRaw(bigEvent, { to: { seats: [1, 3] }, volatile: true });
   // Empty seats is a safe no-op
-  room.sendBinaryEvent(new Uint8Array([1, 2, 3]), { targetSeats: [] });
+  room.sendRaw(new Uint8Array([1, 2, 3]), { to: { seats: [] } });
   const eventFrames = binaryFrames(socket, MultiplayerMessageType.gameEvent);
   assert.equal(eventFrames.length, 1);
   assert.equal(eventFrames[0].payload.byteLength, 6144);
@@ -1326,13 +1337,11 @@ test("Phase 1: unified payload limits, multicast/volatile/raw-binary frames, str
   assert.equal(eventFrames[0].flags & VOLATILE_FLAG, VOLATILE_FLAG);
   assert.equal(eventFrames[0].flags & RAW_BINARY_FLAG, RAW_BINARY_FLAG);
 
-  // Receive raw binary input & binary event & binary presence
-  const receivedBinaryInputs: Array<{ seat: number; len: number; reliable: boolean }> = [];
-  const receivedBinaryEvents: Array<{ len: number; volatile: boolean }> = [];
-  const receivedBinaryPresence: Array<{ seat: number; len: number | null }> = [];
-  room.onBinaryInput((ev) => receivedBinaryInputs.push({ seat: ev.seat, len: ev.data.byteLength, reliable: ev.reliable }));
-  room.onBinaryEvent((ev) => receivedBinaryEvents.push({ len: ev.data.byteLength, volatile: ev.volatile }));
-  room.onBinaryPresence((ev) => receivedBinaryPresence.push({ seat: ev.seat, len: ev.data ? ev.data.byteLength : null }));
+  // Receive raw binary input (on Host) & raw binary event (on Peer) via unified onRaw
+  const hostRaw: Array<{ seat: number; len: number; reliable: boolean; volatile: boolean }> = [];
+  const peerRaw: Array<{ seat: number; len: number; reliable: boolean; volatile: boolean }> = [];
+  room.onRaw((ev) => hostRaw.push({ seat: ev.seat, len: ev.data.byteLength, reliable: ev.reliable, volatile: ev.volatile }));
+  peerRoom.onRaw((ev) => peerRaw.push({ seat: ev.seat, len: ev.data.byteLength, reliable: ev.reliable, volatile: ev.volatile }));
 
   socket.receive(encodeMultiplayerFrame({
     type: MultiplayerMessageType.inputBatch,
@@ -1343,7 +1352,7 @@ test("Phase 1: unified payload limits, multicast/volatile/raw-binary frames, str
     stateRevision: 0,
     payload: new Uint8Array([1, 2, 3, 4]),
   }).buffer);
-  socket.receive(encodeMultiplayerFrame({
+  peerSocket.receive(encodeMultiplayerFrame({
     type: MultiplayerMessageType.gameEvent,
     flags: RAW_BINARY_FLAG | VOLATILE_FLAG,
     targetSeat: NO_TARGET_SEAT,
@@ -1352,37 +1361,11 @@ test("Phase 1: unified payload limits, multicast/volatile/raw-binary frames, str
     stateRevision: 0,
     payload: new Uint8Array([9, 8, 7]),
   }).buffer);
-  socket.receive(encodeMultiplayerFrame({
-    type: MultiplayerMessageType.presence,
-    flags: RAW_BINARY_FLAG,
-    targetSeat: 2,
-    hostEpoch: 1,
-    sequence: 13,
-    stateRevision: 0,
-    payload: new Uint8Array([0x10, 0x20]),
-  }).buffer);
-  socket.receive(encodeMultiplayerFrame({
-    type: MultiplayerMessageType.presence,
-    flags: PRESENCE_CLEAR_FLAG,
-    targetSeat: 2,
-    hostEpoch: 1,
-    sequence: 14,
-    stateRevision: 0,
-    payload: new Uint8Array(),
-  }).buffer);
   await settle();
 
-  assert.deepEqual(receivedBinaryInputs, [{ seat: 2, len: 4, reliable: true }]);
-  assert.deepEqual(receivedBinaryEvents, [{ len: 3, volatile: true }]);
-  assert.deepEqual(receivedBinaryPresence, [{ seat: 2, len: 2 }, { seat: 2, len: null }]);
+  assert.deepEqual(hostRaw, [{ seat: 2, len: 4, reliable: true, volatile: false }]);
+  assert.deepEqual(peerRaw, [{ seat: 0, len: 3, reliable: false, volatile: true }]);
   assert.equal(binaryFrames(socket, MultiplayerMessageType.inputAck).length, 1);
-
-  // Send raw binary presence with dedupe
-  room.setBinaryPresence(new Uint8Array([7, 8, 9]), { immediate: true });
-  room.setBinaryPresence(new Uint8Array([7, 8, 9]), { immediate: true });
-  const presenceFrames = binaryFrames(socket, MultiplayerMessageType.presence);
-  assert.equal(presenceFrames.length, 1);
-  assert.equal(presenceFrames[0].flags & RAW_BINARY_FLAG, RAW_BINARY_FLAG);
 
   // Structured rate_limited error exposes error.details.category & updates getStats()
   const errors: Error[] = [];
@@ -1395,10 +1378,10 @@ test("Phase 1: unified payload limits, multicast/volatile/raw-binary frames, str
   assert.ok(errors[0] instanceof GameAlgoMultiplayerError);
   assert.equal((errors[0] as GameAlgoMultiplayerError).details?.category, "events");
   const stats = room.getStats();
-  assert.ok(stats.txBytes > 8000);
+  assert.ok(stats.txBytes > 6000);
   assert.ok(stats.rxBytes > 0);
-  assert.equal(stats.txFrames, 4); // input + event + inputAck + presence
-  assert.equal(stats.rxFrames, 4);
+  assert.equal(stats.txFrames, 2); // raw event + inputAck
+  assert.equal(stats.rxFrames, 1);
   assert.equal(stats.rateLimitedCount, 2);
   assert.deepEqual(stats.rateLimitedByCategory, { events: 1, input: 1 });
 });
@@ -1494,8 +1477,17 @@ test("Phase 2: host approval (joinRequest/admit/kick) and allowHostMigration: fa
   guestRoom.setPresence({ x: 10, y: 20 }, { immediate: true });
   assert.equal(binaryFrames(guestSocket, MultiplayerMessageType.presence).length, 0, "presence waits until admitted");
 
-  guestSocket.receive(JSON.stringify({ type: "member_admitted", seat: 1 }));
+  guestSocket.receive(JSON.stringify({
+    type: "member_admitted",
+    seat: 1,
+    roster: [
+      { seat: 0, connected: true, canHost: true, approved: true },
+      { seat: 1, connected: true, canHost: false, approved: true },
+      { seat: 2, userId: "earlier-peer", connected: true, canHost: false, approved: true },
+    ],
+  }));
   assert.equal(guestRoom.approved, true);
+  assert.equal(guestRoom.roster.some((m) => m.seat === 2 && m.userId === "earlier-peer"), true, "member_admitted roster sync restores earlier-admitted peers");
   assert.equal(binaryFrames(guestSocket, MultiplayerMessageType.presence).length, 1, "buffered presence flushes on admit");
 
   const kickedReasons: string[] = [];
