@@ -216,7 +216,7 @@ export class CurrencyAggregator {
       }
     }
 
-    const buckets = [...this.windowBuckets.values()]
+    const buckets = Array.from(this.windowBuckets.values())
       .filter((bucket) => bucket.txCount >= 1)
       .sort((a, b) => a.order - b.order);
     this.windowBuckets.clear();
@@ -254,7 +254,7 @@ export class CurrencyAggregator {
 
   exportTotalsJson(): string {
     const out: Record<string, CurrencyLifetimeTotals> = {};
-    const keys = [...this.lifetimeTotals.keys()].sort((a, b) => a.localeCompare(b));
+    const keys = Array.from(this.lifetimeTotals.keys()).sort((a, b) => a.localeCompare(b));
     let count = 0;
     for (const key of keys) {
       if (count >= MAX_PERSISTED_CURRENCIES) break;

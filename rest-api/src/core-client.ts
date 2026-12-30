@@ -1039,20 +1039,20 @@ export class GameAlgoRestClient {
     const configFileNames = Array.isArray(preload) ? preload : config.configFiles.map((file) => file.name);
     const scriptRefs = Array.isArray(preload)
       ? []
-      : [...new Map(config.experiments.flatMap((experiment) => experiment.script ? [[scriptCacheKey(experiment.script), experiment.script] as const] : [])).values()];
-    const preloadLabels = [
-      ...new Set([
+      : Array.from(new Map(config.experiments.flatMap((experiment) => experiment.script ? [[scriptCacheKey(experiment.script), experiment.script] as const] : [])).values());
+    const preloadLabels = Array.from(
+      new Set([
         ...configFileNames,
         ...scriptRefs.map((script) => script.versionId ? `${script.name}@${script.versionId}` : script.name),
       ]),
-    ];
+    );
     if (preloadLabels.length === 0) {
       this.log("no config files to preload");
     } else {
       this.log(`preloading config files: ${preloadLabels.sort().join(", ")}`);
     }
     const configFileHashes = new Map(config.configFiles.map((file) => [file.name, file.hash]));
-    const uniqueFileNames = [...new Set(configFileNames)];
+    const uniqueFileNames = Array.from(new Set(configFileNames));
     if (uniqueFileNames.length > 0 || scriptRefs.length > 0) {
       await Promise.all([
         ...uniqueFileNames.map((name) => this.fetchConfigFile(name, { expectedHash: configFileHashes.get(name), persist: false })),
@@ -1107,7 +1107,7 @@ export class GameAlgoRestClient {
     if (!this.storage) return;
     const serialized = JSON.stringify({
       config: this.snapshot.config,
-      configFiles: [...this.snapshot.configFiles.values()],
+      configFiles: Array.from(this.snapshot.configFiles.values()),
       updatedAt: this.snapshot.updatedAt,
       userId: this.snapshot.userId,
     });
@@ -2580,7 +2580,7 @@ export class GameAlgoEventTracker {
     this.queue = this.queue.map(resolve);
     this.retryBatch = this.retryBatch.map(resolve);
     // Milestone keys include their user; only pending keys may be reassigned.
-    const milestones = [...this.pendingMilestoneKeys];
+    const milestones = Array.from(this.pendingMilestoneKeys);
     this.pendingMilestoneKeys.clear();
     for (const key of milestones) {
       const parts = JSON.parse(key);
@@ -3259,7 +3259,7 @@ export class GameAlgoEventTracker {
   private mergePendingAdOfferBucket(fromPrefix: string, toPrefix: string): void {
     if (!fromPrefix || !toPrefix || fromPrefix === toPrefix) return;
     const prefix = `${fromPrefix}\u0000`;
-    for (const [key, entry] of [...this.pendingAdOffers.entries()]) {
+    for (const [key, entry] of Array.from(this.pendingAdOffers.entries())) {
       if (!key.startsWith(prefix)) continue;
       this.pendingAdOffers.delete(key);
       const nextKey = `${toPrefix}\u0000${key.slice(prefix.length)}`;
@@ -3277,7 +3277,7 @@ export class GameAlgoEventTracker {
     if (this.pendingAdOffers.size === 0) return;
     const now = this.now();
     const due: Array<{ payload: Record<string, JsonValue>; count: number; firstAtMs: number }> = [];
-    for (const [key, entry] of [...this.pendingAdOffers.entries()]) {
+    for (const [key, entry] of Array.from(this.pendingAdOffers.entries())) {
       if (force || now < entry.firstAtMs || now - entry.firstAtMs >= AD_OFFER_AGGREGATE_WINDOW_MS) {
         this.pendingAdOffers.delete(key);
         due.push(entry);
@@ -3851,7 +3851,7 @@ export class GameAlgoEventTracker {
       await this.milestoneRestorePromise;
       await this.storage!.setItem(
         this.milestonePersistenceKey!,
-        JSON.stringify([...this.reachedMilestoneKeys].sort()),
+        JSON.stringify(Array.from(this.reachedMilestoneKeys).sort()),
       );
     };
     this.milestonePersistPromise = this.milestonePersistPromise.then(persist, persist);
@@ -4081,7 +4081,7 @@ export class GameAlgoConfigReader {
       return file ? this.parseCachedJson(file) : undefined;
     }
 
-    const jsonFiles = [...this.snapshotProvider().configFiles.values()].filter((file) => (
+    const jsonFiles = Array.from(this.snapshotProvider().configFiles.values()).filter((file) => (
       file.contentType.includes("application/json") || file.name.endsWith(".json")
     ));
     if (jsonFiles.length !== 1) return undefined;
@@ -4360,7 +4360,7 @@ async function verifyScriptHash(content: string, expected: string): Promise<void
 async function sha256(content: string): Promise<string | undefined> {
   if (!globalThis.crypto?.subtle) return `sha256:${sha256HexSync(content)}`;
   const digest = await globalThis.crypto.subtle.digest("SHA-256", encodeUtf8(content));
-  return `sha256:${[...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("")}`;
+  return `sha256:${Array.from(new Uint8Array(digest)).map((byte) => byte.toString(16).padStart(2, "0")).join("")}`;
 }
 
 function normalizeJsonValue(value: unknown): JsonValue {

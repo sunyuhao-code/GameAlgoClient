@@ -370,7 +370,7 @@ export class RewardVideoAdPool {
         slot.playback = undefined;
         cancelShowWait?.();
         if (!reusable) {
-          const owners = [...slot.owners];
+          const owners = Array.from(slot.owners);
           slot.destroy();
           if (prepareNext) for (const owner of owners) owner.register(spec);
         } else if (prepareNext) slot.prepare();
@@ -387,7 +387,7 @@ export class RewardVideoAdPool {
     this.preparationTimers.clear();
     for (const reject of this.waiting) reject(new Error("GameAlgo client is closed"));
     this.waiting.clear();
-    for (const slot of [...this.slots]) {
+    for (const slot of Array.from(this.slots)) {
       slot.owners.delete(this);
       this.slots.delete(slot);
       if (slot.playback?.owner === this || slot.owners.size === 0) slot.destroy();

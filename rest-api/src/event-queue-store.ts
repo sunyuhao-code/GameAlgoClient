@@ -141,7 +141,7 @@ export class IncrementalEventQueue {
     for (const index of this.dirty) {
       const chunk = this.chunks[index];
       const key = `${this.prefix}:${index}:${1 - chunk.bank}`;
-      await this.storage.setItem(key, JSON.stringify({ revision, rows: [...chunk.rows!.values()] }));
+      await this.storage.setItem(key, JSON.stringify({ revision, rows: Array.from(chunk.rows!.values()) }));
       refs[index] = { key, revision };
     }
     await this.storage.setItem(this.key, JSON.stringify({ format: FORMAT, revision, chunks: refs }));

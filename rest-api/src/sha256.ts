@@ -52,7 +52,7 @@ export function sha256HexSync(input: string): string {
     state[6] = (state[6] + g) >>> 0;
     state[7] = (state[7] + h) >>> 0;
   }
-  return [...state].map((value) => value.toString(16).padStart(8, "0")).join("");
+  return Array.from(state).map((value) => value.toString(16).padStart(8, "0")).join("");
 }
 
 function rotateRight(value: number, bits: number): number {

@@ -50,5 +50,5 @@ export class GamePropelDouyinTransport {
       } catch (error) { finish(error); }
     });
   }
-  close(): void { this.closed = true; for (const cancel of [...this.pending]) cancel(); }
+  close(): void { this.closed = true; for (const cancel of Array.from(this.pending)) cancel(); }
 }
