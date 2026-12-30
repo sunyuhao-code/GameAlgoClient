@@ -90,6 +90,41 @@ export type RewardVideoPlayback = {
   finish: (reusable: boolean, prepareNext?: boolean) => void;
 };
 
+function isAlreadyLoadingMessage(raw: string): boolean {
+  const msg = raw.trim().toLowerCase();
+  if (!msg) return false;
+  return /\b2004\b/.test(msg)
+    || msg.includes("广告正在加载")
+    || msg.includes("already loading")
+    || msg.includes("ad is loading")
+    || msg.includes("loading in progress");
+}
+
+/**
+ * TapTap H5 (and similar hosts) auto-start an async fetch inside createRewardedVideoAd()
+ * and reject a redundant explicit ad.load() with code 2004 ("广告正在加载").
+ */
+export function isAdAlreadyLoadingError(source: unknown): boolean {
+  if (source === undefined || source === null) return false;
+  const candidates = Array.isArray(source) ? source : [source];
+  for (const candidate of candidates) {
+    if (candidate && typeof candidate === "object") {
+      const record = candidate as Record<string, unknown>;
+      for (const key of ["errCode", "code", "errorCode", "errno"]) {
+        const code = record[key];
+        if (code === 2004 || code === "2004") return true;
+      }
+      for (const key of ["errMsg", "message", "errorMessage", "msg"]) {
+        const msg = record[key];
+        if (typeof msg === "string" && isAlreadyLoadingMessage(msg)) return true;
+      }
+    } else if (typeof candidate === "string" && isAlreadyLoadingMessage(candidate)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function createAbortError(signal?: AbortSignal): Error {
   const reason = signal?.reason;
   if (reason instanceof Error) {
@@ -627,8 +662,13 @@ class RewardVideoSlot {
   };
   private readonly onError: RewardVideoCallback = (...values) => {
     if (this.disposed) return;
-    this.ready = false;
     const loading = this.loading;
+    if (loading && this.canWaitForInFlightLoad(values)) {
+      // Host reported 2004 ("广告正在加载") for our redundant ad.load() while its
+      // own auto-load is already in flight; keep waiting for onLoad / real onError / timeout.
+      return;
+    }
+    this.ready = false;
     if (loading) {
       this.finishLoad(loading, { ok: false, values });
     }
@@ -699,7 +739,16 @@ class RewardVideoSlot {
           if (this.loading !== operation) return;
           this.ready = true;
           this.finishLoad(operation, { ok: true });
-        }, (error) => this.failLoad(operation, error));
+        }, (error) => {
+          if (this.loading !== operation) return;
+          if (this.canWaitForInFlightLoad(error)) {
+            // Host already has an async fetch in flight (e.g. TapTap auto-loads on
+            // createRewardedVideoAd and rejects explicit ad.load() with 2004).
+            // Keep waiting for onLoad / terminal onError / loadTimeoutMs.
+            return;
+          }
+          this.failLoad(operation, error);
+        });
       } else if (this.ready) this.finishLoad(operation, { ok: true });
       else if (!this.ad.onLoad) {
         if (requireReady) this.failLoad(operation, new Error("Host host cannot confirm rewarded ad preload readiness"));
@@ -708,8 +757,18 @@ class RewardVideoSlot {
       if (this.loading === operation) {
         this.armLoadTimer(operation, timeoutMs);
       }
-    } catch (error) { this.failLoad(operation, error); }
+    } catch (error) {
+      if (this.loading === operation && this.canWaitForInFlightLoad(error)) {
+        this.armLoadTimer(operation, timeoutMs);
+      } else {
+        this.failLoad(operation, error);
+      }
+    }
     return operation.promise;
+  }
+
+  private canWaitForInFlightLoad(error: unknown): boolean {
+    return typeof this.ad.onLoad === "function" && isAdAlreadyLoadingError(error);
   }
 
   private armLoadTimer(operation: LoadOperation, timeoutMs: number): void {

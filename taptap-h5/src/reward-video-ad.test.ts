@@ -2590,3 +2590,149 @@ test("TapTap H5 still rejects explicit empty/whitespace adUnitId and invalid ori
   await assert.rejects(h.client.showRewardVideoAd(placement, { orientation: "square" as never }), /Invalid Host rewarded ad options/);
   assert.equal(h.ads.length, 0);
 });
+
+test("TapTap 2004 (广告正在加载) from redundant ad.load() waits for host onLoad instead of failing or destroying the ad", async (t) => {
+  for (const mode of ["reject_promise", "on_error_and_reject", "sync_throw"] as const) {
+    await t.test(mode, async (st) => {
+      const h = await harness(st);
+      const create = h.host.createRewardedVideoAd;
+      h.host.createRewardedVideoAd = function (options) {
+        const ad = create.call(this, options);
+        const native = h.ads[h.ads.length - 1];
+        const err2004 = { errCode: 2004, errMsg: "广告正在加载" };
+        ad.load = () => {
+          native.calls.push("load");
+          setTimeout(() => native.loaded(), 20);
+          if (mode === "sync_throw") throw err2004;
+          if (mode === "on_error_and_reject") {
+            setTimeout(() => native.error(err2004), 5);
+            return new Promise<void>((_, reject) => setTimeout(() => reject(err2004), 10));
+          }
+          return new Promise<void>((_, reject) => setTimeout(() => reject(err2004), 10));
+        };
+        return ad;
+      };
+
+      const errors: unknown[] = [];
+      let closed: unknown;
+      await h.client.showRewardVideoAd(placement, {
+        adUnitId: `unit-2004-${mode}`,
+        onClose: (result) => { closed = result; },
+        onError: (err) => { errors.push(err); },
+      });
+
+      assert.equal(h.ads.length, 1, "must NOT destroy and recreate instance on 2004");
+      assert.equal(h.ads[0].calls.filter(c => c === "destroy").length, 0);
+      assert.equal(h.ads[0].calls.filter(c => c === "show").length, 1, "must proceed to show once onLoad fires");
+      assert.deepEqual(errors, [], "2004 during load must NOT invoke business onError");
+      assert.deepEqual(
+        h.requests.flatMap((r) => r.events).filter((e) => e.eventType === "ad_fail"),
+        [],
+        "2004 during load must NOT emit ad_fail",
+      );
+
+      h.ads[0].close({ isEnded: true, trackId: `track-2004-${mode}` });
+      await h.client.flush();
+      assert.deepEqual(closed, { isEnded: true, trackId: `track-2004-${mode}` });
+      assert.deepEqual(h.events().map(e => e.payload?.trackId), [`track-2004-${mode}`]);
+    });
+  }
+});
+
+test("after 2004 (广告正在加载), a real terminal onError fails immediately and a hung host still respects loadTimeoutMs", async (t) => {
+  // 1. Real terminal error (e.g. 1004) after 2004 fails immediately without waiting for timeout
+  {
+    const h = await harness(t);
+    const create = h.host.createRewardedVideoAd;
+    h.host.createRewardedVideoAd = function (options) {
+      const ad = create.call(this, options);
+      const native = h.ads[h.ads.length - 1];
+      ad.load = () => {
+        native.calls.push("load");
+        setTimeout(() => native.error({ errCode: 1004, errMsg: "no fill" }), 20);
+        return Promise.reject({ errCode: 2004, errMsg: "广告正在加载" });
+      };
+      return ad;
+    };
+    const errors: unknown[] = [];
+    const started = Date.now();
+    await h.client.showRewardVideoAd(placement, {
+      adUnitId: "unit-2004-then-1004",
+      loadTimeoutMs: 5_000,
+      onError: (err) => { errors.push(err); },
+    });
+    assert.ok(Date.now() - started < 1_000, "real terminal error after 2004 must settle immediately");
+    assert.equal(errors.length, 1);
+    assert.equal((errors[0] as { errCode?: number }).errCode, 1004);
+    assert.equal(h.ads[0].calls.filter(c => c === "show").length, 0);
+  }
+
+  // 2. Truly hung auto-load after 2004 still times out at loadTimeoutMs, destroys wedged slot, and recovers on next click
+  {
+    const h = await harness(t);
+    const create = h.host.createRewardedVideoAd;
+    h.host.createRewardedVideoAd = function (options) {
+      const ad = create.call(this, options);
+      const native = h.ads[h.ads.length - 1];
+      if (h.ads.length === 1) {
+        ad.load = () => {
+          native.calls.push("load");
+          return Promise.reject({ errCode: 2004, errMsg: "广告正在加载" });
+        };
+      }
+      return ad;
+    };
+    await assert.rejects(
+      h.client.showRewardVideoAd(placement, { adUnitId: "unit-2004-hang", loadTimeoutMs: 60 }),
+      /timed out/i,
+    );
+    assert.equal(h.ads[0].calls.filter(c => c === "destroy").length, 1, "timed-out wedged slot must be destroyed");
+    await h.client.showRewardVideoAd(placement, { adUnitId: "unit-2004-hang" });
+    assert.equal(h.ads.length, 2);
+    h.ads[1].close({ isEnded: true, trackId: "recovered-after-2004-timeout" });
+    await h.client.flush();
+    assert.deepEqual(h.events().map(e => e.payload?.trackId), ["recovered-after-2004-timeout"]);
+  }
+
+  // 3. Background preload (createAdSpace -> prepare) hitting 2004 waits for onLoad and becomes ready for instant show
+  {
+    const h = await harness(t);
+    const create = h.host.createRewardedVideoAd;
+    h.host.createRewardedVideoAd = function (options) {
+      const ad = create.call(this, options);
+      const native = h.ads[h.ads.length - 1];
+      ad.load = () => {
+        native.calls.push("load");
+        setTimeout(() => native.loaded(), 20);
+        return Promise.reject({ errCode: 2004, errMsg: "广告正在加载" });
+      };
+      return ad;
+    };
+    const space = h.client.createAdSpace({ adUnitId: "unit-2004-preload" });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    const loadsBeforeShow = h.ads[0].calls.filter(c => c === "load").length;
+    await space.show(placement);
+    assert.equal(h.ads.length, 1);
+    assert.equal(h.ads[0].calls.filter(c => c === "load").length, loadsBeforeShow, "preloaded slot should show immediately without another load");
+    assert.equal(h.ads[0].calls.filter(c => c === "show").length, 1);
+    h.ads[0].close({ isEnded: true, trackId: "track-2004-preload" });
+    await h.client.flush();
+    assert.deepEqual(h.events().map(e => e.payload?.trackId), ["track-2004-preload"]);
+  }
+
+  // 4. Host without onLoad rejecting with 2004 fails immediately instead of hanging until timeout
+  {
+    const h = await harness(t);
+    const create = h.host.createRewardedVideoAd;
+    h.host.createRewardedVideoAd = function (options) {
+      const ad = create.call(this, options);
+      delete ad.onLoad;
+      ad.load = () => Promise.reject({ errCode: 2004, errMsg: "广告正在加载" });
+      return ad;
+    };
+    await assert.rejects(
+      h.client.showRewardVideoAd(placement, { adUnitId: "unit-2004-no-onload", loadTimeoutMs: 5_000 }),
+      (err: unknown) => typeof err === "object" && err !== null && (err as { errCode?: number }).errCode === 2004,
+    );
+  }
+});

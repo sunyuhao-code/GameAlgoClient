@@ -2,6 +2,7 @@ import type { JsonValue } from "./types.ts";
 import {
   createAbortError,
   DEFAULT_SHOW_LOAD_TIMEOUT_MS,
+  isAdAlreadyLoadingError,
   normalizeRewardVideoAdOptions,
   RewardVideoAdPool,
   type RewardVideoAdUnitPolicy,
@@ -343,6 +344,12 @@ export class RewardVideoManager<TOptions extends RewardVideoCreateOptions = { ad
     };
     const onError: RewardVideoCallback = (...values) => {
       if (this.closed || cleaning || playback?.cleaning || reported || failed) return;
+      if ((phase === "begin" || phase === "load") && typeof ad?.onLoad === "function" && isAdAlreadyLoadingError(values)) {
+        // Host rejected redundant ad.load() with 2004 ("广告正在加载") while an
+        // auto-load is already in flight; let RewardVideoSlot keep waiting for onLoad.
+        log("host reported ad already loading (2004); waiting for onLoad");
+        return;
+      }
       const nativeBusy = isNativeBusyError(values);
       // A host may report the same unsuccessful show via onError and rejection.
       // Only retryable errors wait for show(): 1003 is terminal even when the
