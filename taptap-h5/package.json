@@ -1,6 +1,6 @@
 {
   "name": "@gamepropel/sdk-taptap-h5",
-  "version": "2.11.3",
+  "version": "2.12.0",
   "description": "GameGrowth SDK for TapTap H5 minigames",
   "repository": {
     "type": "git",

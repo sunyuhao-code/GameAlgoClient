@@ -699,15 +699,16 @@ test("MatchHandle sends periodic heartbeats, tracks rttMs from heartbeat_ack, an
   handle.cancel();
 });
 
-test("room enforces relaxed payload limits (4KB sharedState, 2KB seatState, 16KB hostState)", async (context) => {
+test("room enforces Phase C payload limits (64KB sharedState/seatState, 128KB hostState, 16KB input, 32KB gameEvent)", async (context) => {
   const bigProtocol = defineMultiplayerProtocol({
     id: "big-state-test",
     version: 1,
     roomInit: { seed: "u32" },
-    sharedState: { blob: { type: "bytes", maxBytes: 4096 } },
-    seatState: { blob: { type: "bytes", maxBytes: 2048 } },
-    hostState: { blob: { type: "bytes", maxBytes: 16384 } },
-    input: { actions: "u8" },
+    sharedState: { blob: { type: "bytes", maxBytes: 40000 } },
+    seatState: { blob: { type: "bytes", maxBytes: 30000 } },
+    hostState: { blob: { type: "bytes", maxBytes: 60000 }, extra: { type: "bytes", maxBytes: 40000 } },
+    input: { blob: { type: "bytes", maxBytes: 12000 } },
+    events: { big: { blob: { type: "bytes", maxBytes: 25000 } } },
   });
   const socket = new FakeSocket();
   const connecting = connectRoom("ws://relay.test/room", "ticket", bigProtocol, {
@@ -729,13 +730,17 @@ test("room enforces relaxed payload limits (4KB sharedState, 2KB seatState, 16KB
   context.after(() => room.disconnect({ reconnect: false }));
 
   room.publishState({
-    sharedState: { blob: new Uint8Array(3500) },
-    seatStates: { 0: { blob: new Uint8Array(1800) } },
+    sharedState: { blob: new Uint8Array(36000) },
+    seatStates: { 0: { blob: new Uint8Array(28000) } },
   });
-  room.commitHostState({ blob: new Uint8Array(14000) });
+  room.commitHostState({ blob: new Uint8Array(55000), extra: new Uint8Array(35000) });
+  room.sendInput({ blob: new Uint8Array(10000) });
+  room.sendEvent("big", { blob: new Uint8Array(24000) });
   assert.equal(binaryFrames(socket, MultiplayerMessageType.sharedState).length, 1);
   assert.equal(binaryFrames(socket, MultiplayerMessageType.seatState).length, 1);
   assert.equal(binaryFrames(socket, MultiplayerMessageType.hostState).length, 1);
+  assert.equal(binaryFrames(socket, MultiplayerMessageType.inputBatch).length, 1);
+  assert.equal(binaryFrames(socket, MultiplayerMessageType.gameEvent).length, 1);
 });
 
 test("room disconnect({ reconnect: false }) flushes hostState and sends leave; setHostEligibility and onExpiring work", async (context) => {
