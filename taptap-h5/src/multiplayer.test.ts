@@ -1557,11 +1557,11 @@ test("Phase 3: HTTP ephemeral join snapshots upload, snapshot_ready, and downloa
   assert.equal(uploaded.snapshotId, "snap-world-01");
   assert.equal(uploaded.sizeBytes, storedPayload.byteLength);
   assert.equal(uploaded.targetSeat, 1);
-  assert.equal(requests[0].url, "https://relay.example.com/room/snapshots");
+  assert.equal(requests[0].url, "https://relay.example.com/room/snapshots?targetSeat=1&ttlMs=45000&encoding=gzip");
   assert.equal(requests[0].headers.authorization, "Bearer sess-snap-token");
-  assert.equal(requests[0].headers["x-target-seat"], "1");
-  assert.equal(requests[0].headers["x-snapshot-ttl-ms"], "45000");
-  assert.equal(requests[0].headers["x-snapshot-encoding"], "gzip");
+  assert.equal(requests[0].headers["x-target-seat"], undefined, "must not send custom X-* headers to stay browser CORS-safe");
+  assert.equal(requests[0].headers["x-snapshot-ttl-ms"], undefined);
+  assert.equal(requests[0].headers["x-snapshot-encoding"], undefined);
 
   const readyEvents: Array<{ snapshotId: string; sizeBytes: number; contentEncoding?: string }> = [];
   room.onSnapshotReady((ev) => readyEvents.push({

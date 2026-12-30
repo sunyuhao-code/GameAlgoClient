@@ -1156,14 +1156,16 @@ export class MultiplayerRoom {
     if (bytes.byteLength === 0) throw multiplayerError("empty_snapshot", "room_active", false);
     if (bytes.byteLength > ROOM_SNAPSHOT_MAX_BYTES) throw multiplayerError("snapshot_too_large", "room_active", false);
     const fetchImpl = this.options.fetchImpl ?? defaultFetchImpl();
-    const url = relaySnapshotUrl(this.relayUrl, "");
+    const params: string[] = [];
+    if (options.targetSeat !== undefined) params.push(`targetSeat=${encodeURIComponent(String(options.targetSeat))}`);
+    if (options.ttlMs !== undefined) params.push(`ttlMs=${encodeURIComponent(String(Math.floor(options.ttlMs)))}`);
+    if (options.contentEncoding) params.push(`encoding=${encodeURIComponent(options.contentEncoding)}`);
+    const query = params.length > 0 ? `?${params.join("&")}` : "";
+    const url = relaySnapshotUrl(this.relayUrl, query);
     const headers: Record<string, string> = {
       authorization: `Bearer ${this.sessionToken}`,
       "content-type": "application/octet-stream",
     };
-    if (options.targetSeat !== undefined) headers["x-target-seat"] = String(options.targetSeat);
-    if (options.ttlMs !== undefined) headers["x-snapshot-ttl-ms"] = String(Math.floor(options.ttlMs));
-    if (options.contentEncoding) headers["x-snapshot-encoding"] = options.contentEncoding;
     const response = await fetchImpl(url, {
       method: "POST",
       headers,
