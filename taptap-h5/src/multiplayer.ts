@@ -1,6 +1,9 @@
 import type { MultiplayerProtocol } from "./multiplayer-protocol.ts";
 import { applyStatePatch, decodeKeyTableValue } from "./multiplayer-state-codec.ts";
 import {
+  COMPRESSED_FLAG,
+  decodeChunkEvictPayload,
+  decodeChunkFramePayload,
   decodeMultiplayerFrame,
   DELTA_STATE_FLAG,
   encodeMultiplayerFrame,
@@ -15,7 +18,8 @@ import {
   SERVER_HOST_SEAT,
   VOLATILE_FLAG,
 } from "./multiplayer-wire.ts";
-import { encodeUtf8 } from "../../rest-api/src/utf8.ts";
+import { gunzipBytes } from "./gzip-inflate.ts";
+import { decodeUtf8, encodeUtf8 } from "../../rest-api/src/utf8.ts";
 import { parseHttpBaseUrl } from "../../rest-api/src/http-url.ts";
 
 const ROOM_INIT_PAYLOAD_LIMIT_BYTES = 16 * 1024;
@@ -26,7 +30,7 @@ const INPUT_PAYLOAD_LIMIT_BYTES = 4 * 1024;
 const GAME_EVENT_PAYLOAD_LIMIT_BYTES = 8 * 1024;
 const PRESENCE_PAYLOAD_LIMIT_BYTES = 1024;
 const ROOM_SNAPSHOT_MAX_BYTES = 2 * 1024 * 1024;
-const ROOM_WIRE_FEATURES = ["kt1", "delta1", "presence1", "binary1"] as const;
+const ROOM_WIRE_FEATURES = ["kt1", "delta1", "presence1", "binary1", "gzip1", "world1"] as const;
 
 export type MultiplayerSocketFactory = (url: string) => WebSocket;
 
@@ -841,6 +845,20 @@ export type MultiplayerRoomStats = {
   hostEpoch: number;
 };
 
+export type MultiplayerChunkEvent =
+  | {
+      type: "full" | "delta";
+      chunkId: number;
+      revision: number;
+      data: unknown | Uint8Array;
+      rawBinary: boolean;
+      volatile: boolean;
+    }
+  | {
+      type: "evict";
+      evictedIds: number[];
+    };
+
 type RoomEventMap = {
   initialized: Record<string, unknown>;
   input: { seat: number; input: Record<string, unknown>; sequence: number };
@@ -849,6 +867,7 @@ type RoomEventMap = {
   presence: MultiplayerPresenceEvent;
   event: { type: string; payload: Record<string, unknown> };
   raw: MultiplayerRawMessage;
+  chunk: MultiplayerChunkEvent;
   peerChanged: { type: string; seat: number; reason?: string };
   joinRequest: MultiplayerJoinRequestEvent;
   memberAdmitted: MultiplayerMemberAdmittedEvent;
@@ -1281,6 +1300,7 @@ export class MultiplayerRoom {
   onPresence(listener: (value: MultiplayerPresenceEvent) => void): () => void { return this.on("presence", listener); }
   onEvent(listener: (value: RoomEventMap["event"]) => void): () => void { return this.on("event", listener); }
   onRaw(listener: (value: MultiplayerRawMessage) => void): () => void { return this.on("raw", listener); }
+  onChunk(listener: (value: MultiplayerChunkEvent) => void): () => void { return this.on("chunk", listener); }
   onPeerChanged(listener: (value: RoomEventMap["peerChanged"]) => void): () => void { return this.on("peerChanged", listener); }
   onJoinRequest(listener: (value: MultiplayerJoinRequestEvent) => void): () => void { return this.on("joinRequest", listener); }
   onMemberAdmitted(listener: (value: MultiplayerMemberAdmittedEvent) => void): () => void { return this.on("memberAdmitted", listener); }
@@ -1721,7 +1741,10 @@ export class MultiplayerRoom {
   private async onBinary(value: ArrayBuffer | Uint8Array): Promise<void> {
     this.rxBytes += value.byteLength;
     this.rxFrames += 1;
-    const frame = decodeMultiplayerFrame(value);
+    const rawFrame = decodeMultiplayerFrame(value);
+    const frame = (rawFrame.flags & COMPRESSED_FLAG) !== 0
+      ? { ...rawFrame, flags: rawFrame.flags & ~COMPRESSED_FLAG, payload: gunzipBytes(rawFrame.payload) }
+      : rawFrame;
     if (frame.type === MultiplayerMessageType.roomInit) return this.emit("initialized", this.protocol.decodeRoomInit(frame.payload));
     if (frame.type === MultiplayerMessageType.sharedState) {
       const isKeyTable = (frame.flags & KEYTABLE_STATE_FLAG) !== 0;
@@ -1825,6 +1848,27 @@ export class MultiplayerRoom {
       if (!decoded) return;
       this.presenceMap.set(seat, decoded);
       this.emit("presence", { seat, presence: decoded, all: this.presenceMap });
+      return;
+    }
+    if (frame.type === MultiplayerMessageType.chunkFull || frame.type === MultiplayerMessageType.chunkDelta) {
+      const { chunkId, body } = decodeChunkFramePayload(frame.payload);
+      const rawBinary = (frame.flags & RAW_BINARY_FLAG) !== 0;
+      const data = rawBinary
+        ? body
+        : (body.byteLength > 0 ? JSON.parse(decodeUtf8(body)) : null);
+      this.emit("chunk", {
+        type: frame.type === MultiplayerMessageType.chunkFull ? "full" : "delta",
+        chunkId,
+        revision: frame.stateRevision,
+        data,
+        rawBinary,
+        volatile: (frame.flags & VOLATILE_FLAG) !== 0,
+      });
+      return;
+    }
+    if (frame.type === MultiplayerMessageType.chunkEvict) {
+      const evictedIds = decodeChunkEvictPayload(frame.payload);
+      this.emit("chunk", { type: "evict", evictedIds });
       return;
     }
     if (frame.type === MultiplayerMessageType.hostRecovery) {
