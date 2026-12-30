@@ -222,7 +222,7 @@ test("detectCocosTarget identifies Android, iOS, WeChat, Douyin, TapTap H5, and 
   assert.equal(detectCocosTarget({ cocos: { sys: { platform: "WECHAT_GAME" } } }), "wechat");
   assert.equal(detectCocosTarget({ cocos: { sys: { platform: "BYTEDANCE_MINI_GAME" } } }), "douyin");
   assert.equal(detectCocosTarget({ cocos: { sys: { isBrowser: true, platform: "DESKTOP_BROWSER" } } }), "web");
-  assert.equal(GAMEPROPEL_COCOS_SDK_VERSION, "1.1.2");
+  assert.equal(GAMEPROPEL_COCOS_SDK_VERSION, "1.1.3");
 });
 
 test("Cocos Web / TapTap H5 target tags device.runtime=cocos and supports config, events, cloud saves, leaderboards, and lifecycle flush", async (context) => {

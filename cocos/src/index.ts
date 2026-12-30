@@ -71,7 +71,7 @@ import {
   type CocosTargetSelection,
 } from "./runtime.ts";
 
-export const GAMEPROPEL_COCOS_SDK_VERSION = "1.1.2";
+export const GAMEPROPEL_COCOS_SDK_VERSION = "1.1.3";
 export const GAMEALGO_COCOS_SDK_VERSION = GAMEPROPEL_COCOS_SDK_VERSION;
 
 export interface CocosCapabilities {
