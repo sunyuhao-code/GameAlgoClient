@@ -18,18 +18,32 @@ export const RELIABLE_INPUT_FLAG = 1;
 export const KEYTABLE_STATE_FLAG = 2;
 export const DELTA_STATE_FLAG = 4;
 export const PRESENCE_CLEAR_FLAG = 8;
+export const RAW_BINARY_FLAG = 16;
+export const MULTICAST_MASK_FLAG = 32;
+export const VOLATILE_FLAG = 64;
 
 export type MultiplayerFrame = {
   type: number;
   flags: number;
   targetSeat: number;
+  targetMask?: number;
   hostEpoch: number;
   sequence: number;
   stateRevision: number;
   payload: Uint8Array;
 };
 
-export function encodeMultiplayerFrame(frame: MultiplayerFrame): Uint8Array {
+export function seatsToBitmask(seats: readonly number[]): number {
+  let mask = 0;
+  for (const seat of seats) {
+    if (Number.isInteger(seat) && seat >= 0 && seat < 8) {
+      mask |= 1 << seat;
+    }
+  }
+  return mask & 0xff;
+}
+
+export function encodeMultiplayerFrame(frame: MultiplayerFrame): Uint8Array<ArrayBuffer> {
   const result = new Uint8Array(MULTIPLAYER_FRAME_HEADER_BYTES + frame.payload.byteLength);
   const view = new DataView(result.buffer);
   result[0] = 0x47;
@@ -38,6 +52,8 @@ export function encodeMultiplayerFrame(frame: MultiplayerFrame): Uint8Array {
   result[3] = frame.type;
   result[4] = frame.flags;
   result[5] = frame.targetSeat;
+  result[6] = (frame.targetMask ?? 0) & 0xff;
+  result[7] = 0;
   view.setUint32(8, frame.hostEpoch, true);
   view.setUint32(12, frame.sequence, true);
   view.setUint32(16, frame.stateRevision, true);
@@ -51,10 +67,13 @@ export function decodeMultiplayerFrame(value: ArrayBuffer | Uint8Array): Multipl
     throw new Error("invalid multiplayer frame");
   }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const flags = bytes[4];
+  const targetMask = bytes[6];
   return {
     type: bytes[3],
-    flags: bytes[4],
+    flags,
     targetSeat: bytes[5],
+    ...(targetMask !== 0 || (flags & MULTICAST_MASK_FLAG) !== 0 ? { targetMask } : {}),
     hostEpoch: view.getUint32(8, true),
     sequence: view.getUint32(12, true),
     stateRevision: view.getUint32(16, true),

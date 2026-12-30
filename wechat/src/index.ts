@@ -15,7 +15,7 @@ import { GameAlgoWechatStorage } from "./storage.ts";
 import { GameAlgoWechatTransport } from "./transport.ts";
 import { isNewWechatIdentity } from "./identity.ts";
 
-export const GAMEALGO_WECHAT_SDK_VERSION = "1.8.0";
+export const GAMEALGO_WECHAT_SDK_VERSION = "1.9.0";
 export const GAMEALGO_WECHAT_CAPABILITIES = Object.freeze({ config: true, parameterExperiments: true, remoteScripts: false, multiplayer: true, cloudBackend: true, leaderboards: true });
 
 export type GameAlgoWechatClientOptions = Omit<GameAlgoRestClientOptions,
@@ -380,10 +380,20 @@ export type {
   MatchJoinOptions,
   MultiplayerAuthority,
   MultiplayerErrorPhase,
+  MultiplayerEventSendOptions,
+  MultiplayerJoinRequestEvent,
+  MultiplayerMemberAdmittedEvent,
   MultiplayerPresenceEvent,
   MultiplayerPresenceOptions,
+  MultiplayerRawMessage,
+  MultiplayerRawSendOptions,
   MultiplayerRoomMember,
   MultiplayerRoomState,
+  MultiplayerRoomStats,
+  MultiplayerSnapshotDownloadResult,
+  MultiplayerSnapshotReadyEvent,
+  MultiplayerSnapshotUploadOptions,
+  MultiplayerSnapshotUploadResult,
   MultiplayerSocketFactory,
   PlayerProfile,
 } from "../../taptap-h5/src/multiplayer.ts";

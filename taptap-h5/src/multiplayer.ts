@@ -5,17 +5,28 @@ import {
   DELTA_STATE_FLAG,
   encodeMultiplayerFrame,
   KEYTABLE_STATE_FLAG,
+  MULTICAST_MASK_FLAG,
   MultiplayerMessageType,
   NO_TARGET_SEAT,
   PRESENCE_CLEAR_FLAG,
+  RAW_BINARY_FLAG,
   RELIABLE_INPUT_FLAG,
+  seatsToBitmask,
   SERVER_HOST_SEAT,
+  VOLATILE_FLAG,
 } from "./multiplayer-wire.ts";
 import { encodeUtf8 } from "../../rest-api/src/utf8.ts";
 import { parseHttpBaseUrl } from "../../rest-api/src/http-url.ts";
 
+const ROOM_INIT_PAYLOAD_LIMIT_BYTES = 16 * 1024;
+const SHARED_STATE_PAYLOAD_LIMIT_BYTES = 16 * 1024;
+const SEAT_STATE_PAYLOAD_LIMIT_BYTES = 4 * 1024;
+const HOST_STATE_PAYLOAD_LIMIT_BYTES = 32 * 1024;
+const INPUT_PAYLOAD_LIMIT_BYTES = 4 * 1024;
+const GAME_EVENT_PAYLOAD_LIMIT_BYTES = 8 * 1024;
 const PRESENCE_PAYLOAD_LIMIT_BYTES = 1024;
-const ROOM_WIRE_FEATURES = ["kt1", "delta1", "presence1"] as const;
+const ROOM_SNAPSHOT_MAX_BYTES = 2 * 1024 * 1024;
+const ROOM_WIRE_FEATURES = ["kt1", "delta1", "presence1", "binary1"] as const;
 
 export type MultiplayerSocketFactory = (url: string) => WebSocket;
 
@@ -25,17 +36,19 @@ export class GameAlgoMultiplayerError extends Error {
   readonly code: string;
   readonly phase: MultiplayerErrorPhase;
   readonly retryable: boolean;
+  readonly details?: Record<string, unknown>;
 
   constructor(
     code: string,
     phase: MultiplayerErrorPhase,
-    options: { retryable?: boolean; cause?: unknown } = {},
+    options: { retryable?: boolean; cause?: unknown; details?: Record<string, unknown> } = {},
   ) {
     super(code, options.cause === undefined ? undefined : { cause: options.cause });
     this.name = "GameAlgoMultiplayerError";
     this.code = code;
     this.phase = phase;
     this.retryable = options.retryable === true;
+    this.details = options.details;
   }
 }
 
@@ -68,6 +81,10 @@ export type MatchedRoom = {
   seat: number;
   hostSeat: number;
   ticket: string;
+  authority?: MultiplayerAuthority;
+  roomCode?: string;
+  midGameJoin?: boolean;
+  roomType?: string;
   teamIndex?: number;
 };
 
@@ -212,6 +229,7 @@ export class LobbyHandle {
   private credentials?: { accessToken: string; controllerUrl: string };
   private connectionAttempt = 0;
   private reconnectStartedAt?: number;
+  private retryCurrentAttempt?: (error: GameAlgoMultiplayerError) => void;
   private retryTimer?: ReturnType<typeof setTimeout>;
   private connectionTimer?: ReturnType<typeof setTimeout>;
   private heartbeatTimer?: ReturnType<typeof setInterval>;
@@ -310,6 +328,7 @@ export class LobbyHandle {
     const failAttempt = (error: GameAlgoMultiplayerError): void => {
       if (attemptFinished || this.cancelled || this.finished || this.socket !== socket) return;
       attemptFinished = true;
+      this.retryCurrentAttempt = undefined;
       clearTimeout(this.connectionTimer);
       this.connectionTimer = undefined;
       this.stopHeartbeat();
@@ -341,6 +360,7 @@ export class LobbyHandle {
       }
       this.fail(error);
     };
+    this.retryCurrentAttempt = failAttempt;
     this.connectionTimer = setTimeout(
       () => failAttempt(multiplayerError("lobby_connection_timeout", "lobby", true)),
       boundedInteger(this.request.connectionTimeoutMs, 8_000, 1_000, 30_000),
@@ -475,7 +495,12 @@ export class LobbyHandle {
     }
     if (message.type === "error") {
       const code = String(message.code || "lobby_failed");
-      this.fail(multiplayerError(code, "lobby", retryableMultiplayerCode(code)));
+      const error = multiplayerError(code, "lobby", retryableMultiplayerCode(code), undefined, extractErrorDetails(message));
+      if (!this.readySettled && error.retryable && this.retryCurrentAttempt) {
+        this.retryCurrentAttempt(error);
+        return;
+      }
+      this.fail(error);
     }
   }
 
@@ -487,6 +512,7 @@ export class LobbyHandle {
   private fail(error: Error): void {
     if (this.finished) return;
     this.finished = true;
+    this.retryCurrentAttempt = undefined;
     this.clearTimers();
     this.socket?.close(1000, "lobby_failed");
     if (!this.readySettled) this.rejectLobby(error);
@@ -698,6 +724,7 @@ export class MatchHandle {
 
 export type ConnectRoomOptions = {
   socketFactory?: MultiplayerSocketFactory;
+  fetchImpl?: typeof fetch;
   reconnect?: boolean;
   reconnectWindowMs?: number;
   connectRetries?: number;
@@ -720,6 +747,7 @@ export type MultiplayerRoomMember = {
   userId?: string;
   connected: boolean;
   canHost: boolean;
+  approved?: boolean;
   teamIndex?: number;
   profile?: PlayerProfile;
 };
@@ -737,6 +765,82 @@ export type MultiplayerPresenceEvent = {
   all: ReadonlyMap<number, Record<string, unknown>>;
 };
 
+export type MultiplayerEventSendOptions = {
+  /** Target recipient(s): `"all"` (default), single `{ seat }`, or multicast `{ seats }`. */
+  to?: "all" | { seat: number } | { seats: readonly number[] };
+  /** Mark frame as volatile so Relay may drop it under egress pressure without blocking reliable traffic. */
+  volatile?: boolean;
+};
+
+export type MultiplayerRawSendOptions = {
+  /** Host-only recipient routing: `"all"` (default), single `{ seat }`, or multicast `{ seats }`. */
+  to?: "all" | { seat: number } | { seats: readonly number[] };
+  /** Request reliable delivery with ACK (for non-host peer-to-host frames). */
+  reliable?: boolean;
+  /** Mark frame as volatile so Relay may drop it under egress pressure without blocking reliable traffic. */
+  volatile?: boolean;
+};
+
+export type MultiplayerRawMessage = {
+  seat: number;
+  data: Uint8Array;
+  sequence: number;
+  reliable: boolean;
+  volatile: boolean;
+};
+
+export type MultiplayerJoinRequestEvent = {
+  seat: number;
+  userId?: string;
+  profile?: PlayerProfile;
+};
+
+export type MultiplayerMemberAdmittedEvent = {
+  seat: number;
+  userId?: string;
+  profile?: PlayerProfile;
+};
+
+export type MultiplayerSnapshotUploadOptions = {
+  targetSeat?: number;
+  ttlMs?: number;
+  contentEncoding?: string;
+};
+
+export type MultiplayerSnapshotUploadResult = {
+  snapshotId: string;
+  sizeBytes: number;
+  expiresAt: string;
+  targetSeat?: number;
+};
+
+export type MultiplayerSnapshotDownloadResult = {
+  data: Uint8Array;
+  contentEncoding?: string;
+  expiresAt?: string;
+};
+
+export type MultiplayerSnapshotReadyEvent = {
+  snapshotId: string;
+  fromSeat: number;
+  targetSeat?: number;
+  sizeBytes: number;
+  expiresAt: string;
+  contentEncoding?: string;
+};
+
+export type MultiplayerRoomStats = {
+  txBytes: number;
+  rxBytes: number;
+  txFrames: number;
+  rxFrames: number;
+  rateLimitedCount: number;
+  rateLimitedByCategory: Record<string, number>;
+  rttMs?: number;
+  phase: string;
+  hostEpoch: number;
+};
+
 type RoomEventMap = {
   initialized: Record<string, unknown>;
   input: { seat: number; input: Record<string, unknown>; sequence: number };
@@ -744,7 +848,12 @@ type RoomEventMap = {
   state: MultiplayerRoomState;
   presence: MultiplayerPresenceEvent;
   event: { type: string; payload: Record<string, unknown> };
+  raw: MultiplayerRawMessage;
   peerChanged: { type: string; seat: number; reason?: string };
+  joinRequest: MultiplayerJoinRequestEvent;
+  memberAdmitted: MultiplayerMemberAdmittedEvent;
+  kicked: { reason: string };
+  snapshotReady: MultiplayerSnapshotReadyEvent;
   phase: { phase: string };
   paused: { reason?: string };
   resumed: undefined;
@@ -772,6 +881,10 @@ export class MultiplayerRoom {
   authority: MultiplayerAuthority = "host";
   hostEpoch = 0;
   phase = "connecting";
+  approved = true;
+  requireHostApproval = false;
+  allowHostMigration = true;
+  features: readonly string[] = [];
   teamIndex?: number;
   rttMs?: number;
   roster: MultiplayerRoomMember[] = [];
@@ -824,6 +937,12 @@ export class MultiplayerRoom {
   private lastPresenceSentAt = 0;
   private lastDedupedInputKey?: string;
   private canHostPreference?: boolean;
+  private txBytes = 0;
+  private rxBytes = 0;
+  private txFrames = 0;
+  private rxFrames = 0;
+  private rateLimitedCount = 0;
+  private readonly rateLimitedByCategory = new Map<string, number>();
   private lifecycleAttached = false;
   private readonly onPageHide = (event?: Event): void => {
     clearTimeout(this.visibilityYieldTimer);
@@ -831,7 +950,7 @@ export class MultiplayerRoom {
     if (this.closed || this.socket?.readyState !== 1) return;
     const persisted = Boolean((event as { persisted?: unknown } | undefined)?.persisted);
     if (persisted) {
-      if (!this.isHost || this.phase !== "active") return;
+      if (!this.isHost || !this.allowHostMigration || this.phase !== "active") return;
       if (!this.roster.some((member) => member.seat !== this.seat && member.connected && member.canHost)) return;
       try {
         this.yieldHost();
@@ -854,12 +973,12 @@ export class MultiplayerRoom {
       this.visibilityYieldTimer = undefined;
       return;
     }
-    if (!this.isHost || this.phase !== "active" || this.socket?.readyState !== 1) return;
+    if (!this.isHost || !this.allowHostMigration || this.phase !== "active" || this.socket?.readyState !== 1) return;
     if (this.visibilityYieldTimer) return;
     const attemptYield = (): void => {
       this.visibilityYieldTimer = undefined;
       if (typeof document === "undefined" || document.visibilityState !== "hidden") return;
-      if (!this.isHost || this.phase !== "active" || this.socket?.readyState !== 1) return;
+      if (!this.isHost || !this.allowHostMigration || this.phase !== "active" || this.socket?.readyState !== 1) return;
       if (!this.roster.some((member) => member.seat !== this.seat && member.connected && member.canHost)) return;
       try {
         this.yieldHost();
@@ -912,7 +1031,7 @@ export class MultiplayerRoom {
 
   async initialize(initData: Record<string, unknown>): Promise<void> {
     this.requireHost();
-    this.sendFrame(MultiplayerMessageType.roomInit, this.protocol.encodeRoomInit(initData), NO_TARGET_SEAT, 4 * 1024);
+    this.sendFrame(MultiplayerMessageType.roomInit, this.protocol.encodeRoomInit(initData), NO_TARGET_SEAT, ROOM_INIT_PAYLOAD_LIMIT_BYTES);
   }
 
   async ready(): Promise<void> {
@@ -949,11 +1068,164 @@ export class MultiplayerRoom {
     else if (!this.hostStateTimer) this.hostStateTimer = setTimeout(() => this.flushHostState(true), wait);
   }
 
-  sendEvent(type: string, payload: Record<string, unknown>, options: { to?: "all" | { seat: number } } = {}): void {
+  sendEvent(type: string, payload: Record<string, unknown>, options: MultiplayerEventSendOptions = {}): void {
     this.requireHost();
     if (this.hostYieldPending) return;
-    const target = typeof options.to === "object" ? options.to.seat : NO_TARGET_SEAT;
-    this.sendFrame(MultiplayerMessageType.gameEvent, this.protocol.encodeEvent(type, payload), target, 512);
+    const routing = resolveEventRouting(options);
+    if (!routing) return;
+    this.sendFrame(
+      MultiplayerMessageType.gameEvent,
+      this.protocol.encodeEvent(type, payload),
+      routing.targetSeat,
+      GAME_EVENT_PAYLOAD_LIMIT_BYTES,
+      undefined,
+      routing.flags,
+      routing.targetMask,
+    );
+  }
+
+  /**
+   * Sends a zero-overhead raw binary frame bypassing JSON/schema encoding.
+   * - Host calls broadcast/multicast up to 8 KiB (`to`: `"all"` | `{ seat }` | `{ seats }`, `volatile`).
+   * - Non-host calls send up to 4 KiB to the Host (`reliable`, `volatile`).
+   * Delivered to `onRaw` on receivers supporting `binary1`.
+   */
+  sendRaw(data: Uint8Array | ArrayBuffer, options: MultiplayerRawSendOptions = {}): number {
+    const bytes = toUint8Array(data);
+    if (this.isHost) {
+      if (this.hostYieldPending) return this.sequence;
+      const routing = resolveEventRouting(options);
+      if (!routing) return this.sequence;
+      const sequence = ++this.sequence;
+      this.sendFrame(
+        MultiplayerMessageType.gameEvent,
+        bytes,
+        routing.targetSeat,
+        GAME_EVENT_PAYLOAD_LIMIT_BYTES,
+        sequence,
+        routing.flags | RAW_BINARY_FLAG,
+        routing.targetMask,
+      );
+      return sequence;
+    }
+    const sequence = ++this.sequence;
+    let flags = RAW_BINARY_FLAG;
+    if (options.reliable) flags |= RELIABLE_INPUT_FLAG;
+    if (options.volatile) flags |= VOLATILE_FLAG;
+    this.sendFrame(
+      MultiplayerMessageType.inputBatch,
+      bytes,
+      NO_TARGET_SEAT,
+      INPUT_PAYLOAD_LIMIT_BYTES,
+      sequence,
+      flags,
+    );
+    return sequence;
+  }
+
+  /** Approves a pending guest seat in a `requireHostApproval: true` Host room. */
+  admit(seat: number): void {
+    this.requireHost();
+    if (!Number.isInteger(seat) || seat < 0) throw new Error("invalid_target_seat");
+    this.sendControl({ type: "admit", seat, hostEpoch: this.hostEpoch });
+  }
+
+  /** Kicks a seat from a Host room (works for both pending and admitted members). */
+  kick(seat: number, reason?: string): void {
+    this.requireHost();
+    if (!Number.isInteger(seat) || seat < 0) throw new Error("invalid_target_seat");
+    this.sendControl({
+      type: "kick",
+      seat,
+      hostEpoch: this.hostEpoch,
+      ...(typeof reason === "string" && reason.trim() ? { reason: reason.trim() } : {}),
+    });
+  }
+
+  /**
+   * Uploads an ephemeral binary join snapshot (up to 2 MiB) via Relay HTTP channel.
+   * Automatically notifies the target seat (or all peers) via WS `snapshot_ready`.
+   */
+  async uploadSnapshot(
+    data: Uint8Array | ArrayBuffer,
+    options: MultiplayerSnapshotUploadOptions = {},
+  ): Promise<MultiplayerSnapshotUploadResult> {
+    this.requireHost();
+    if (!this.sessionToken) throw multiplayerError("room_not_connected", "room_active", true);
+    const bytes = toUint8Array(data);
+    if (bytes.byteLength === 0) throw multiplayerError("empty_snapshot", "room_active", false);
+    if (bytes.byteLength > ROOM_SNAPSHOT_MAX_BYTES) throw multiplayerError("snapshot_too_large", "room_active", false);
+    const fetchImpl = this.options.fetchImpl ?? defaultFetchImpl();
+    const url = relaySnapshotUrl(this.relayUrl, "");
+    const headers: Record<string, string> = {
+      authorization: `Bearer ${this.sessionToken}`,
+      "content-type": "application/octet-stream",
+    };
+    if (options.targetSeat !== undefined) headers["x-target-seat"] = String(options.targetSeat);
+    if (options.ttlMs !== undefined) headers["x-snapshot-ttl-ms"] = String(Math.floor(options.ttlMs));
+    if (options.contentEncoding) headers["x-snapshot-encoding"] = options.contentEncoding;
+    const response = await fetchImpl(url, {
+      method: "POST",
+      headers,
+      body: bytes as unknown as BodyInit,
+    });
+    const payload = await response.json().catch(() => ({})) as Record<string, unknown>;
+    if (!response.ok) {
+      const code = typeof payload.error === "string" ? payload.error : `snapshot_upload_failed_${response.status}`;
+      throw multiplayerError(code, "room_active", response.status === 429 || response.status >= 500, undefined, payload);
+    }
+    this.txBytes += bytes.byteLength;
+    return {
+      snapshotId: String(payload.snapshotId),
+      sizeBytes: Number(payload.sizeBytes ?? bytes.byteLength),
+      expiresAt: String(payload.expiresAt ?? ""),
+      ...(Number.isSafeInteger(payload.targetSeat) ? { targetSeat: Number(payload.targetSeat) } : {}),
+    };
+  }
+
+  /** Downloads an ephemeral binary join snapshot from the Relay HTTP channel. */
+  async downloadSnapshot(snapshotId: string): Promise<MultiplayerSnapshotDownloadResult> {
+    if (!this.sessionToken) throw multiplayerError("room_not_connected", "room_active", true);
+    if (!snapshotId || typeof snapshotId !== "string") throw multiplayerError("invalid_snapshot_id", "room_active", false);
+    const fetchImpl = this.options.fetchImpl ?? defaultFetchImpl();
+    const url = relaySnapshotUrl(this.relayUrl, `/${encodeURIComponent(snapshotId)}`);
+    const response = await fetchImpl(url, {
+      method: "GET",
+      headers: { authorization: `Bearer ${this.sessionToken}` },
+    });
+    if (!response.ok) {
+      const payload = await response.json().catch(() => ({})) as Record<string, unknown>;
+      const code = typeof payload.error === "string" ? payload.error : `snapshot_download_failed_${response.status}`;
+      throw multiplayerError(code, "room_active", response.status === 429 || response.status >= 500, undefined, payload);
+    }
+    const buf = new Uint8Array(await response.arrayBuffer());
+    this.rxBytes += buf.byteLength;
+    const contentEncoding = response.headers.get("x-snapshot-encoding") ?? undefined;
+    const expiresAt = response.headers.get("x-snapshot-expires-at") ?? undefined;
+    return {
+      data: buf,
+      ...(contentEncoding ? { contentEncoding } : {}),
+      ...(expiresAt ? { expiresAt } : {}),
+    };
+  }
+
+  /** Returns local traffic, frame, RTT, and rate-limit statistics for diagnostics. */
+  getStats(): MultiplayerRoomStats {
+    const rateLimitedByCategory: Record<string, number> = {};
+    for (const [key, count] of this.rateLimitedByCategory) {
+      rateLimitedByCategory[key] = count;
+    }
+    return {
+      txBytes: this.txBytes,
+      rxBytes: this.rxBytes,
+      txFrames: this.txFrames,
+      rxFrames: this.rxFrames,
+      rateLimitedCount: this.rateLimitedCount,
+      rateLimitedByCategory,
+      ...(this.rttMs !== undefined ? { rttMs: this.rttMs } : {}),
+      phase: this.phase,
+      hostEpoch: this.hostEpoch,
+    };
   }
 
   yieldHost(): void {
@@ -971,7 +1243,7 @@ export class MultiplayerRoom {
     this.roster = this.roster.map((member) => member.seat === this.seat ? { ...member, canHost: this.canHostPreference! } : member);
     if (this.socket?.readyState !== 1) return;
     this.sendControl({ type: "host_eligibility", canHost: this.canHostPreference });
-    if (!this.canHostPreference && this.isHost && this.phase === "active"
+    if (!this.canHostPreference && this.isHost && this.allowHostMigration && this.phase === "active"
       && this.roster.some((member) => member.seat !== this.seat && member.connected && member.canHost)) {
       this.yieldHost();
     }
@@ -1006,7 +1278,12 @@ export class MultiplayerRoom {
   onState(listener: (value: MultiplayerRoomState) => void): () => void { return this.on("state", listener); }
   onPresence(listener: (value: MultiplayerPresenceEvent) => void): () => void { return this.on("presence", listener); }
   onEvent(listener: (value: RoomEventMap["event"]) => void): () => void { return this.on("event", listener); }
+  onRaw(listener: (value: MultiplayerRawMessage) => void): () => void { return this.on("raw", listener); }
   onPeerChanged(listener: (value: RoomEventMap["peerChanged"]) => void): () => void { return this.on("peerChanged", listener); }
+  onJoinRequest(listener: (value: MultiplayerJoinRequestEvent) => void): () => void { return this.on("joinRequest", listener); }
+  onMemberAdmitted(listener: (value: MultiplayerMemberAdmittedEvent) => void): () => void { return this.on("memberAdmitted", listener); }
+  onKicked(listener: (value: RoomEventMap["kicked"]) => void): () => void { return this.on("kicked", listener); }
+  onSnapshotReady(listener: (value: MultiplayerSnapshotReadyEvent) => void): () => void { return this.on("snapshotReady", listener); }
   onPhase(listener: (value: RoomEventMap["phase"]) => void): () => void { return this.on("phase", listener); }
   onPaused(listener: (value: RoomEventMap["paused"]) => void): () => void { return this.on("paused", listener); }
   onResumed(listener: () => void): () => void { return this.on("resumed", listener); }
@@ -1035,7 +1312,7 @@ export class MultiplayerRoom {
       this.pendingPresenceBytes = new Uint8Array();
       this.pendingPresenceKey = null;
       this.presenceDirty = true;
-      if (this.phase === "active" && this.socket?.readyState === 1) {
+      if (this.approved && this.phase === "active" && this.socket?.readyState === 1) {
         this.flushPresence();
       }
       return;
@@ -1061,7 +1338,7 @@ export class MultiplayerRoom {
     this.pendingPresenceBytes = bytes;
     this.pendingPresenceKey = canonical;
     this.presenceDirty = true;
-    if (this.phase !== "active" || this.socket?.readyState !== 1) return;
+    if (!this.approved || this.phase !== "active" || this.socket?.readyState !== 1) return;
     const intervalMs = boundedInteger(options.intervalMs, 100, 50, 1_000);
     const wait = options.immediate === true ? 0 : Math.max(0, intervalMs - (Date.now() - this.lastPresenceSentAt));
     if (wait === 0) {
@@ -1095,7 +1372,7 @@ export class MultiplayerRoom {
       MultiplayerMessageType.inputBatch,
       payload,
       NO_TARGET_SEAT,
-      this.isServerAuthoritative ? 4 * 1024 : 512,
+      INPUT_PAYLOAD_LIMIT_BYTES,
       sequence,
       options.reliable ? RELIABLE_INPUT_FLAG : 0,
     );
@@ -1114,7 +1391,7 @@ export class MultiplayerRoom {
       MultiplayerMessageType.inputBatch,
       payload,
       NO_TARGET_SEAT,
-      this.isServerAuthoritative ? 4 * 1024 : 512,
+      INPUT_PAYLOAD_LIMIT_BYTES,
       lastSequence || firstSequence,
       options.reliable ? RELIABLE_INPUT_FLAG : 0,
     );
@@ -1161,7 +1438,7 @@ export class MultiplayerRoom {
             resolve();
           } else if (!welcomed && message.type === "error") {
             const code = String(message.code || "room_connection_failed");
-            rejectJoin(multiplayerError(code, "room_join", retryableMultiplayerCode(code)));
+            rejectJoin(multiplayerError(code, "room_join", retryableMultiplayerCode(code), undefined, extractErrorDetails(message)));
           } else {
             void this.onControl(message);
           }
@@ -1215,25 +1492,15 @@ export class MultiplayerRoom {
     this.hostEpoch = Number(message.hostEpoch);
     this.phase = String(message.phase || "joining");
     this.teamIndex = Number.isSafeInteger(message.teamIndex) ? Number(message.teamIndex) : undefined;
-    this.roster = Array.isArray(message.roster)
-      ? message.roster.flatMap((value) => {
-        if (typeof value !== "object" || value === null) return [];
-        const item = value as Record<string, unknown>;
-        if (!Number.isSafeInteger(item.seat)) return [];
-        return [{
-          seat: Number(item.seat),
-          ...(typeof item.userId === "string" && item.userId ? { userId: item.userId } : {}),
-          connected: item.connected === true,
-          canHost: item.canHost === true,
-          ...(Number.isSafeInteger(item.teamIndex) ? { teamIndex: Number(item.teamIndex) } : {}),
-          ...(item.profile && typeof item.profile === "object" && !Array.isArray(item.profile)
-            ? { profile: item.profile as PlayerProfile }
-            : {}),
-        }];
-      })
-      : [];
+    this.roster = parseRoster(message.roster);
     this.authority = message.authority === "server" || this.hostSeat === SERVER_HOST_SEAT ? "server" : "host";
     this.isHost = this.authority === "host" && this.seat === this.hostSeat;
+    this.approved = message.approved !== false;
+    this.requireHostApproval = message.requireHostApproval === true;
+    this.allowHostMigration = this.authority === "host" ? message.allowHostMigration !== false : false;
+    this.features = Array.isArray(message.features)
+      ? message.features.filter((value): value is string => typeof value === "string")
+      : [];
     if (!this.isHost) {
       this.pendingState = undefined;
       this.pendingHostState = undefined;
@@ -1268,10 +1535,93 @@ export class MultiplayerRoom {
     }
     if (message.type === "error") {
       const code = String(message.code || "multiplayer_error");
-      if (this.hostYieldPending && (code === "no_host_candidate" || code === "host_state_unavailable" || code === "not_host" || code === "stale_host_epoch")) {
+      const details = extractErrorDetails(message);
+      if (code === "rate_limited") {
+        this.rateLimitedCount += 1;
+        const category = typeof details?.category === "string" && details.category ? details.category : "unknown";
+        this.rateLimitedByCategory.set(category, (this.rateLimitedByCategory.get(category) ?? 0) + 1);
+      }
+      if (this.hostYieldPending && (code === "no_host_candidate" || code === "host_state_unavailable" || code === "not_host" || code === "stale_host_epoch" || code === "host_migration_disabled")) {
         this.hostYieldPending = false;
       }
-      return this.emit("error", multiplayerError(code, "room_active", retryableMultiplayerCode(code)));
+      return this.emit("error", multiplayerError(code, "room_active", retryableMultiplayerCode(code), undefined, details));
+    }
+    if (message.type === "join_request") {
+      const seat = Number(message.seat);
+      const userId = typeof message.userId === "string" && message.userId ? message.userId : undefined;
+      const profile = message.profile && typeof message.profile === "object" && !Array.isArray(message.profile)
+        ? (message.profile as PlayerProfile)
+        : undefined;
+      if (Number.isSafeInteger(seat) && !this.roster.some((member) => member.seat === seat)) {
+        this.roster = [
+          ...this.roster,
+          { seat, ...(userId ? { userId } : {}), connected: true, canHost: false, approved: false, ...(profile ? { profile } : {}) },
+        ];
+      }
+      return this.emit("joinRequest", { seat, ...(userId ? { userId } : {}), ...(profile ? { profile } : {}) });
+    }
+    if (message.type === "join_request_cancelled") {
+      const seat = Number(message.seat);
+      if (Number.isSafeInteger(seat)) {
+        this.roster = this.roster.filter((member) => member.seat !== seat || member.approved);
+      }
+      return;
+    }
+    if (message.type === "member_admitted") {
+      const seat = Number(message.seat);
+      const userId = typeof message.userId === "string" && message.userId ? message.userId : undefined;
+      const profile = message.profile && typeof message.profile === "object" && !Array.isArray(message.profile)
+        ? (message.profile as PlayerProfile)
+        : undefined;
+      if (seat === this.seat) {
+        this.approved = true;
+        if (Array.isArray(message.roster)) {
+          this.roster = parseRoster(message.roster);
+        }
+        this.flushPendingOnActive();
+      }
+      if (Number.isSafeInteger(seat)) {
+        if (this.roster.some((member) => member.seat === seat)) {
+          this.roster = this.roster.map((member) => member.seat === seat ? { ...member, approved: true } : member);
+        } else {
+          this.roster = [
+            ...this.roster,
+            { seat, ...(userId ? { userId } : {}), connected: true, canHost: false, approved: true, ...(profile ? { profile } : {}) },
+          ];
+        }
+      }
+      return this.emit("memberAdmitted", { seat, ...(userId ? { userId } : {}), ...(profile ? { profile } : {}) });
+    }
+    if (message.type === "kicked") {
+      const reason = String(message.reason || "kicked");
+      this.closed = true;
+      this.reconnectEnabled = false;
+      this.clearTimers(true);
+      this.detachLifecycle();
+      this.emit("kicked", { reason });
+      this.emit("closed", { reason });
+      return;
+    }
+    if (message.type === "peer_kicked") {
+      const seat = Number(message.seat);
+      const reason = typeof message.reason === "string" ? message.reason : "kicked";
+      this.roster = this.roster.filter((member) => member.seat !== seat);
+      if (this.presenceMap.delete(seat)) {
+        this.emit("presence", { seat, presence: null, all: this.presenceMap });
+      }
+      return this.emit("peerChanged", { type: "peer_kicked", seat, reason });
+    }
+    if (message.type === "snapshot_ready") {
+      const snapshotId = typeof message.snapshotId === "string" ? message.snapshotId : "";
+      if (!snapshotId) return;
+      return this.emit("snapshotReady", {
+        snapshotId,
+        fromSeat: Number(message.fromSeat ?? this.hostSeat),
+        ...(Number.isSafeInteger(message.targetSeat) ? { targetSeat: Number(message.targetSeat) } : {}),
+        sizeBytes: Number(message.sizeBytes ?? 0),
+        expiresAt: typeof message.expiresAt === "string" ? message.expiresAt : "",
+        ...(typeof message.contentEncoding === "string" && message.contentEncoding ? { contentEncoding: message.contentEncoding } : {}),
+      });
     }
     if (message.type === "peer_joined" || message.type === "peer_disconnected" || message.type === "peer_reconnected" || message.type === "peer_ready") {
       const reason = typeof message.reason === "string" ? message.reason : undefined;
@@ -1367,6 +1717,8 @@ export class MultiplayerRoom {
   }
 
   private async onBinary(value: ArrayBuffer | Uint8Array): Promise<void> {
+    this.rxBytes += value.byteLength;
+    this.rxFrames += 1;
     const frame = decodeMultiplayerFrame(value);
     if (frame.type === MultiplayerMessageType.roomInit) return this.emit("initialized", this.protocol.decodeRoomInit(frame.payload));
     if (frame.type === MultiplayerMessageType.sharedState) {
@@ -1422,11 +1774,22 @@ export class MultiplayerRoom {
     if (frame.type === MultiplayerMessageType.inputBatch) {
       if (!this.isHost || this.hostYieldPending || frame.hostEpoch !== this.hostEpoch) return;
       const reliable = (frame.flags & RELIABLE_INPUT_FLAG) !== 0;
+      const isRawBinary = (frame.flags & RAW_BINARY_FLAG) !== 0;
       const previous = this.lastReliableInputSequenceBySeat.get(frame.targetSeat) ?? 0;
       if (!reliable || frame.sequence > previous) {
-        const input = this.protocol.decodeInput(frame.payload);
         if (reliable) this.lastReliableInputSequenceBySeat.set(frame.targetSeat, frame.sequence);
-        this.emit("input", { seat: frame.targetSeat, input, sequence: frame.sequence });
+        if (isRawBinary) {
+          this.emit("raw", {
+            seat: frame.targetSeat,
+            data: frame.payload,
+            sequence: frame.sequence,
+            reliable,
+            volatile: (frame.flags & VOLATILE_FLAG) !== 0,
+          });
+        } else {
+          const input = this.protocol.decodeInput(frame.payload);
+          this.emit("input", { seat: frame.targetSeat, input, sequence: frame.sequence });
+        }
       }
       if (reliable) {
         this.sendFrame(MultiplayerMessageType.inputAck, new Uint8Array(), frame.targetSeat, 0, frame.sequence);
@@ -1436,7 +1799,18 @@ export class MultiplayerRoom {
     if (frame.type === MultiplayerMessageType.inputAck) {
       return this.emit("inputAcknowledged", { sequence: frame.sequence });
     }
-    if (frame.type === MultiplayerMessageType.gameEvent) return this.emit("event", this.protocol.decodeEvent(frame.payload));
+    if (frame.type === MultiplayerMessageType.gameEvent) {
+      if ((frame.flags & RAW_BINARY_FLAG) !== 0) {
+        return this.emit("raw", {
+          seat: this.hostSeat,
+          data: frame.payload,
+          sequence: frame.sequence,
+          reliable: false,
+          volatile: (frame.flags & VOLATILE_FLAG) !== 0,
+        });
+      }
+      return this.emit("event", this.protocol.decodeEvent(frame.payload));
+    }
     if (frame.type === MultiplayerMessageType.presence) {
       const seat = frame.targetSeat;
       if ((frame.flags & PRESENCE_CLEAR_FLAG) !== 0 || frame.payload.byteLength === 0) {
@@ -1484,16 +1858,16 @@ export class MultiplayerRoom {
     const state = this.pendingState;
     try {
       const sharedPayload = this.protocol.encodeSharedState(state.sharedState);
-      if (sharedPayload.byteLength > 4 * 1024) throw new Error("payload_too_large");
+      if (sharedPayload.byteLength > SHARED_STATE_PAYLOAD_LIMIT_BYTES) throw new Error("payload_too_large");
       const seatEntries = Object.entries(state.seatStates ?? {}).map(([seat, value]) => {
         const payload = this.protocol.encodeSeatState(value);
-        if (payload.byteLength > 2 * 1024) throw new Error("payload_too_large");
+        if (payload.byteLength > SEAT_STATE_PAYLOAD_LIMIT_BYTES) throw new Error("payload_too_large");
         return { seat: Number(seat), payload };
       });
       this.stateRevision += 1;
-      this.sendFrame(MultiplayerMessageType.sharedState, sharedPayload, NO_TARGET_SEAT, 4 * 1024);
+      this.sendFrame(MultiplayerMessageType.sharedState, sharedPayload, NO_TARGET_SEAT, SHARED_STATE_PAYLOAD_LIMIT_BYTES);
       for (const entry of seatEntries) {
-        this.sendFrame(MultiplayerMessageType.seatState, entry.payload, entry.seat, 2 * 1024);
+        this.sendFrame(MultiplayerMessageType.seatState, entry.payload, entry.seat, SEAT_STATE_PAYLOAD_LIMIT_BYTES);
       }
       this.pendingState = undefined;
       this.lastStateSentAt = Date.now();
@@ -1516,7 +1890,7 @@ export class MultiplayerRoom {
     const state = this.pendingHostState;
     try {
       const payload = this.protocol.encodeHostState(state);
-      this.sendFrame(MultiplayerMessageType.hostState, payload, NO_TARGET_SEAT, 16 * 1024);
+      this.sendFrame(MultiplayerMessageType.hostState, payload, NO_TARGET_SEAT, HOST_STATE_PAYLOAD_LIMIT_BYTES);
       this.pendingHostState = undefined;
       this.lastHostStateSentAt = Date.now();
     } catch (error) {
@@ -1530,7 +1904,7 @@ export class MultiplayerRoom {
   private flushPresence(): void {
     clearTimeout(this.presenceTimer);
     this.presenceTimer = undefined;
-    if (!this.presenceDirty || this.closed || this.phase !== "active" || this.socket?.readyState !== 1) return;
+    if (!this.presenceDirty || !this.approved || this.closed || this.phase !== "active" || this.socket?.readyState !== 1) return;
     const bytes = this.pendingPresenceBytes;
     const key = this.pendingPresenceKey;
     if (bytes === undefined || key === undefined) {
@@ -1563,23 +1937,30 @@ export class MultiplayerRoom {
     limit: number,
     sequence?: number,
     flags = 0,
+    targetMask = 0,
   ): void {
     if (payload.byteLength > limit) throw new Error("payload_too_large");
     if (this.socket?.readyState !== 1) throw new Error("room_connection_unavailable");
-    this.socket.send(encodeMultiplayerFrame({
+    const encoded = encodeMultiplayerFrame({
       type,
       flags,
       targetSeat,
+      targetMask,
       hostEpoch: this.hostEpoch,
       sequence: sequence ?? ++this.sequence,
       stateRevision: this.stateRevision,
       payload,
-    }));
+    });
+    this.socket.send(encoded);
+    this.txBytes += encoded.byteLength;
+    this.txFrames += 1;
   }
 
   private sendControl(message: Record<string, unknown>): void {
     if (this.socket?.readyState !== 1) throw new Error("room_connection_unavailable");
-    this.socket.send(JSON.stringify(message));
+    const encoded = JSON.stringify(message);
+    this.socket.send(encoded);
+    this.txBytes += encoded.length;
   }
 
   private startHeartbeat(): void {
@@ -1967,8 +2348,73 @@ function multiplayerError(
   phase: MultiplayerErrorPhase,
   retryable: boolean,
   cause?: unknown,
+  details?: Record<string, unknown>,
 ): GameAlgoMultiplayerError {
-  return new GameAlgoMultiplayerError(code, phase, { retryable, cause });
+  return new GameAlgoMultiplayerError(code, phase, { retryable, cause, details });
+}
+
+function extractErrorDetails(message: Record<string, unknown>): Record<string, unknown> | undefined {
+  const details: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(message)) {
+    if (key === "type" || key === "code" || value === undefined) continue;
+    details[key] = value;
+  }
+  return Object.keys(details).length > 0 ? details : undefined;
+}
+
+function parseRoster(raw: unknown): MultiplayerRoomMember[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap((value) => {
+    if (typeof value !== "object" || value === null) return [];
+    const item = value as Record<string, unknown>;
+    if (!Number.isSafeInteger(item.seat)) return [];
+    return [{
+      seat: Number(item.seat),
+      ...(typeof item.userId === "string" && item.userId ? { userId: item.userId } : {}),
+      connected: item.connected === true,
+      canHost: item.canHost === true,
+      approved: item.approved !== false,
+      ...(Number.isSafeInteger(item.teamIndex) ? { teamIndex: Number(item.teamIndex) } : {}),
+      ...(item.profile && typeof item.profile === "object" && !Array.isArray(item.profile)
+        ? { profile: item.profile as PlayerProfile }
+        : {}),
+    }];
+  });
+}
+
+function resolveEventRouting(
+  options: MultiplayerEventSendOptions,
+): { targetSeat: number; targetMask: number; flags: number } | null {
+  const volatileFlag = options.volatile === true ? VOLATILE_FLAG : 0;
+  const seats = typeof options.to === "object" && options.to !== null && "seats" in options.to ? options.to.seats : undefined;
+  if (seats !== undefined) {
+    if (seats.length === 0) return null;
+    const targetMask = seatsToBitmask(seats);
+    if (targetMask === 0) return null;
+    return { targetSeat: NO_TARGET_SEAT, targetMask, flags: MULTICAST_MASK_FLAG | volatileFlag };
+  }
+  const targetSeat = typeof options.to === "object" && options.to !== null && "seat" in options.to
+    ? options.to.seat
+    : NO_TARGET_SEAT;
+  return { targetSeat, targetMask: 0, flags: volatileFlag };
+}
+
+function toUint8Array(data: Uint8Array | ArrayBuffer): Uint8Array {
+  if (data instanceof Uint8Array) return data;
+  if (data instanceof ArrayBuffer || Object.prototype.toString.call(data) === "[object ArrayBuffer]") {
+    return new Uint8Array(data);
+  }
+  throw new Error("invalid_binary_payload");
+}
+
+function relaySnapshotUrl(relayUrl: string, suffix: string): string {
+  let normalized = relayUrl.trim();
+  if (/^ws:\/\//i.test(normalized)) normalized = `http://${normalized.slice(5)}`;
+  else if (/^wss:\/\//i.test(normalized)) normalized = `https://${normalized.slice(6)}`;
+  else if (!/^https?:\/\//i.test(normalized)) throw new Error("invalid multiplayer relay URL");
+  const parsed = parseHttpBaseUrl(normalized);
+  const basePath = parsed.pathname.replace(/\/+$/, "");
+  return `${parsed.origin}${basePath}/snapshots${suffix}`;
 }
 
 function asMultiplayerError(
@@ -1994,6 +2440,8 @@ function retryableMultiplayerCode(code: string): boolean {
     "lobby_connection_timeout",
     "lobby_member_disconnected",
     "relay_unavailable",
+    "relay_draining",
+    "room_not_active",
     "room_connection_failed",
     "room_connection_closed",
     "room_connection_timeout",

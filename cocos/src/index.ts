@@ -71,7 +71,7 @@ import {
   type CocosTargetSelection,
 } from "./runtime.ts";
 
-export const GAMEPROPEL_COCOS_SDK_VERSION = "1.0.1";
+export const GAMEPROPEL_COCOS_SDK_VERSION = "1.1.0";
 export const GAMEALGO_COCOS_SDK_VERSION = GAMEPROPEL_COCOS_SDK_VERSION;
 
 export interface CocosCapabilities {
@@ -673,10 +673,20 @@ export type {
   MatchJoinOptions,
   MultiplayerAuthority,
   MultiplayerErrorPhase,
+  MultiplayerEventSendOptions,
+  MultiplayerJoinRequestEvent,
+  MultiplayerMemberAdmittedEvent,
   MultiplayerPresenceEvent,
   MultiplayerPresenceOptions,
+  MultiplayerRawMessage,
+  MultiplayerRawSendOptions,
   MultiplayerRoomMember,
   MultiplayerRoomState,
+  MultiplayerRoomStats,
+  MultiplayerSnapshotDownloadResult,
+  MultiplayerSnapshotReadyEvent,
+  MultiplayerSnapshotUploadOptions,
+  MultiplayerSnapshotUploadResult,
   MultiplayerSocketFactory,
   PlayerProfile,
 } from "../../taptap-h5/src/multiplayer.ts";

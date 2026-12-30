@@ -12,11 +12,15 @@ import {
   DELTA_STATE_FLAG,
   encodeMultiplayerFrame,
   KEYTABLE_STATE_FLAG,
+  MULTICAST_MASK_FLAG,
   MultiplayerMessageType,
   NO_TARGET_SEAT,
   PRESENCE_CLEAR_FLAG,
+  RAW_BINARY_FLAG,
   RELIABLE_INPUT_FLAG,
+  seatsToBitmask,
   SERVER_HOST_SEAT,
+  VOLATILE_FLAG,
 } from "./multiplayer-wire.ts";
 
 const protocol = defineMultiplayerProtocol({
@@ -901,7 +905,7 @@ test("L3 room negotiates kt1/delta1 features, decodes key-table full/delta share
 
   const joinMsg = JSON.parse(socket.sent[0] as string) as { type: string; features?: string[] };
   assert.equal(joinMsg.type, "join");
-  assert.deepEqual(joinMsg.features, ["kt1", "delta1", "presence1"]);
+  assert.deepEqual(joinMsg.features, ["kt1", "delta1", "presence1", "binary1"]);
 
   const states: Array<{ sharedState?: Record<string, unknown>; stateRevision: number }> = [];
   room.onState((st) => states.push(st));
@@ -1229,6 +1233,359 @@ test("buffered host state is discarded if host ownership migrated while disconne
   assert.equal(room.isHost, false);
   assert.equal(binaryFrames(sockets[1], MultiplayerMessageType.sharedState).length, 0);
   assert.equal(binaryFrames(sockets[1], MultiplayerMessageType.hostState).length, 0);
+});
+
+test("joinLobby automatically retries on retryable room_not_active error", async () => {
+  const sockets: FakeSocket[] = [];
+  const matchmaking = new GameAlgoMatchmakingClient({
+    apiBaseUrl: "https://api.test",
+    gameKey: "ga_live_test",
+    fetchImpl: fetch,
+    identity: async () => ({ userId: "guest-1", sessionId: "sess-1" }),
+    socketFactory: () => {
+      const socket = new FakeSocket();
+      sockets.push(socket);
+      return socket as unknown as WebSocket;
+    },
+  });
+  const handle = matchmaking.joinLobby({
+    accessToken: "access-token",
+    controllerUrl: "ws://controller.test/match",
+    roomCode: "ABC123",
+    protocolHash: protocol.hash,
+    connectionRetries: 2,
+    retryDelayMs: 50,
+  });
+
+  await waitFor(() => sockets.length === 1);
+  sockets[0].open();
+  sockets[0].receive(JSON.stringify({ type: "error", code: "room_not_active" }));
+
+  await waitFor(() => sockets.length === 2, 1_000);
+  sockets[1].open();
+  sockets[1].receive(JSON.stringify({
+    type: "matched",
+    roomId: "room-coop-1",
+    relayId: "relay-1",
+    relayUrl: "ws://relay.test/room",
+    seat: 1,
+    hostSeat: 0,
+    ticket: "ticket-midgame",
+    authority: "host",
+    roomCode: "ABC123",
+    midGameJoin: true,
+  }));
+
+  const matched = await handle.waitForMatched();
+  assert.equal(matched.roomId, "room-coop-1");
+  assert.equal(matched.midGameJoin, true);
+  assert.equal(matched.authority, "host");
+  assert.equal(sockets.length, 2);
+});
+
+test("Phase 1: unified payload limits, sendRaw/onRaw multicast & volatile frames, structured rate_limited details, and getStats", async (context) => {
+  const { room, socket } = await connectedRoom({
+    seat: 0,
+    hostSeat: 0,
+    roster: [
+      { seat: 0, connected: true, canHost: true },
+      { seat: 1, connected: true, canHost: false },
+      { seat: 2, connected: true, canHost: false },
+      { seat: 3, connected: true, canHost: false },
+    ],
+  });
+  context.after(() => room.disconnect({ reconnect: false, skipLeaveMessage: true }));
+
+  const { room: peerRoom, socket: peerSocket } = await connectedRoom({
+    seat: 2,
+    hostSeat: 0,
+    roster: [
+      { seat: 0, connected: true, canHost: true },
+      { seat: 2, connected: true, canHost: false },
+    ],
+  });
+  context.after(() => peerRoom.disconnect({ reconnect: false, skipLeaveMessage: true }));
+
+  const joinMsg = JSON.parse(socket.sent.find((v): v is string => typeof v === "string" && v.includes('"type":"join"'))!);
+  assert.ok(joinMsg.features.includes("binary1"), "join handshake must negotiate binary1");
+  socket.sent.length = 0;
+  peerSocket.sent.length = 0;
+
+  // Non-host peer sends 2 KiB raw binary input via sendRaw (> old 512 B host limit, <= new 4 KiB unified limit)
+  const bigInput = new Uint8Array(2048);
+  bigInput.fill(0x5a);
+  peerRoom.sendRaw(bigInput, { reliable: true, volatile: true });
+  const inputFrames = binaryFrames(peerSocket, MultiplayerMessageType.inputBatch);
+  assert.equal(inputFrames.length, 1);
+  assert.equal(inputFrames[0].payload.byteLength, 2048);
+  assert.equal(inputFrames[0].flags & RAW_BINARY_FLAG, RAW_BINARY_FLAG);
+  assert.equal(inputFrames[0].flags & RELIABLE_INPUT_FLAG, RELIABLE_INPUT_FLAG);
+  assert.equal(inputFrames[0].flags & VOLATILE_FLAG, VOLATILE_FLAG);
+
+  // Host sends multicast + volatile raw binary event via sendRaw (6 KiB > old 512 B host limit, <= new 8 KiB unified limit)
+  const bigEvent = new Uint8Array(6144);
+  bigEvent[0] = 0xab;
+  bigEvent[6143] = 0xcd;
+  room.sendRaw(bigEvent, { to: { seats: [1, 3] }, volatile: true });
+  // Empty seats is a safe no-op
+  room.sendRaw(new Uint8Array([1, 2, 3]), { to: { seats: [] } });
+  const eventFrames = binaryFrames(socket, MultiplayerMessageType.gameEvent);
+  assert.equal(eventFrames.length, 1);
+  assert.equal(eventFrames[0].payload.byteLength, 6144);
+  assert.equal(eventFrames[0].targetMask, seatsToBitmask([1, 3]));
+  assert.equal(eventFrames[0].flags & MULTICAST_MASK_FLAG, MULTICAST_MASK_FLAG);
+  assert.equal(eventFrames[0].flags & VOLATILE_FLAG, VOLATILE_FLAG);
+  assert.equal(eventFrames[0].flags & RAW_BINARY_FLAG, RAW_BINARY_FLAG);
+
+  // Receive raw binary input (on Host) & raw binary event (on Peer) via unified onRaw
+  const hostRaw: Array<{ seat: number; len: number; reliable: boolean; volatile: boolean }> = [];
+  const peerRaw: Array<{ seat: number; len: number; reliable: boolean; volatile: boolean }> = [];
+  room.onRaw((ev) => hostRaw.push({ seat: ev.seat, len: ev.data.byteLength, reliable: ev.reliable, volatile: ev.volatile }));
+  peerRoom.onRaw((ev) => peerRaw.push({ seat: ev.seat, len: ev.data.byteLength, reliable: ev.reliable, volatile: ev.volatile }));
+
+  socket.receive(encodeMultiplayerFrame({
+    type: MultiplayerMessageType.inputBatch,
+    flags: RAW_BINARY_FLAG | RELIABLE_INPUT_FLAG,
+    targetSeat: 2,
+    hostEpoch: 1,
+    sequence: 11,
+    stateRevision: 0,
+    payload: new Uint8Array([1, 2, 3, 4]),
+  }).buffer);
+  peerSocket.receive(encodeMultiplayerFrame({
+    type: MultiplayerMessageType.gameEvent,
+    flags: RAW_BINARY_FLAG | VOLATILE_FLAG,
+    targetSeat: NO_TARGET_SEAT,
+    hostEpoch: 1,
+    sequence: 12,
+    stateRevision: 0,
+    payload: new Uint8Array([9, 8, 7]),
+  }).buffer);
+  await settle();
+
+  assert.deepEqual(hostRaw, [{ seat: 2, len: 4, reliable: true, volatile: false }]);
+  assert.deepEqual(peerRaw, [{ seat: 0, len: 3, reliable: false, volatile: true }]);
+  assert.equal(binaryFrames(socket, MultiplayerMessageType.inputAck).length, 1);
+
+  // Structured rate_limited error exposes error.details.category & updates getStats()
+  const errors: Error[] = [];
+  room.onError((err) => errors.push(err));
+  socket.receive(JSON.stringify({ type: "error", code: "rate_limited", category: "events" }));
+  socket.receive(JSON.stringify({ type: "error", code: "rate_limited", category: "input" }));
+  await settle();
+
+  assert.equal(errors.length, 2);
+  assert.ok(errors[0] instanceof GameAlgoMultiplayerError);
+  assert.equal((errors[0] as GameAlgoMultiplayerError).details?.category, "events");
+  const stats = room.getStats();
+  assert.ok(stats.txBytes > 6000);
+  assert.ok(stats.rxBytes > 0);
+  assert.equal(stats.txFrames, 2); // raw event + inputAck
+  assert.equal(stats.rxFrames, 1);
+  assert.equal(stats.rateLimitedCount, 2);
+  assert.deepEqual(stats.rateLimitedByCategory, { events: 1, input: 1 });
+});
+
+test("Phase 2: host approval (joinRequest/admit/kick) and allowHostMigration: false", async (context) => {
+  const hostSocket = new FakeSocket();
+  const hostConnecting = connectRoom("ws://relay.test/room", "host-ticket", protocol, {
+    connectRetries: 0,
+    socketFactory: () => hostSocket as unknown as WebSocket,
+  });
+  hostSocket.open();
+  hostSocket.receive(JSON.stringify({
+    type: "welcome",
+    roomId: "room-coop-approval",
+    seat: 0,
+    hostSeat: 0,
+    hostEpoch: 1,
+    phase: "active",
+    approved: true,
+    requireHostApproval: true,
+    allowHostMigration: false,
+    features: ["presence1", "binary1"],
+    sessionToken: "host-session",
+    roster: [{ seat: 0, userId: "host-u", connected: true, canHost: true, approved: true }],
+  }));
+  const hostRoom = await hostConnecting;
+  context.after(() => hostRoom.disconnect({ reconnect: false, skipLeaveMessage: true }));
+
+  assert.equal(hostRoom.requireHostApproval, true);
+  assert.equal(hostRoom.allowHostMigration, false);
+  assert.equal(hostRoom.approved, true);
+  assert.deepEqual(hostRoom.features, ["presence1", "binary1"]);
+
+  // setHostEligibility(false) must NOT auto-yield when allowHostMigration is false
+  hostSocket.sent.length = 0;
+  hostRoom.setHostEligibility(false);
+  assert.equal(
+    hostSocket.sent.some((v) => typeof v === "string" && JSON.parse(v).type === "host_yield"),
+    false,
+  );
+
+  const joinRequests: Array<{ seat: number; userId?: string }> = [];
+  const admitted: number[] = [];
+  const peerChanges: Array<{ type: string; seat: number; reason?: string }> = [];
+  hostRoom.onJoinRequest((req) => joinRequests.push({ seat: req.seat, userId: req.userId }));
+  hostRoom.onMemberAdmitted((ev) => admitted.push(ev.seat));
+  hostRoom.onPeerChanged((ev) => peerChanges.push(ev));
+
+  hostSocket.receive(JSON.stringify({ type: "join_request", seat: 1, userId: "guest-u", profile: { nick: "Bob" } }));
+  assert.deepEqual(joinRequests, [{ seat: 1, userId: "guest-u" }]);
+  assert.equal(hostRoom.roster.find((m) => m.seat === 1)?.approved, false);
+
+  hostRoom.admit(1);
+  assert.ok(hostSocket.sent.some((v) => typeof v === "string" && v === JSON.stringify({ type: "admit", seat: 1, hostEpoch: 1 })));
+  hostSocket.receive(JSON.stringify({ type: "member_admitted", seat: 1, userId: "guest-u" }));
+  assert.deepEqual(admitted, [1]);
+  assert.equal(hostRoom.roster.find((m) => m.seat === 1)?.approved, true);
+
+  hostRoom.kick(1, "afk");
+  assert.ok(hostSocket.sent.some((v) => typeof v === "string" && v === JSON.stringify({ type: "kick", seat: 1, hostEpoch: 1, reason: "afk" })));
+  hostSocket.receive(JSON.stringify({ type: "peer_kicked", seat: 1, reason: "afk" }));
+  assert.equal(hostRoom.roster.some((m) => m.seat === 1), false);
+  assert.deepEqual(peerChanges, [{ type: "peer_kicked", seat: 1, reason: "afk" }]);
+
+  // Guest perspective: starts unapproved, buffers presence until admitted, then receives kicked
+  const guestSocket = new FakeSocket();
+  const guestConnecting = connectRoom("ws://relay.test/room", "guest-ticket", protocol, {
+    connectRetries: 0,
+    socketFactory: () => guestSocket as unknown as WebSocket,
+  });
+  guestSocket.open();
+  guestSocket.receive(JSON.stringify({
+    type: "welcome",
+    roomId: "room-coop-approval",
+    seat: 1,
+    hostSeat: 0,
+    hostEpoch: 1,
+    phase: "active",
+    approved: false,
+    requireHostApproval: true,
+    allowHostMigration: false,
+    sessionToken: "guest-session",
+    roster: [
+      { seat: 0, connected: true, canHost: true, approved: true },
+      { seat: 1, connected: true, canHost: false, approved: false },
+    ],
+  }));
+  const guestRoom = await guestConnecting;
+  context.after(() => guestRoom.disconnect({ reconnect: false, skipLeaveMessage: true }));
+
+  assert.equal(guestRoom.approved, false);
+  guestSocket.sent.length = 0;
+  guestRoom.setPresence({ x: 10, y: 20 }, { immediate: true });
+  assert.equal(binaryFrames(guestSocket, MultiplayerMessageType.presence).length, 0, "presence waits until admitted");
+
+  guestSocket.receive(JSON.stringify({
+    type: "member_admitted",
+    seat: 1,
+    roster: [
+      { seat: 0, connected: true, canHost: true, approved: true },
+      { seat: 1, connected: true, canHost: false, approved: true },
+      { seat: 2, userId: "earlier-peer", connected: true, canHost: false, approved: true },
+    ],
+  }));
+  assert.equal(guestRoom.approved, true);
+  assert.equal(guestRoom.roster.some((m) => m.seat === 2 && m.userId === "earlier-peer"), true, "member_admitted roster sync restores earlier-admitted peers");
+  assert.equal(binaryFrames(guestSocket, MultiplayerMessageType.presence).length, 1, "buffered presence flushes on admit");
+
+  const kickedReasons: string[] = [];
+  const closedReasons: string[] = [];
+  guestRoom.onKicked(({ reason }) => kickedReasons.push(reason));
+  guestRoom.onClosed(({ reason }) => closedReasons.push(reason));
+  guestSocket.receive(JSON.stringify({ type: "kicked", reason: "wrong_password" }));
+  assert.deepEqual(kickedReasons, ["wrong_password"]);
+  assert.deepEqual(closedReasons, ["wrong_password"]);
+});
+
+test("Phase 3: HTTP ephemeral join snapshots upload, snapshot_ready, and download", async (context) => {
+  const requests: Array<{ url: string; method: string; headers: Record<string, string>; bodyLen?: number }> = [];
+  const storedPayload = new Uint8Array(64 * 1024);
+  for (let i = 0; i < storedPayload.length; i += 1) storedPayload[i] = i % 251;
+
+  const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const method = init?.method ?? "GET";
+    const headers = (init?.headers ?? {}) as Record<string, string>;
+    if (method === "POST") {
+      const body = init?.body as Uint8Array;
+      requests.push({ url, method, headers, bodyLen: body.byteLength });
+      return new Response(JSON.stringify({
+        snapshotId: "snap-world-01",
+        sizeBytes: body.byteLength,
+        expiresAt: "2027-01-01T00:01:00.000Z",
+        targetSeat: 1,
+      }), { status: 201, headers: { "content-type": "application/json" } });
+    }
+    requests.push({ url, method, headers });
+    return new Response(storedPayload, {
+      status: 200,
+      headers: {
+        "content-type": "application/octet-stream",
+        "x-snapshot-encoding": "gzip",
+        "x-snapshot-expires-at": "2027-01-01T00:01:00.000Z",
+      },
+    });
+  }) as typeof fetch;
+
+  const socket = new FakeSocket();
+  const connecting = connectRoom("wss://relay.example.com/room", "ticket-snap", protocol, {
+    connectRetries: 0,
+    fetchImpl: mockFetch,
+    socketFactory: () => socket as unknown as WebSocket,
+  });
+  socket.open();
+  socket.receive(JSON.stringify({
+    type: "welcome",
+    roomId: "room-snap",
+    seat: 0,
+    hostSeat: 0,
+    hostEpoch: 1,
+    phase: "active",
+    sessionToken: "sess-snap-token",
+    roster: [{ seat: 0, connected: true, canHost: true }],
+  }));
+  const room = await connecting;
+  context.after(() => room.disconnect({ reconnect: false, skipLeaveMessage: true }));
+
+  const uploaded = await room.uploadSnapshot(storedPayload, {
+    targetSeat: 1,
+    ttlMs: 45_000,
+    contentEncoding: "gzip",
+  });
+  assert.equal(uploaded.snapshotId, "snap-world-01");
+  assert.equal(uploaded.sizeBytes, storedPayload.byteLength);
+  assert.equal(uploaded.targetSeat, 1);
+  assert.equal(requests[0].url, "https://relay.example.com/room/snapshots");
+  assert.equal(requests[0].headers.authorization, "Bearer sess-snap-token");
+  assert.equal(requests[0].headers["x-target-seat"], "1");
+  assert.equal(requests[0].headers["x-snapshot-ttl-ms"], "45000");
+  assert.equal(requests[0].headers["x-snapshot-encoding"], "gzip");
+
+  const readyEvents: Array<{ snapshotId: string; sizeBytes: number; contentEncoding?: string }> = [];
+  room.onSnapshotReady((ev) => readyEvents.push({
+    snapshotId: ev.snapshotId,
+    sizeBytes: ev.sizeBytes,
+    contentEncoding: ev.contentEncoding,
+  }));
+  socket.receive(JSON.stringify({
+    type: "snapshot_ready",
+    snapshotId: "snap-world-01",
+    fromSeat: 0,
+    targetSeat: 1,
+    sizeBytes: storedPayload.byteLength,
+    expiresAt: "2027-01-01T00:01:00.000Z",
+    contentEncoding: "gzip",
+  }));
+  assert.deepEqual(readyEvents, [{ snapshotId: "snap-world-01", sizeBytes: storedPayload.byteLength, contentEncoding: "gzip" }]);
+
+  const downloaded = await room.downloadSnapshot("snap-world-01");
+  assert.equal(requests[1].url, "https://relay.example.com/room/snapshots/snap-world-01");
+  assert.equal(requests[1].headers.authorization, "Bearer sess-snap-token");
+  assert.equal(downloaded.contentEncoding, "gzip");
+  assert.equal(downloaded.expiresAt, "2027-01-01T00:01:00.000Z");
+  assert.deepEqual(downloaded.data, storedPayload);
 });
 
 async function connectedRoom(input: {
