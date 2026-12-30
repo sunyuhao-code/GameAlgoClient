@@ -103,9 +103,8 @@ test("TapTap H5 GameAlgoWebClient suppresses background currency flush while rew
     await client.waitForReady();
     assert.equal(client.trackCurrency("gold", 400, "gameplay", 400), true);
 
-    // Start reward ad -> adInFlight becomes true
-    const adSpace = client.createAdSpace({ adUnitId: "adunit-123" });
-    await adSpace.show("gap_0123456789abcdef0123456789abcdef");
+    // Mark reward ad showing -> adInFlight becomes true
+    client.setAdShowing(true);
 
     // Visibility goes hidden while ad is playing -> must NOT flush currency_summary
     now += 10_000;
@@ -115,8 +114,8 @@ test("TapTap H5 GameAlgoWebClient suppresses background currency flush while rew
     const duringAdCurrency = uploadedBatches.flat().filter((e) => e.eventType === "currency_summary");
     assert.equal(duringAdCurrency.length, 0, "currency_summary must not flush while reward ad is in flight");
 
-    // Close ad and return to foreground
-    closeAdCallback?.({ isEnded: true });
+    // Close ad via pure tracking API (auto-clears adShowing) and return to foreground
+    client.trackRewardAdClose("gap_0123456789abcdef0123456789abcdef", { isEnded: true });
     visibilityState = "visible";
     for (const cb of docListeners.get("visibilitychange") ?? []) cb();
 

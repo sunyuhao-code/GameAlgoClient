@@ -1,8 +1,8 @@
 # GameGrowth TapTap Maker / 小游戏 Lua SDK
 
-当前仓库源码版本：`2.8.1-lua`。新增托管云后端（Cloud Backend V1，Pro / Enterprise）L1 云存档 / 共享 KV / 短码分享与 L2 权威云动作 10 个核心接口（支持 `cloudBaseUrl` 独立配置与弱 `ETag`/`304` 自动缓存）；延续经济监控窗口聚合接口（`2.7.0-lua`+：`TrackCurrency` / `currency_summary`，前台阶梯定时 + 生命周期聚合）与可选性能监控模块（`Performance.lua`、`PerformanceDelivery.lua`、`PerformanceBudgetStore.lua`，复用既有事件上报通道并按单用户持久化日上限控量）、广告漏斗标准事件（`2.5.0-lua`+：`TrackAdOffer` 内置 1s 防抖与 120s 独立聚合窗口、`ShowRewardVideoAd` 重复回调防护与自动上报 `ad_fail` / `ad_view.rewarded`）、广告位容错上报（`2.4.2-lua`+）、会话增强（`2.4.0-lua`+：30 分钟空闲自动轮换与 `snapshotSeq` / `sessionSeq` / `previousPage`）、标准化会话状态与退出页面上报接口（`2.3.0-lua`+：`SetPage` / `SetSessionState` / `ClearSessionState`）及 `2.2.0-lua`+ `experimentIntegrationVersion` 为必填正整数（`>= 1`）的规范。
+当前仓库源码版本：`2.9.0-lua`。新增纯广告归因埋点接口（`GameAlgo.TrackRewardAdClose` / `GameAlgo.TrackAdFail` / `GameAlgo.SetAdShowing`，直接适配 Maker 官方 `sdk.RewardedVideoAd` 预加载接口，不再要求通过 SDK 代理广告播放；旧 `GameAlgo.ShowRewardVideoAd` 在运行时保留为 `@deprecated` 兼容壳）。延续托管云后端（Cloud Backend V1，Pro / Enterprise）L1 云存档 / 共享 KV / 短码分享与 L2 权威云动作 10 个核心接口（支持 `cloudBaseUrl` 独立配置与弱 `ETag`/`304` 自动缓存）、经济监控窗口聚合接口（`2.7.0-lua`+：`TrackCurrency` / `currency_summary`，前台阶梯定时 + 生命周期聚合）与可选性能监控模块（`Performance.lua`、`PerformanceDelivery.lua`、`PerformanceBudgetStore.lua`，复用既有事件上报通道并按单用户持久化日上限控量）、广告漏斗标准事件（`2.5.0-lua`+：`TrackAdOffer` 内置 1s 防抖与 120s 独立聚合窗口）、广告位容错上报（`2.4.2-lua`+）、会话增强（`2.4.0-lua`+：30 分钟空闲自动轮换与 `snapshotSeq` / `sessionSeq` / `previousPage`）、标准化会话状态与退出页面上报接口（`2.3.0-lua`+：`SetPage` / `SetSessionState` / `ClearSessionState`）及 `2.2.0-lua`+ `experimentIntegrationVersion` 为必填正整数（`>= 1`）的规范。
 
-> **行为变更提示（`2.4.2-lua`+）：** `TrackAdPlacement` 与 `ShowRewardVideoAd` 在传入非法或未登记格式的 `adPlacementId` 时，不再直接返回 `false` 阻断展示或上报，而是照常执行并携带兜底诊断字段（`adPlacementUnregistered = true`、`invalidAdPlacementId`；`placement` 优先保留调用方传入值或截断后的非法 ID，仅为空时回退 `"未登记广告位"`），由服务端保留归因并提示修复；依赖返回值拦截非法广告位 ID 的调用方请改为在接入校验阶段核对。
+> **行为变更提示（`2.4.2-lua`+）：** `TrackAdPlacement`、`TrackRewardAdClose` 与 `TrackAdFail` 在传入非法或未登记格式的 `adPlacementId` 时，不再直接返回 `false` 阻断上报，而是照常执行并携带兜底诊断字段（`adPlacementUnregistered = true`、`invalidAdPlacementId`；`placement` 优先保留调用方传入值或截断后的非法 ID，仅为空时回退 `"未登记广告位"`），由服务端保留归因并提示修复；依赖返回值拦截非法广告位 ID 的调用方请改为在接入校验阶段核对。
 
 > **Maker 内置版说明：** 当前 TapTap Maker 线上内置的 `urhox-libs 1.0.127` 已同步至 **`2.7.0-lua`**，完整包含上述全部核心能力与可选性能监控模块。快速核对项目实际安装的内置版本请查看 `.cache/packages/urhox-libs/current/urhox-libs/GameAlgo/GameAlgo.lua`（注意只读 kit 参考副本 `/workspace/urhox-libs/GameAlgo/GameAlgo.lua` 可能仍停留在旧版 `2.2.0-lua`，请以 `.cache/packages/urhox-libs/current/` 为准）；若老项目固定在 `< 1.0.127` 旧版，缺失的新接口按能力探测跳过即可（严禁降级手调 `TrackEvent("ad_offer")` / `Track("ad_offer")` 或自造 `ad_fail`），详细接入见 [Maker 内置 SDK 指南](https://gamegrowth.dirichlet.cn/dashboard/docs/index.html?topic=maker-builtin-sdk)。
 
@@ -371,50 +371,115 @@ GameAlgo.Flush()
 
 Lua SDK 为存量版本保留嵌套 JSON 的传输兼容，但新接入和新增字段一律使用上面的扁平 payload。需要描述多个属性时，把它们拆成稳定、含义明确的顶层字段，不要把业务对象或数组直接塞入事件。
 
-### Maker 激励视频
+### Maker 激励视频（`2.9.0-lua`+ 纯埋点接入）
 
-先通过 CLI 注册本游戏的广告位，将返回的 `gap_` ID 写入游戏点位常量。名称、广告类型和币种由服务端按登记定义补齐；业务 key/name 和其他游戏的 ID 不能代替登记 ID。
+先通过 CLI 注册本游戏的广告位（`reward` / `CNY`，不要默认使用 `USD`），将返回的 `gap_*` ID 写入游戏点位常量。名称、广告类型和币种由服务端按登记定义补齐；业务 key/name 和其他游戏的 ID 不能代替登记 ID。
 
-TapTap Maker 的广告曝光和“是否获得奖励”分开处理。Lua SDK `2.1.3-lua` 起，优先使用 `GameAlgo.ShowRewardVideoAd(adPlacementId, callback?, payload?)` 封装现有 `sdk:ShowRewardVideoAd(callback)`；它只调用一次真实宿主接口，不修改全局 `sdk`，不增加虚构的展示、关闭或奖励生命周期。
+`2.9.0-lua` 起，**广告创建、预加载、展示、重试与销毁完全由游戏直接调用 Maker 官方 `sdk.RewardedVideoAd` 负责**（禁止与旧接口 `sdk:ShowRewardVideoAd` 混用），GameGrowth SDK 只负责 3 个纯埋点接口：
 
-TapTap Maker / TapTap 小游戏接入时，广告和付费事件的 `currency` 统一使用 `CNY`。不要默认使用 `USD`。
+1. **`GameAlgo.TrackAdOffer(adPlacementId, payload)`**：激励广告按钮露出且可点击时调用（`ad_offer`，内置 1s 防抖与内存聚合）。
+2. **`GameAlgo.TrackRewardAdClose(adPlacementId, result, payload)`**：在原生 `sdk.RewardedVideoAd.onClose(result)` 回调内**无论是否完播都调用**（`ad_view`）。SDK 自动通过 `GameAlgo.ExtractAdTrackId(result)` 提取平台 `trackId`（收入先填 `0`、平台按 `trackId` 回补真实收入），自动写入 `rewarded = (result.isEnded == true)`，自动按 `trackId` 幂等去重，并立即 Flush。**仅当 `result.isEnded == true` 时发放游戏奖励。**
+3. **`GameAlgo.TrackAdFail(adPlacementId, errorOrReason, payload)`**：在 `load(cb)` 返回 `success == false` 或 `sdk.RewardedVideoAd.onError(err)` 回调内调用（`ad_fail`）。支持直接传宿主原始错误 table/字符串，自动提取 `errorCode` / `errorMessage` 并分类 `reason`（如 `no_fill`、`load_failed`、`load_timeout`、`show_failed`）。
 
-TapTap Maker 的广告回调 `result.extra` 中通常会包含内部广告 `trackId`。播放封装自动提取它并写入 `ad_view`，广告收入先填 `0`，后续平台通过 `trackId` 回补真实收入。游戏不用自行解析回调并补写广告事件。
-
-封装保留 Maker 的受理返回值，并将原始结果对象传给业务回调，每次请求最多传递一次。Maker 可能在返回 `false` 前同步调用失败回调；SDK 会等受理返回值确认后再执行同步回调，未受理请求不会记曝光。返回 `true` 仅表示受理，回调前不记曝光；已受理请求的首次结果回调统一提取真实 `trackId`，以 revenue=0、network=taptap 将 `ad_view` 入队并立即 Flush，再调用业务代码。不能根据 `success`、错误文案或缺少 `trackId` 过滤这次上报；缺少 ID 会记录 SDK 日志，且不会沿用传入 payload 的旧 Track ID。每次调用复制业务 payload，后续修改原 table 不会改变本次上报。
-
-`success` 只用于游戏发奖。重复通知不会重复上报或重复调用业务回调；业务回调异常会记录日志，不回滚上报、不重试发奖。统计失败也不会阻断业务回调。无宿主、原生调用抛错或参数非法时返回 `false, error`；不制造失败结果，不为原生没有触发的回调补调用。请求被拒绝后到达的原始回调仍最多透传一次，不记曝光。封装不会重试广告请求或承诺广告一定产生回调。
+#### 完整接入示例（`sdk.RewardedVideoAd` + `ad_offer` / `ad_view` / `ad_fail`）
 
 ```lua
-local accepted, requestError = GameAlgo.ShowRewardVideoAd(
-    AD_PLACEMENTS.classic_revive,
-    function(result)
-        if result and result.success == true then
+local AD_PLACEMENTS = {
+    classic_revive = "gap_0123456789abcdef0123456789abcdef",
+}
+
+local adLoaded = false
+local adShowing = false
+local currentPlacementId = nil
+local currentPayload = nil
+local attemptSettled = true
+
+-- 1. 广告入口弹出且可点时，记一次 ad_offer，并按需预加载（避免游戏刚启动 t=0 盲目空拉）
+function OnRevivePopupShown(round, wave)
+    GameAlgo.TrackAdOffer(AD_PLACEMENTS.classic_revive, { round = round, wave = wave })
+    if not adLoaded and sdk and sdk.RewardedVideoAd then
+        sdk.RewardedVideoAd.load(function(ok, err)
+            if ok == true then
+                adLoaded = true
+            else
+                adLoaded = false
+                -- 若本次预加载对应玩家正在等待的点击，可在此处记一次 ad_fail
+            end
+        end)
+    end
+end
+
+-- 2. 玩家点击看广告按钮
+function OnReviveAdClicked(round, wave)
+    if adShowing then return end
+    local ad = sdk and sdk.RewardedVideoAd
+    if not ad then
+        GameAlgo.TrackAdFail(AD_PLACEMENTS.classic_revive, "host_unavailable", { round = round, wave = wave })
+        ShowAdUnavailable()
+        return
+    end
+
+    currentPlacementId = AD_PLACEMENTS.classic_revive
+    currentPayload = { round = round, wave = wave }
+    attemptSettled = false
+
+    local onClose, onError
+    local function cleanup()
+        adShowing = false
+        if ad.offClose and onClose then pcall(ad.offClose, onClose) end
+        if ad.offError and onError then pcall(ad.offError, onError) end
+    end
+
+    onClose = function(result)
+        if attemptSettled then return end
+        attemptSettled = true
+        adLoaded = false
+        cleanup()
+        -- 无论 isEnded 真假都必须调用 TrackRewardAdClose 上报 ad_view（SDK 自动提取 trackId 与 rewarded）
+        GameAlgo.TrackRewardAdClose(currentPlacementId, result, currentPayload)
+        if type(result) == "table" and result.isEnded == true then
             RevivePlayer()
         end
-        -- 使用游戏原有逻辑处理提前关闭、失败、UI/音频恢复。
-        -- 封装已经负责上报，不重复统计曝光。
-    end,
-    { round = round, wave = wave }
-)
-if accepted == false then
-    -- 沿用 Maker 返回 false 的处理逻辑；它可能已经同步回调，也可能不回调。
-    -- 恢复 UI 等操作保持幂等，不在这里伪造回调或发奖。
-    ShowAdUnavailable(requestError)
+    end
+
+    onError = function(err)
+        if attemptSettled then return end
+        attemptSettled = true
+        adLoaded = false
+        cleanup()
+        -- 每次失败展示最多上报一次 ad_fail；原始 err table 会自动提取 errorCode / errorMessage
+        GameAlgo.TrackAdFail(currentPlacementId, err, currentPayload)
+        ShowAdUnavailable(err)
+    end
+
+    local function playNow()
+        adShowing = true
+        ad.onClose(onClose)
+        if ad.onError then ad.onError(onError) end
+        -- 可选：通知 SDK 正在展示全屏广告，避免退后台时误提前 flush currency_summary
+        GameAlgo.SetAdShowing(true)
+        ad.show()
+    end
+
+    if adLoaded then
+        playNow()
+    else
+        ad.load(function(ok, err)
+            if ok == true then
+                adLoaded = true
+                playNow()
+            else
+                onError(err or { reason = "load_failed", errMsg = "ad load failed" })
+            end
+        end)
+    end
 end
 ```
 
-该封装只适用于 Maker 当前激励视频与 trackId 回补链路，广告位注册为 `reward`、`CNY`。已有游戏将播放入口接到该封装，保留原来的奖励、UI 和音频收尾回调，不再为同一次曝光额外上报事件。
-
-广告结果保留发起时的用户、账号、会话与已有 Context。发起时尚无 Context 的迟到结果，可使用同一游戏、用户及调试环境后续取得的 Context；切换游戏或用户后收到的结果保存到原用户队列，待其再次初始化时补报。
-
-Delayed ad callbacks retain their original identity and session. Context-free results wait for a matching game, user and debug environment before replay.
-
-使用 `ShowRewardVideoAd` 时，原来的 `ad_view.payload` 自动增加 `adElapsedMs`（非负整数毫秒）和 `adElapsedSource="request_to_result"`，记录调用原生广告请求到首次原生结果回调的流程耗时。它可能包含等待、加载、播放和后台停留，不等同于精确曝光时长；SDK 不使用会在广告期间暂停的前台计时器。时间在回调入口固定，不包含后续业务回调、排队或重试耗时。只在开始和结果处读时钟，不新增事件、定时器或写盘周期。默认时钟精度取决于宿主，回退到 `os.time` 时只有秒级精度，字段单位仍为毫秒。
-
-自动封装会覆盖调用方传入的同名旧字段；时钟异常或倒退时省略两个字段，照常处理真实结果。拒绝或没有回调的请求不补造曝光。纯手动 `TrackAdPlacement` 没有开始边界，不自动推算时长；已有调用接口、trackId、曝光次数和奖励语义保持原样。
-
-SDK 日志用同一 `requestId` 关联受理结果、入队结果、是否带 trackId 及重复通知；`queued=true` 仍只是入队，接收验收结合 ACK/实时计数。通用边界已经由 SDK 契约测试覆盖，接入游戏只需核对广告位、实际播放、游戏奖励/收尾与本次事件接收，不需要反复添加探针覆盖所有通用分支。模拟宿主或手工调用回调只能用于离线测试，不能证明真实广告播放成功。
+#### 避坑清单
+- **不要在 `result.isEnded == false` 时跳过 `TrackRewardAdClose`**：提前关闭仍然是真实广告曝光（`ad_view` 带 `rewarded = false`），仅业务发奖判断 `result.isEnded == true`。
+- **用 `attemptSettled` 防止同一次失败双报 `ad_fail`**，并在 `cleanup()` 中解绑 `offClose` / `offError` 避免多次播放叠加回调。
+- **严禁混用 `sdk.RewardedVideoAd` 与旧接口 `sdk:ShowRewardVideoAd`**；旧版封装 `GameAlgo.ShowRewardVideoAd` 仅在运行时作为 `@deprecated` 兼容壳保留给尚未升级的老项目，新接入一律使用上方纯埋点方式。
 
 客户端 HTTP 请求由 `HttpTransport.lua` 异步执行，不依赖 update loop 轮询网络进度。SDK 会通过独立 `LuaScriptObject` 自行驱动定时 Flush、watchdog 和失败重试，开发者不需要自己开发定时 Flush，也不需要新增 Update 调用。Transport 会持有活动请求对象直到终态回调，创建、参数设置或 `Send` 的同步异常会转换成普通请求错误，同一请求只允许结算一次。
 

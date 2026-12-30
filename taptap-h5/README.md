@@ -176,163 +176,102 @@ discovery and discards its pending link. This event bypasses the GameAlgo event
 queue and ordinary-event quota. Failures use the optional SDK logger; success
 does not produce an extra log.
 
-### TapTap H5 rewarded ads
+### TapTap H5 rewarded ads (v3.0.0+ pure tracking)
 
-Since `@gamealgo/web@2.1.7`, use an ad-space handle for TapTap H5 rewarded ads:
+Starting with **`@gamepropel/sdk-taptap-h5@3.0.0` (`@gamealgo/web@3.0.0`)**, the SDK **no longer wraps or manages native ad loading/playback** (`createAdSpace` and `showRewardVideoAd` have been removed).
 
-First inspect this game's existing ad integration. If it already has a real
-`adUnitId`, reuse its variable, configuration or lookup without calling MCP or
-asking the developer for it again. Pure TapTap H5 minigames that follow TapTap's
-omitted-`adUnitId` pattern can call `client.createAdSpace({ orientation: "portrait" | "landscape" })`
-(or `client.createAdSpace()`) directly without an `adUnitId`, forwarding `orientation`
-to `tap.createRewardedVideoAd`. Route rewarded-ad playback through
-`client.createAdSpace(...).show(...)`, reusing the existing ad options and game
-reward/cleanup callbacks. The wrapper reports automatically; do not report the
-same exposure again in its `onClose`.
+The game calls TapTap H5's official `tap.createRewardedVideoAd(...)` directly (so the TapTap host owns loading, timeouts, retries, and salvage pools without SDK interference), and calls GameGrowth's three pure tracking methods:
+1. **`client.trackAdOffer(adPlacementId, payload?)`** — when a triggerable rewarded ad entry becomes visible (`ad_offer`, built-in 1s debounce & aggregation).
+2. **`client.trackRewardAdClose(adPlacementId, res, payload?)`** — inside native `ad.onClose(res)` **regardless of whether `res?.isEnded` is true** (`ad_view`). The SDK automatically extracts TapTap's `trackId`, sets `rewarded = (res?.isEnded === true)`, deduplicates repeated `trackId` callbacks, and flushes immediately. Only grant gameplay rewards when `res?.isEnded === true`.
+3. **`client.trackAdFail(adPlacementId, err, payload?)`** — inside native `ad.onError(err)` or `ad.show().catch(err)` (`ad_fail`, guarded per attempt so a single failed click reports `ad_fail` at most once). Pass the raw host error object or an explicit reason string (`"no_fill"`, `"load_failed"`, `"show_failed"`, `"load_timeout"`, `"host_unavailable"`).
 
-Only for new ads or missing configuration, obtain `adUnitId` through the official
-**H5 Minigame MCP**, rather than asking the developer to apply for or type an ID.
-Read `get_ads_integration_workflow`, verify
-the intended app with `get_current_app_info`, then call `check_ads_status`. It
-queries the server and matches `space_id` to the app's confirmed orientation.
-Only status `1` plus a valid ID permits `get_ad_integration_guide`, whose generated
-code contains the value to pass as `tapTapAdUnitId` below. A new MCP lookup must
-use its current result without falling back to old query output. Do not use
-another app's ID, a sample or a placeholder. If activation,
-orientation or a valid ID is missing, follow the MCP recovery guidance without
-guessing or polling. See the [official MCP setup guide](https://developer.taptap.cn/minigameapidoc/quick-start/mcp-guide/mcp-setup/) if it is not configured.
+Register each GameGrowth placement as `reward` / `CNY` first; the GameGrowth `gap_*` ID and TapTap's `adUnitId` are separate IDs.
 
-H5 games enable ads in TapTap Developer Center; they do not need to create media
-or ad units in Dirichlet for this flow. Zip-based Tap Minigames use a separate
-integration flow. Maker/UrhoX uses the Maker MCP's `get_ad_config` and Lua APIs;
-do not mix its tools, app context or IDs with this H5 flow.
+#### Complete TapTap H5 integration example (`ad_offer` + `ad_view` + `ad_fail`)
 
 ```ts
-// Bind the unit at game startup. The SDK automatically preloads it.
-// Pure TapTap H5 minigames without a dedicated adUnitId may omit adUnitId and pass orientation:
-// const rewardAd = gamePropel.createAdSpace({ orientation: "portrait" });
-const rewardAd = gamePropel.createAdSpace({ adUnitId: tapTapAdUnitId });
+const AD_PLACEMENTS = {
+  revive: "gap_0123456789abcdef0123456789abcdef",
+} as const;
 
-async function onReviveClick() {
+let rewardedAd: any = null;
+let adShowing = false;
+
+function getOrCreateRewardedAd() {
+  if (rewardedAd) return rewardedAd;
+  const tap = (globalThis as any).tap;
+  if (typeof tap?.createRewardedVideoAd !== "function") return null;
+  // Pass your game's TapTap adUnitId (or { orientation: "portrait" | "landscape" } for pure H5).
+  // Create lazily when the player actually enters an ad screen or clicks — avoid t=0 cold preload.
+  rewardedAd = tap.createRewardedVideoAd({ adUnitId: tapTapAdUnitId });
+  return rewardedAd;
+}
+
+// 1. Call when the revive/reward ad button becomes visible & clickable.
+function onShowRevivePopup(levelNo: number) {
+  gamePropel.trackAdOffer(AD_PLACEMENTS.revive, { level_no: levelNo });
+}
+
+// 2. Call when the player clicks the ad button.
+async function onReviveAdClick(levelNo: number) {
+  if (adShowing) return;
+  const ad = getOrCreateRewardedAd();
+  if (!ad) {
+    gamePropel.trackAdFail(AD_PLACEMENTS.revive, "host_unavailable", { level_no: levelNo });
+    showAdUnavailable();
+    return;
+  }
+
+  adShowing = true;
+  let settled = false;
+  const payload = { level_no: levelNo };
+
+  const cleanup = () => {
+    adShowing = false;
+    try { ad.offClose?.(onClose); } catch {}
+    try { ad.offError?.(onError); } catch {}
+  };
+
+  const onClose = (res?: { isEnded?: boolean; [key: string]: unknown }) => {
+    if (settled) return;
+    settled = true;
+    cleanup();
+    // ALWAYS track ad_view on close (even if res?.isEnded === false);
+    // SDK extracts trackId & sets rewarded automatically.
+    gamePropel.trackRewardAdClose(AD_PLACEMENTS.revive, res, payload);
+    if (res?.isEnded === true) {
+      revivePlayer();
+    }
+  };
+
+  const onError = (err: unknown) => {
+    if (settled) return;
+    settled = true;
+    cleanup();
+    // Track ad_fail once per failed attempt; raw host error is normalized automatically.
+    gamePropel.trackAdFail(AD_PLACEMENTS.revive, err, payload);
+    showAdUnavailable(err);
+  };
+
+  ad.onClose(onClose);
+  ad.onError?.(onError);
+  // Optional: suppress background currency_summary flush while fullscreen ad hides the WebView.
+  gamePropel.setAdShowing(true);
+
   try {
-    // Show on click. The SDK loads first if its automatic preparation is not ready.
-    await rewardAd.show(adPlacementIds.revive, {
-      onClose(result) {
-        if (result?.isEnded === true) revivePlayer();
-        // Keep UI/audio cleanup here; do not report the same ad again.
-      },
-      onError(error) { showAdUnavailable(error); },
-    }, { level_no: currentLevel });
-  } catch (error) {
-    showAdUnavailable(error);
+    await ad.show();
+  } catch (err) {
+    // Some hosts reject show() AND fire onError(); the `settled` guard prevents double ad_fail.
+    onError(err);
   }
 }
 ```
 
-GameAlgo automatically preloads after the ad-space is created and prepares the
-next ad after each real close, including early close. Developers do not call
-`preload()` or native `load()`. Automatic preparation never displays an ad,
-invokes reward callbacks or reports `ad_view`.
-
-Register the GameAlgo placement as `reward` / `CNY` first. Its `gap_` ID and the
-TapTap `adUnitId` are different IDs. This wrapper requires the TapTap H5 host;
-it does not intercept external ad instances or support unrelated ad providers.
-
-`client.createAdSpace(options?): GameAlgoRewardAdSpace` (`options?: { adUnitId?: string; orientation?: "portrait" | "landscape" }`) synchronously returns
-an ad handle and schedules automatic preparation without waiting for identity,
-config or network readiness. It snapshots the unit/orientation options and returns the same handle
-for the same client and option pair. Passing an explicit empty/whitespace `adUnitId` or an invalid
-`orientation` throws; pure TapTap H5 projects without an `adUnitId` should omit `adUnitId` (e.g.
-`{ orientation: "portrait" }` or `{}`). It currently supports TapTap H5 rewarded video only.
-
-`rewardAd.show(adPlacementId, callbacks?, payload?): Promise<void>` uses the
-prepared ad, joins an automatic load already in progress, or loads on demand
-after a previous failure. A ready instance calls native show in the caller's
-click stack without an intervening await.
-Its Promise follows load/show calls, does **not** wait for close, and does not
-confirm completion, a reward or ingestion. If the first native show throws or
-rejects before a real close, the SDK reloads and retries show once, except for
-timeouts, cancellation and native `1003` (`already pending` / `already showing`). A recovered
-request does not invoke the business `onError`. Recovery keeps the playback lock;
-callbacks retained from the failed attempt cannot complete the retry. Creation,
-load and final show exceptions/rejections reject unchanged. A final native
-`onError` is forwarded once with its original arguments, without an exposure or
-a synthetic Promise rejection. An error after show has resolved, or a real close,
-never replays the ad. Both callbacks are optional and
-receive all original arguments. Only the game decides whether to grant rewards.
-
-The default native singleton is shared, including its playback lock across
-WebClients. Normal close keeps the instance and removes only this playback's
-listeners/context. Different GameAlgo placements can reuse one native unit.
-Changing native units is allowed while idle or when only an automatic background
-preload is in flight; active playback or explicit foreground load conflicts
-reject as busy, without queuing another ad. If the host drops `onClose` after
-`show()` resolves (for example after jumping to an external app), a subsequent
-`show()` automatically recovers once any of the following holds:
-- the game has returned to foreground (via `visibilitychange`, `pageshow`, `tap.onShow`,
-  or paired `window.blur -> focus`) for at least 5 seconds;
-- no foreground return was observed, at least 15 seconds have elapsed since `show()`
-  resolved, the page is visible, and a fresh `isTrusted` user interaction
-  (`pointerdown` / `touchstart` / `click` / `keydown` within 2 seconds) occurred after
-  the 15-second mark; or
-- 120 seconds have elapsed since `show()` resolved.
-
-When recovering an orphaned playback, the SDK retires the stale native instance,
-invalidates its retained callbacks without fabricating `ad_view` or rewards,
-emits an `ad_fail` (`reason="ad_stale"`), delivers a single terminal `onError`
-(`errCode="ad_stale"`) to unblock the old caller/bridge, logs a diagnostic notice,
-and lets the new request proceed. If `show()` itself never settles after opening/backgrounding,
-the next explicit request recovers after 15 seconds in foreground (or 15 seconds +
-fresh visible `isTrusted` interaction when `focus`/`onShow` was also dropped, or 120 seconds
-hard ceiling).
-Native `1003` errors are split by message: bare `1003` or explicit busy/already-showing
-errors retire the instance immediately without blind retry (including via `onError`
-while `show()` is pending), whereas retryable `1003` errors (such as `ad expired or invalid`)
-destroy and recreate the native instance cleanly for one reload-and-retry attempt.
-Queued callbacks from a retired instance cannot report an exposure or invoke game
-reward callbacks.
-Automatic preparation keeps only the
-current native unit warm and never switches away from another handle. A native
-onLoad that already marked the next ad ready prevents a redundant SDK load. Hosts
-without reliable listener removal retire the instance instead of accumulating
-callbacks. `client.close()` stops automatic preparation, releases ownership, cancels pending
-calls and makes that client's retained callbacks inert.
-
-On the first real `onClose` after show has been called, the SDK extracts the
-original track ID, reports `ad_view` with revenue `0` and network `taptap`, starts
-the urgent keepalive upload, then invokes game code. Early close, failure codes,
-`isEnded=false` and a missing ID still report. A stale `payload.trackId` is never
-used. The payload and callbacks belong to that playback, not to preload. Each
-playback ignores duplicate closes; recently reported track IDs also guard
-against old closes redelivered to a later listener. A queued real close after a
-native error retains its original context. Callback/cleanup exceptions cannot
-undo reporting, and a reporting exception cannot block the game callback.
-
-The playback wrapper also adds `payload.adElapsedMs` (nonnegative integer
-milliseconds) and `payload.adElapsedSource="show_call_to_close"`. Measurement
-starts immediately before the native `show()` call that leads to this close,
-excluding SDK preload and any earlier failed attempt/reload. It ends at the
-first accepted native close, before parsing/reporting/cleanup or game callbacks;
-queueing, identity hydration and upload retries do not extend it. Each playback
-starts a new measurement. This is elapsed playback-flow time and may include
-host presentation delay or background stays; it is not a precise visible-ad
-duration. The default clock is monotonic `performance.now()`, with `Date.now()`
-as fallback; an explicit client `now` override is respected.
-
-Only boundary clock reads are added, without another event or timer. Stale
-caller-supplied elapsed fields are replaced; invalid or backwards clock readings
-omit both fields without suppressing a real close. Manual `trackAdPlacement()`
-has no native start boundary and does not infer elapsed time. Other host SDKs
-sharing the playback manager do not automatically enable this TapTap metric.
-
-If a real ad closes before asynchronous identity restoration completes, its
-exposure waits in a bounded in-memory buffer. After the real identity and session
-context arrive, it uploads with the original close time, session and track ID;
-the SDK does not invent a temporary identity or block the game callback. This
-pre-identity buffer cannot survive page termination. Optional logger messages
-show `identity restore started`, `identity ready`, `ad_view identity buffered`,
-`ad_view identity released`, `context ready` and `ad_view upload ack`. Acceptance
-into the local buffer (`queued=true`) is distinct from a server upload ACK.
+#### Common pitfalls to avoid
+- **Always call `trackRewardAdClose` in `onClose`, even when `res?.isEnded === false`**: early close is still a real ad impression (`ad_view` with `rewarded: false`); only gate your game reward on `res?.isEnded === true`.
+- **Always guard `onError` + `show().catch` with `settled`**: ensures one failed playback emits at most one `ad_fail` and never fires after `onClose`.
+- **Do not create/load ads at `t=0` startup**: create the native instance lazily when entering an ad screen or on click so early-exit players do not inflate unfilled requests and depress show/fill rate.
+- **Other ad formats/providers**: use `client.trackAdPlacement(adPlacementId, actualRevenue, network, payload)` inside your mediation impression callback.
 
 For storage diagnosis only, pass `browserStorage: { logger: console.info }`
 (or a logger to an explicitly created `GameAlgoBrowserStorage`). It records
@@ -340,54 +279,8 @@ operation stages, duration, result types and a pending notice after 3 seconds,
 without printing storage keys or values. These notices do not cancel operations
 or replace an existing identity. Storage diagnostics are off by default.
 
-`client.showRewardVideoAd(id, { adUnitId, onClose, onError }, payload?)` remains
-compatible. Startup preparation requires binding the native unit through
-`createAdSpace`. Version 2.1.7 removes manual preload methods; remove those calls
-when upgrading from 2.1.6 and call `show()` for playback.
-
-Automatic preparation errors only use the optional SDK logger, without invoking
-business `onError`, reporting an exposure or starting an infinite background retry
-loop. A later `show()` can load on demand. Background preload times out after 30
-seconds, while foreground `show()` accepts `loadTimeoutMs` (default 15 seconds)
-and `signal` (`AbortSignal`) in its options/callbacks. The timeout applies to each
-native load and each pending native show call, rather than the whole request.
-If the app backgrounded after show started, the pending-show timeout is skipped
-to avoid interrupting a real fullscreen ad; the next-request 120-second recovery
-still applies. Timeout or cancellation during load/pending show retires the stuck
-slot and releases its playback lock immediately, so the next explicit show can
-retry without hitting `busy`. An already-resolved show is not cancelled by its signal.
-
-For a stuck-ad UI, handle both Promise rejection and native `onError` to leave the
-loading state and let the player retry. Grant rewards only from a real `onClose`
-whose `isEnded` is true. Do not permanently disable the ad button after a `busy`
-error: orphan recovery runs on the next explicit SDK show request. Recovery does
-not manufacture a close callback or reward for the abandoned request. If the
-native fullscreen UI itself freezes or prevents JavaScript from running, these
-SDK state protections cannot guarantee that the host closes that UI.
-
-A late host bridge is
-discovered for up to 10 seconds after handle creation; show can still acquire it
-on demand afterward.
-
-Run `npm run check:ads:stress` for deterministic simulated-host fault stress;
-`-- --rounds 10000 --seed 42` changes its workload. This checks SDK lock recovery,
-callback isolation and resource cleanup, rather than native-device ad throughput.
-
-Existing TapTap H5 rewarded-ad integrations should route playback through this
-wrapper, reusing the game's real ad unit ID and reward/cleanup callbacks.
-Other ad formats or providers use their documented impression/revenue callbacks
-to report standard `ad_view` events with this game's registered `adPlacementId`,
-actual `revenue` and optional `network` / `trackId`. Server supplies registered
-name/type/currency; the registered currency must match the actual revenue unit.
-The SDK does not observe external ad instances automatically. Report each valid
-exposure once; requests, loads and reward grants are not additional exposures.
-
-Wrapper branches are covered by SDK tests. For each game still play a real ad,
-check placement, game rewards/UI, and confirm new non-debug `ad_view` reception
-and the original track ID. Avoid repeatedly inserting generic SDK probes.
-Manual adapters additionally need early/duplicate-close checks. Use
-`gamegrowth events count --event-type ad_view --json` for live ingress; enqueue
-success or a mocked callback alone does not prove real ad delivery.
+Verify real ad ingress with `gamegrowth events count --event-type ad_view --json`
+and `gamegrowth events count --event-type ad_fail --json`.
 
 The SDK uses IndexedDB for stable anonymous identity, config snapshots,
 milestone de-duplication, and its durable event queue. `localStorage` and then

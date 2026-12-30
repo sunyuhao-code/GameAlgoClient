@@ -52,15 +52,17 @@ sdk.tracker.trackLevelStart({ level_id: "lv_1", speed });
 sdk.trackCurrencyGain("gold", 100, "gameplay", 250);
 sdk.tracker.trackLevelEnd({ level_id: "lv_1", result: "win" });
 
-// 3. 激励视频广告（TapTap H5 / 微信 / 抖音开箱即用；原生需传 nativeAdAdapter）
-const adSpace = sdk.createAdSpace({ adUnitId: "your-ad-unit-id" });
-await adSpace.show("revive_popup", {
-  onClose: (result) => {
-    if (result?.isEnded) {
-      // 发放激励奖励
-    }
-  },
-});
+// 3. 激励视频广告
+// - TapTap H5 / Web（v2.0.0+）：直接调用原生 tap.createRewardedVideoAd()，在回调里调用纯埋点接口：
+//   - 入口露出：sdk.trackAdOffer(adPlacementId, { scene: "revive" })
+//   - 广告关闭：sdk.trackRewardAdClose(adPlacementId, res, { scene: "revive" })
+//   - 播放失败：sdk.trackAdFail(adPlacementId, err, { scene: "revive" })
+// - 微信 / 抖音小游戏（或原生传 nativeAdAdapter）：可继续使用 sdk.createAdSpace({ adUnitId }).show(...)
+sdk.trackAdOffer("gap_0123456789abcdef0123456789abcdef", { scene: "revive" });
+// 原生 onClose(res) 中无论 res?.isEnded 真假都上报 ad_view；仅 res?.isEnded === true 时发奖：
+// sdk.trackRewardAdClose("gap_0123456789abcdef0123456789abcdef", res, { scene: "revive" });
+// 原生 onError(err) / show().catch(err) 中上报一次 ad_fail：
+// sdk.trackAdFail("gap_0123456789abcdef0123456789abcdef", err, { scene: "revive" });
 
 // 4. L1 云存档（支持托管自动合并与直接读写）
 const save = await sdk.getCloudSave("main");
