@@ -1037,6 +1037,20 @@ export { GameAlgoBrowserStorage } from "./browser-storage.ts";
 export { defineJsonRoomProtocol, defineMultiplayerProtocol } from "./multiplayer-protocol.ts";
 export { SERVER_HOST_SEAT } from "./multiplayer-wire.ts";
 export { BinaryReader, BinaryWriter } from "./binary-codec.ts";
+export {
+  defineEntityDeltaCodec,
+  ENTITY_DELTA_MAGIC,
+  type EntityCollection,
+  type EntityDeltaApplyResult,
+  type EntityDeltaCodec,
+  type EntityDeltaCodecOptions,
+  type EntityDeltaEncodeInput,
+  type EntityDeltaPacket,
+  type EntityDeltaPeek,
+  type EntityDeltaTracker,
+  type EntityFieldSpec,
+  type EntityFieldType,
+} from "./entity-delta.ts";
 export { gunzipBytes, inflateRawBytes } from "./gzip-inflate.ts";
 export {
   connectRoom,
