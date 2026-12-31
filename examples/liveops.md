@@ -79,7 +79,7 @@ await client.reportLiveOpsCrash({ build: currentBuild, signature: "match-load", 
 - Swift 使用 `try await sdk.listLiveOpsMail(cloudToken: token)`，响应为 `[String: JSONValue]`。
 - Unity 在 `GamePropelSDK.Client` 上使用表中 Lua 的方法名加 `Async`，例如 `await client.ClaimLiveOpsMailAsync(mailId, token)`。返回 `JsonObject`，HTTP 失败抛出 `LiveOpsException`。
 - Lua 使用 `GameAlgo.ListLiveOpsMail({ cloudToken = token }, callback)`，回调参数为 `err, result, response`。
-- Godot 使用 `await client.list_live_ops_mail({"cloudToken": token})`。检查 `ok` 后读取 `data` 或 `error`。
+- Godot 使用 `await client.list_live_ops_mail({"cloudToken": token})`。检查 `ok` 后读取 `data` 或 `error`。原生 ZIP 面向 Android 和 iOS，未附带 macOS 桌面运行库。使用 Godot Web 导出时，按 [H5 桥接指南](../godot/TAPTAP_H5.md) 加载 JS 桥接文件。
 - 心跳、业务计数器和运营告警仅供游戏服调用。
 
 ## 在本地重复单游戏测试
