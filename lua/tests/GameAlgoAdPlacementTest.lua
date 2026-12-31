@@ -687,4 +687,95 @@ do
     assert(reinitOffer ~= nil, "pending ad_offer must be flushed and persisted before re-Init")
 end
 
+-- Pure tracking APIs for native sdk.RewardedVideoAd (TrackRewardAdClose + TrackAdFail + SetAdShowing)
+do
+    local pureReqs = {}
+    local pureTransport = {
+        Request = function(options, callback)
+            if options.url:match("/v1/config$") then
+                callback(nil, {
+                    status = 200,
+                    body = cjson.encode({
+                        contextId = "ctx-pure-ad",
+                        configVersion = "v1",
+                        ttlSeconds = 60,
+                        experiments = {},
+                        configFiles = {},
+                    }),
+                })
+            elseif options.url:match("/v1/events/batch$") then
+                local body = cjson.decode(options.body)
+                table.insert(pureReqs, body)
+                callback(nil, { status = 200, body = cjson.encode({ accepted = #(body.events or {}), stored = #(body.events or {}) }) })
+            end
+        end,
+    }
+    local pureSdk = dofile("lua/GameAlgo.lua")
+    local pureNow = 500000
+    pureSdk.Init({
+        gameKey = "ga_live_pure_ad_tracking",
+        userId = "u-pure-ad",
+        sessionId = "sess-pure-ad",
+        experimentIntegrationVersion = 1,
+        transport = pureTransport,
+        autoFetch = false,
+        preloadConfigFiles = false,
+        nowMs = function() return pureNow end,
+        logger = function() end,
+    })
+    pureSdk.FetchConfig(function(e) assert(e == nil, tostring(e)) end)
+
+    local function pureEventsOf(eventType)
+        local out = {}
+        for _, req in ipairs(pureReqs) do
+            for _, ev in ipairs(req.events or {}) do
+                if ev.eventType == eventType then table.insert(out, ev) end
+            end
+        end
+        return out
+    end
+
+    -- 1. Offer + sdk.RewardedVideoAd onClose (isEnded=true + extra JSON trackId)
+    assert(pureSdk.TrackAdOffer(id, { scene = "revive" }) == true)
+    assert(pureSdk.TrackRewardAdClose(id, { isEnded = true, extra = '{"trackId":"maker_trk_100"}' }, { scene = "revive" }) == true)
+    -- Duplicate trackId must be ignored
+    assert(pureSdk.TrackRewardAdClose(id, { isEnded = true, trackId = "maker_trk_100" }) == false)
+    -- Early close (isEnded=false) still tracks ad_view with rewarded=false
+    assert(pureSdk.TrackRewardAdClose(id, { isEnded = false, track_id = "maker_trk_101" }) == true)
+    -- Colon syntax + legacy success=true also works
+    assert(pureSdk:TrackRewardAdClose(id, { success = true, trackId = "maker_trk_102" }) == true)
+
+    -- 2. TrackAdFail with raw error table (1004 -> no_fill), explicit reason string, and colon syntax
+    assert(pureSdk.TrackAdFail(id, { errCode = 1004, errMsg = "no suitable ad" }, { scene = "shop" }) == true)
+    assert(pureSdk.TrackAdFail(id, "load_failed", { errorCode = 1003, errorMessage = "network error" }) == true)
+    assert(pureSdk:TrackAdFail(id, "request timed out") == true)
+
+    pureSdk.Flush()
+
+    local views = pureEventsOf("ad_view")
+    assert(#views == 3, "expected 3 ad_view events, got " .. tostring(#views))
+    assert(views[1].payload.adPlacementId == id)
+    assert(views[1].payload.network == "taptap")
+    assert(views[1].payload.revenue == 0)
+    assert(views[1].payload.trackId == "maker_trk_100")
+    assert(views[1].payload.rewarded == true)
+    assert(views[2].payload.trackId == "maker_trk_101")
+    assert(views[2].payload.rewarded == false)
+    assert(views[3].payload.trackId == "maker_trk_102")
+    assert(views[3].payload.rewarded == true)
+
+    local offers = pureEventsOf("ad_offer")
+    assert(#offers == 1 and offers[1].payload.offerCount == 1, "pending ad_offer flushed on TrackRewardAdClose")
+
+    local fails = pureEventsOf("ad_fail")
+    assert(#fails == 3, "expected 3 ad_fail events, got " .. tostring(#fails))
+    assert(fails[1].payload.reason == "no_fill")
+    assert(fails[1].payload.errorCode == 1004)
+    assert(fails[1].payload.errorMessage == "no suitable ad")
+    assert(fails[1].payload.scene == "shop")
+    assert(fails[2].payload.reason == "load_failed")
+    assert(fails[2].payload.errorCode == 1003)
+    assert(fails[3].payload.reason == "load_timeout")
+end
+
 print("Lua registered ad placements and Maker reward ad wrapper contracts passed")

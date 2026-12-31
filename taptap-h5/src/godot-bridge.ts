@@ -343,8 +343,14 @@ export function createGodotTapTapH5Bridge(deps: GodotBridgeDeps = {}): GodotTapT
 
       case "track_ad_fail": {
         const adPlacementId = cleanString(pick(args, "adPlacementId", "ad_placement_id"));
-        const reason = cleanString(args.reason) || "unknown";
-        return requireClient().tracker.trackAdFail(adPlacementId, reason, (args.payload ?? {}) as JsonValue);
+        const errorOrReason = args.error ?? (cleanString(args.reason) || "unknown");
+        return requireClient().trackAdFail(adPlacementId, errorOrReason, (args.payload ?? {}) as Record<string, JsonValue>);
+      }
+
+      case "track_reward_ad_close": {
+        const adPlacementId = cleanString(pick(args, "adPlacementId", "ad_placement_id"));
+        const closeResult = pick(args, "closeResult", "close_result") ?? args.result;
+        return requireClient().trackRewardAdClose(adPlacementId, closeResult, (args.payload ?? {}) as Record<string, JsonValue>);
       }
 
       case "track_ad_placement": {
@@ -432,10 +438,8 @@ export function createGodotTapTapH5Bridge(deps: GodotBridgeDeps = {}): GodotTapT
         if (rawOrientation !== undefined && !orientation) {
           throw Object.assign(new Error("orientation must be portrait or landscape"), { code: "invalid_orientation" });
         }
-        requireClient().createAdSpace({
-          ...(adUnitId ? { adUnitId } : {}),
-          ...(orientation ? { orientation } : {}),
-        });
+        // TapTap H5 SDK v3 no longer preloads ads automatically; host owns ad loading.
+        requireClient();
         return true;
       }
 
@@ -501,10 +505,22 @@ export function createGodotTapTapH5Bridge(deps: GodotBridgeDeps = {}): GodotTapT
         const adUnitId = cleanString(rawAdUnitId);
         const rawOrientation = args.orientation;
         const orientation = rawOrientation === "portrait" || rawOrientation === "landscape" ? rawOrientation : undefined;
-        const loadTimeoutMs = pick<number>(args, "loadTimeoutMs", "load_timeout_ms");
         const payload = isPlainObject(args.payload) ? (args.payload as Record<string, JsonValue>) : {};
         return await new Promise<Record<string, unknown>>((resolve) => {
           let settled = false;
+          let ad: {
+            show?: () => unknown;
+            onClose?: (cb: (result?: GameAlgoRewardVideoCloseResult) => void) => void;
+            offClose?: (cb: (result?: GameAlgoRewardVideoCloseResult) => void) => void;
+            onError?: (cb: (...values: unknown[]) => void) => void;
+            offError?: (cb: (...values: unknown[]) => void) => void;
+          } | undefined;
+          let onCloseListener: ((result?: GameAlgoRewardVideoCloseResult) => void) | undefined;
+          let onErrorListener: ((...values: unknown[]) => void) | undefined;
+          const detach = (): void => {
+            try { if (onCloseListener) ad?.offClose?.(onCloseListener); } catch { /* ignore */ }
+            try { if (onErrorListener) ad?.offError?.(onErrorListener); } catch { /* ignore */ }
+          };
           const finish = (
             eventName: "reward_ad_closed" | "reward_ad_error",
             eventPayload: Record<string, unknown>,
@@ -512,6 +528,7 @@ export function createGodotTapTapH5Bridge(deps: GodotBridgeDeps = {}): GodotTapT
           ): void => {
             if (settled) return;
             settled = true;
+            detach();
             emitEvent(eventName, eventPayload);
             resolve(outcome);
           };
@@ -527,40 +544,52 @@ export function createGodotTapTapH5Bridge(deps: GodotBridgeDeps = {}): GodotTapT
             finish("reward_ad_error", { adPlacementId, adUnitId, error: err }, outcome);
             return;
           }
-          void active.showRewardVideoAd(
-            adPlacementId,
-            {
+          const tap = (globalThis as { tap?: { createRewardedVideoAd?: (opts: Record<string, unknown>) => typeof ad } }).tap;
+          if (typeof tap?.createRewardedVideoAd !== "function") {
+            const err = serializeError("TapTap rewarded video ad API is unavailable", "host_unavailable");
+            active.trackAdFail(adPlacementId, { reason: "host_unavailable", message: err.message }, payload);
+            finish("reward_ad_error", { adPlacementId, adUnitId, error: err }, { closed: false, isEnded: false, error: err });
+            return;
+          }
+          try {
+            const createOptions: Record<string, unknown> = {
               ...(adUnitId ? { adUnitId } : {}),
               ...(orientation ? { orientation } : {}),
-              ...(typeof loadTimeoutMs === "number" && loadTimeoutMs > 0 ? { loadTimeoutMs } : {}),
-              onClose: (result: GameAlgoRewardVideoCloseResult | undefined) => {
-                const outcome = {
-                  closed: true,
-                  isEnded: Boolean(result?.isEnded),
-                  result: safeJsonClone(result ?? {}),
-                };
-                finish("reward_ad_closed", { adPlacementId, adUnitId, ...outcome }, outcome);
-              },
-              onError: (...values: unknown[]) => {
-                const err = serializeError(values[0] ?? "Rewarded video ad failed", "ad_error");
-                const outcome = {
-                  closed: false,
-                  isEnded: false,
-                  error: err,
-                };
-                finish("reward_ad_error", { adPlacementId, adUnitId, error: err }, outcome);
-              },
-            },
-            payload,
-          ).catch((error: unknown) => {
-            const err = serializeError(error, "ad_error");
-            const outcome = {
-              closed: false,
-              isEnded: false,
-              error: err,
             };
-            finish("reward_ad_error", { adPlacementId, adUnitId, error: err }, outcome);
-          });
+            ad = tap.createRewardedVideoAd(createOptions);
+            if (typeof ad?.show !== "function" || typeof ad?.onClose !== "function") {
+              throw new Error("Incomplete Host rewarded ad API");
+            }
+            onCloseListener = (result?: GameAlgoRewardVideoCloseResult) => {
+              if (settled) return;
+              active.trackRewardAdClose(adPlacementId, result, payload);
+              const outcome = {
+                closed: true,
+                isEnded: Boolean(result?.isEnded),
+                result: safeJsonClone(result ?? {}),
+              };
+              finish("reward_ad_closed", { adPlacementId, adUnitId, ...outcome }, outcome);
+            };
+            onErrorListener = (...values: unknown[]) => {
+              if (settled) return;
+              const rawError = values[0] ?? "Rewarded video ad failed";
+              active.trackAdFail(adPlacementId, rawError, payload);
+              const err = serializeError(rawError, "ad_error");
+              finish("reward_ad_error", { adPlacementId, adUnitId, error: err }, { closed: false, isEnded: false, error: err });
+            };
+            ad.onClose(onCloseListener);
+            ad.onError?.(onErrorListener);
+            void Promise.resolve(ad.show()).catch((error: unknown) => {
+              if (settled) return;
+              active.trackAdFail(adPlacementId, error, payload);
+              const err = serializeError(error, "ad_error");
+              finish("reward_ad_error", { adPlacementId, adUnitId, error: err }, { closed: false, isEnded: false, error: err });
+            });
+          } catch (error: unknown) {
+            active.trackAdFail(adPlacementId, error, payload);
+            const err = serializeError(error, "ad_error");
+            finish("reward_ad_error", { adPlacementId, adUnitId, error: err }, { closed: false, isEnded: false, error: err });
+          }
         });
       }
 

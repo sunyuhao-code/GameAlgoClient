@@ -12,10 +12,9 @@ function memoryStorage(): GameAlgoStorage {
   };
 }
 
-test("TapTap H5 GameAlgoWebClient suppresses background currency flush while reward ad is in flight and flushes non-ad early exit without blocking session_end", async () => {
+test("TapTap H5 GameAlgoWebClient flushes currency_summary on background without blocking session_end", async () => {
   const prevWindow = (globalThis as any).window;
   const prevDocument = (globalThis as any).document;
-  const prevTap = (globalThis as any).tap;
 
   const docListeners = new Map<string, Set<() => void>>();
   let visibilityState: "visible" | "hidden" = "visible";
@@ -35,28 +34,8 @@ test("TapTap H5 GameAlgoWebClient suppresses background currency flush while rew
     removeEventListener() {},
   };
 
-  let closeAdCallback: ((res: { isEnded: boolean }) => void) | undefined;
-  const fakeTap = {
-    createRewardedVideoAd() {
-      let closeCb: ((res: { isEnded: boolean }) => void) | undefined;
-      return {
-        onLoad() {},
-        offLoad() {},
-        onError() {},
-        offError() {},
-        onClose(cb: (res: { isEnded: boolean }) => void) { closeCb = cb; },
-        offClose() { closeCb = undefined; },
-        async load() {},
-        async show() {
-          closeAdCallback = (res) => closeCb?.(res);
-        },
-      };
-    },
-  };
-
   (globalThis as any).window = fakeWindow;
   (globalThis as any).document = fakeDocument;
-  (globalThis as any).tap = fakeTap;
 
   const uploadedBatches: Array<Array<{ eventType: string; payload?: Record<string, unknown> }>> = [];
   let now = 1_797_250_000_000;
@@ -103,24 +82,7 @@ test("TapTap H5 GameAlgoWebClient suppresses background currency flush while rew
     await client.waitForReady();
     assert.equal(client.trackCurrency("gold", 400, "gameplay", 400), true);
 
-    // Start reward ad -> adInFlight becomes true
-    const adSpace = client.createAdSpace({ adUnitId: "adunit-123" });
-    await adSpace.show("gap_0123456789abcdef0123456789abcdef");
-
-    // Visibility goes hidden while ad is playing -> must NOT flush currency_summary
-    now += 10_000;
-    visibilityState = "hidden";
-    for (const cb of docListeners.get("visibilitychange") ?? []) cb();
-    await new Promise((r) => setTimeout(r, 20));
-    const duringAdCurrency = uploadedBatches.flat().filter((e) => e.eventType === "currency_summary");
-    assert.equal(duringAdCurrency.length, 0, "currency_summary must not flush while reward ad is in flight");
-
-    // Close ad and return to foreground
-    closeAdCallback?.({ isEnded: true });
-    visibilityState = "visible";
-    for (const cb of docListeners.get("visibilitychange") ?? []) cb();
-
-    // Non-ad background after 20s -> first bucket flushes cleanly alongside session_end
+    // Background after 20s -> bucket flushes cleanly alongside session_end
     now += 20_000;
     visibilityState = "hidden";
     for (const cb of docListeners.get("visibilitychange") ?? []) cb();
@@ -138,6 +100,5 @@ test("TapTap H5 GameAlgoWebClient suppresses background currency flush while rew
     client.close();
     (globalThis as any).window = prevWindow;
     (globalThis as any).document = prevDocument;
-    (globalThis as any).tap = prevTap;
   }
 });

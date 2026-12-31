@@ -1,4 +1,9 @@
-import { GamePropelTapTapH5Client, type GamePropelTapTapH5ClientOptions, type GameAlgoRewardAdSpace, type GameAlgoRewardAdSpaceOptions } from "../../taptap-h5/src/index.ts";
+import {
+  extractAdTrackId,
+  GamePropelTapTapH5Client,
+  type GameAlgoRewardVideoCloseResult,
+  type GamePropelTapTapH5ClientOptions,
+} from "../../taptap-h5/src/index.ts";
 import { GameAlgoWechatClient, type GameAlgoWechatClientOptions } from "../../wechat/src/index.ts";
 import { getWechatHost, type WechatHost } from "../../wechat/src/host.ts";
 import { GameAlgoWechatTransport } from "../../wechat/src/transport.ts";
@@ -71,7 +76,7 @@ import {
   type CocosTargetSelection,
 } from "./runtime.ts";
 
-export const GAMEPROPEL_COCOS_SDK_VERSION = "1.2.0";
+export const GAMEPROPEL_COCOS_SDK_VERSION = "2.0.0";
 export const GAMEALGO_COCOS_SDK_VERSION = GAMEPROPEL_COCOS_SDK_VERSION;
 
 export interface CocosCapabilities {
@@ -85,8 +90,9 @@ export interface CocosCapabilities {
   readonly nativeBridge: boolean;
 }
 
-export type GamePropelCocosAdSpace = GameAlgoRewardAdSpace | RewardAdSpace;
-export type GamePropelCocosAdSpaceOptions = GameAlgoRewardAdSpaceOptions & RewardAdSpaceOptions;
+export type GamePropelCocosAdSpace = RewardAdSpace;
+export type GamePropelCocosAdSpaceOptions = RewardAdSpaceOptions;
+export type GamePropelCocosRewardVideoCloseResult = GameAlgoRewardVideoCloseResult;
 
 export interface GamePropelCocosClientOptions {
   baseUrl: string;
@@ -427,6 +433,61 @@ export class GamePropelCocosClient {
     return this.tracker.trackAdOffer(adPlacementId, payload);
   }
 
+  /**
+   * Track a native rewarded video ad close event (`ad_view`).
+   * On TapTap H5 / Web, call this inside your native `ad.onClose(res)` callback.
+   */
+  trackRewardAdClose(
+    adPlacementId: string,
+    closeResult?: GamePropelCocosRewardVideoCloseResult | unknown,
+    payload: Record<string, JsonValue> = {},
+  ): boolean {
+    if (this.delegate instanceof GamePropelTapTapH5Client) {
+      return this.delegate.trackRewardAdClose(adPlacementId, closeResult, payload);
+    }
+    const merged = JSON.parse(JSON.stringify(payload)) as Record<string, JsonValue>;
+    const trackId = extractAdTrackId(closeResult);
+    if (trackId) merged.trackId = trackId;
+    const resObj = closeResult && typeof closeResult === "object" && !Array.isArray(closeResult)
+      ? (closeResult as Record<string, unknown>)
+      : undefined;
+    merged.rewarded = Boolean(resObj && (resObj.isEnded === true || resObj.success === true));
+    const network = this.target === "wechat" ? "wechat" : this.target === "douyin" ? "douyin" : "taptap";
+    return this.tracker.trackAdPlacement(adPlacementId, 0, network, merged);
+  }
+
+  /**
+   * Track a pre-exposure ad failure (`ad_fail`).
+   * Accepts an explicit reason string (e.g. `"no_fill"`) or the raw host error object.
+   */
+  trackAdFail(
+    adPlacementId: string,
+    errorOrReason: unknown = "unknown",
+    payload: Record<string, JsonValue> = {},
+  ): boolean {
+    if (this.delegate instanceof GamePropelTapTapH5Client) {
+      return this.delegate.trackAdFail(adPlacementId, errorOrReason, payload);
+    }
+    const merged = JSON.parse(JSON.stringify(payload)) as Record<string, JsonValue>;
+    if (typeof errorOrReason === "string") {
+      return this.tracker.trackAdFail(adPlacementId, errorOrReason || "unknown", merged);
+    }
+    if (errorOrReason && typeof errorOrReason === "object") {
+      const obj = errorOrReason as Record<string, unknown>;
+      const rawCode = obj.errorCode ?? obj.errCode ?? obj.code ?? obj.errno;
+      if ((typeof rawCode === "string" || typeof rawCode === "number") && merged.errorCode === undefined) {
+        merged.errorCode = rawCode;
+      }
+      const rawMsg = obj.errorMessage ?? obj.errMsg ?? obj.message ?? obj.msg;
+      if (typeof rawMsg === "string" && rawMsg.trim() && merged.errorMessage === undefined) {
+        merged.errorMessage = rawMsg.trim().slice(0, 256);
+      }
+      const reason = typeof obj.reason === "string" && obj.reason.trim() ? obj.reason.trim() : "show_failed";
+      return this.tracker.trackAdFail(adPlacementId, reason, merged);
+    }
+    return this.tracker.trackAdFail(adPlacementId, "show_failed", merged);
+  }
+
   trackCurrency(
     currency: string,
     delta: number,
@@ -454,6 +515,11 @@ export class GamePropelCocosClient {
   }
 
   createAdSpace(options: GamePropelCocosAdSpaceOptions): GamePropelCocosAdSpace {
+    if (this.delegate instanceof GamePropelTapTapH5Client) {
+      throw new Error(
+        "GamePropel Cocos SDK v2 does not wrap TapTap H5/Web ad playback; call native tap.createRewardedVideoAd() directly and report via trackAdOffer() / trackRewardAdClose() / trackAdFail()",
+      );
+    }
     if (this.delegate instanceof CocosNativeClient) {
       return this.delegate.createAdSpace(options);
     }

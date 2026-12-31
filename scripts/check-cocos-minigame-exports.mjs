@@ -590,8 +590,15 @@ async function runTapTapH5BrowserExportTest(server) {
         sdk.trackCurrencyGain("coin", 50, "gameplay", 50);
 
         let adRewarded = false;
-        const adSpace = sdk.createAdSpace({ adUnitId: "tap-ad-1" });
-        await adSpace.show("revive_h5", { onClose: (r) => { adRewarded = r?.isEnded === true; } });
+        const ad = window.tap.createRewardedVideoAd({ adUnitId: "tap-ad-1" });
+        await new Promise((resolveAd) => {
+          ad.onClose((r) => {
+            sdk.trackRewardAdClose("revive_h5", r);
+            adRewarded = r?.isEnded === true;
+            resolveAd();
+          });
+          void ad.show();
+        });
 
         // Managed Cloud Save with TapTap native FS backup + remote PUT
         const managed = sdk.createCloudSave("main", { schemaVersion: 1, defaultData: () => ({ lv: 1 }) });

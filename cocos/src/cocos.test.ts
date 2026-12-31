@@ -222,7 +222,7 @@ test("detectCocosTarget identifies Android, iOS, WeChat, Douyin, TapTap H5, and 
   assert.equal(detectCocosTarget({ cocos: { sys: { platform: "WECHAT_GAME" } } }), "wechat");
   assert.equal(detectCocosTarget({ cocos: { sys: { platform: "BYTEDANCE_MINI_GAME" } } }), "douyin");
   assert.equal(detectCocosTarget({ cocos: { sys: { isBrowser: true, platform: "DESKTOP_BROWSER" } } }), "web");
-  assert.equal(GAMEPROPEL_COCOS_SDK_VERSION, "1.2.0");
+  assert.equal(GAMEPROPEL_COCOS_SDK_VERSION, "2.0.0");
 });
 
 test("Cocos Web / TapTap H5 target tags device.runtime=cocos and supports config, events, cloud saves, leaderboards, and lifecycle flush", async (context) => {
@@ -258,6 +258,10 @@ test("Cocos Web / TapTap H5 target tags device.runtime=cocos and supports config
 
   assert.equal(sdk.target, "web");
   assert.equal(sdk.capabilities.cloudSave, true);
+  assert.throws(() => sdk.createAdSpace({ adUnitId: "unit-1" }), /tap\.createRewardedVideoAd/);
+  assert.equal(sdk.trackAdOffer("gap_0123456789abcdef0123456789abcdef", { scene: "shop" }), true);
+  assert.equal(sdk.trackRewardAdClose("gap_0123456789abcdef0123456789abcdef", { isEnded: true, trackId: "tap_trk_cocos_1" }), true);
+  assert.equal(sdk.trackAdFail("gap_0123456789abcdef0123456789abcdef", { errCode: 1004, errMsg: "no ad" }), true);
   assert.equal(sdk.capabilities.leaderboards, true);
   assert.equal(sdk.capabilities.multiplayer, true);
   assert.equal(sdk.capabilities.nativeBridge, false);

@@ -18,13 +18,11 @@ import { TapTapIdentityBackupStorage, TapTapNativeFileBackup } from "./tap-fs-ba
 import { sha256HexSync } from "../../rest-api/src/sha256.ts";
 import type { ManagedCloudSaveNativeBackupAdapter } from "../../rest-api/src/types.ts";
 import { GameAlgoMatchmakingClient } from "./multiplayer.ts";
-import { RewardVideoManager } from "../../rest-api/src/reward-video-manager.ts";
-import type { RewardVideoHost, RewardVideoOrientation } from "../../rest-api/src/reward-video-ad.ts";
 import { TapTapTelemetryRouter, telemetryPath, type TapDbProperties } from "./telemetry-routing.ts";
 import { encodeUtf8 } from "../../rest-api/src/utf8.ts";
 import { fetchWithDeadline } from "./http-transport.ts";
 
-export const GAMEALGO_WEB_SDK_VERSION = "2.12.0";
+export const GAMEALGO_WEB_SDK_VERSION = "3.0.0";
 const WEB_KEEPALIVE_BODY_LIMIT_BYTES = 60 * 1024;
 const WEB_EVENT_BATCH_BODY_BUDGET_BYTES = 48 * 1024;
 const TAPDB_CONTEXT_LINK_EVENT = "gamealgo_context_link";
@@ -45,33 +43,14 @@ type TapLifecycle = {
 /** Raw TapTap onClose result. Only the game decides whether to grant rewards. */
 export type GameAlgoRewardVideoCloseResult = {
   isEnded?: boolean;
+  trackId?: string;
+  track_id?: string;
+  extra?: unknown;
   [key: string]: unknown;
 };
 
-export type GameAlgoRewardVideoOrientation = RewardVideoOrientation;
-
-export type GameAlgoRewardVideoAdOptions = {
-  /**
-   * Optional TapTap ad unit ID from this game's existing ad config or H5 Minigame MCP;
-   * pure TapTap H5 minigames may omit adUnitId and optionally specify orientation.
-   * Distinct from GameAlgo gap_ ID.
-   */
-  adUnitId?: string;
-  /** Optional TapTap H5 orientation hint ("portrait" | "landscape") forwarded to tap.createRewardedVideoAd. */
-  orientation?: GameAlgoRewardVideoOrientation;
-  onClose?: (result: GameAlgoRewardVideoCloseResult | undefined, ...values: unknown[]) => void | Promise<void>;
-  onError?: (...values: unknown[]) => void | Promise<void>;
-  /** Per-operation timeout for native load/pending show waits. Defaults to 15000. */
-  loadTimeoutMs?: number;
-  /** Optional AbortSignal to cancel a native load/pending show wait and release its lock. */
-  signal?: AbortSignal;
-};
-export type GameAlgoRewardAdSpaceOptions = Pick<GameAlgoRewardVideoAdOptions, "adUnitId" | "orientation">;
-export type GameAlgoRewardVideoAdCallbacks = Omit<GameAlgoRewardVideoAdOptions, "adUnitId" | "orientation">;
-/** A logical TapTap H5 rewarded-ad handle; the SDK owns the native singleton. */
-export type GameAlgoRewardAdSpace = {
-  show(adPlacementId: string, callbacks?: GameAlgoRewardVideoAdCallbacks, payload?: Record<string, JsonValue>): Promise<void>;
-};
+const MAX_REPORTED_AD_TRACK_IDS = 128;
+const MAX_AD_FAIL_ERROR_MESSAGE_LENGTH = 256;
 const DEFAULT_WEB_ATTRIBUTION_PARAMETERS = [
   "utm_source",
   "utm_medium",
@@ -117,14 +96,11 @@ export class GameAlgoWebClient extends GameAlgoRestClient {
   private readonly onVisibilityChange: () => void;
   private readonly onPageHide: () => void;
   private readonly onPageShow: () => void;
-  private readonly onWindowBlur: () => void;
-  private readonly onWindowFocus: () => void;
-  private readonly onUserInteraction: (event?: Event) => void;
   private readonly onTapHide: () => void;
   private readonly onLoad: () => void;
   private readonly onOnline: () => void;
   private readonly autoSessionLifecycle: boolean;
-  private windowBlurredForAd = false;
+  private readonly reportedAdTrackIds = new Set<string>();
   private endedSessionId?: string;
   private tapLifecycle?: TapLifecycle;
   private tapHideAttached = false;
@@ -144,7 +120,6 @@ export class GameAlgoWebClient extends GameAlgoRestClient {
     timer?: ReturnType<typeof setTimeout>;
     wake?: () => void;
   };
-  private readonly rewardVideos: RewardVideoManager<GameAlgoRewardAdSpaceOptions>;
   private readonly tapFsNamespace: string;
   private readonly cloudAuthStorage: GameAlgoStorage;
   private readonly cloudAuthStorageKey: string;
@@ -206,31 +181,6 @@ export class GameAlgoWebClient extends GameAlgoRestClient {
     this.cloudAuthStorage = storage;
     this.cloudAuthStorageKey = `gamealgo:v1:cloud-auth:taptap:${tapFsNamespace}`;
     this.cloudAuthClockNow = options.now ?? (() => Date.now());
-    this.rewardVideos = new RewardVideoManager<GameAlgoRewardAdSpaceOptions>({
-      host: () => (globalThis as { tap?: RewardVideoHost<GameAlgoRewardAdSpaceOptions> }).tap,
-      allowOmittedAdUnitId: true,
-      allowOrientation: true,
-      logger: message => this.webLogger?.(message),
-      now: options.now,
-      closeId: values => values.map(extractAdTrackId).find(id => id !== undefined),
-      elapsed: { source: "show_call_to_close", now: options.now ?? (() => globalThis.performance?.now?.() ?? Date.now()) },
-      report: (id, payload, _values, trackId) => {
-        if (trackId) payload.trackId = trackId;
-        return this.tracker.trackAdPlacement(id, 0, "taptap", payload);
-      },
-      reportFail: (id, payload, reason, details) => {
-        const failPayload: Record<string, JsonValue> = { ...payload };
-        if (details.errorCode !== undefined) failPayload.errorCode = details.errorCode;
-        if (details.errorMessage !== undefined) failPayload.errorMessage = details.errorMessage;
-        if (details.adElapsedMs !== undefined) failPayload.adElapsedMs = details.adElapsedMs;
-        if (details.busyPhase !== undefined) failPayload.busyPhase = details.busyPhase;
-        if (details.lockAgeMs !== undefined) failPayload.lockAgeMs = details.lockAgeMs;
-        if (details.sawBackground !== undefined) failPayload.sawBackground = details.sawBackground;
-        if (details.sawForeground !== undefined) failPayload.sawForeground = details.sawForeground;
-        return this.tracker.trackAdFail(id, reason, failPayload);
-      },
-    });
-    this.tracker.setAdInFlightCheck(() => this.rewardVideos.isAdInFlight());
     this.deviceOverrides = withoutRuntimeIdentity(options.device);
     this.matchmaking = new GameAlgoMatchmakingClient({
       apiBaseUrl: options.baseUrl,
@@ -249,47 +199,21 @@ export class GameAlgoWebClient extends GameAlgoRestClient {
     this.onVisibilityChange = () => {
       this.attachTapLifecycle();
       if (this.documentTarget?.visibilityState === "hidden") {
-        this.rewardVideos.notifyBackground();
         this.endSessionAndFlush("visibility_hidden");
       } else if (this.documentTarget?.visibilityState === "visible") {
-        this.windowBlurredForAd = false;
-        this.rewardVideos.notifyForeground();
         this.resumeSession();
       }
     };
     this.onPageHide = () => {
-      this.rewardVideos.notifyBackground();
       this.endSessionAndFlush("pagehide");
     };
     this.onPageShow = () => {
       this.attachTapLifecycle();
       if (!this.documentTarget || this.documentTarget.visibilityState === "visible") {
-        this.windowBlurredForAd = false;
-        this.rewardVideos.notifyForeground();
         this.resumeSession();
       }
     };
-    // Native fullscreen ad overlays in some Android WebViews blur/focus the window
-    // without dispatching visibilitychange/tap.onShow. Pair blur -> focus strictly for
-    // reward ad lock recovery without affecting session lifecycle.
-    this.onWindowBlur = () => {
-      this.windowBlurredForAd = true;
-      this.rewardVideos.notifyBackground();
-    };
-    this.onWindowFocus = () => {
-      if (!this.windowBlurredForAd) return;
-      this.windowBlurredForAd = false;
-      if (!this.documentTarget || this.documentTarget.visibilityState !== "hidden") {
-        this.rewardVideos.notifyForeground();
-      }
-    };
-    this.onUserInteraction = (event?: Event) => {
-      if (!event?.isTrusted) return;
-      if (this.documentTarget && this.documentTarget.visibilityState === "hidden") return;
-      this.rewardVideos.notifyUserInteraction();
-    };
     this.onTapHide = () => {
-      this.rewardVideos.notifyBackground();
       this.endSessionAndFlush("taptap_hide");
     };
     this.onLoad = () => { this.attachTapLifecycle(); };
@@ -311,17 +235,67 @@ export class GameAlgoWebClient extends GameAlgoRestClient {
     return new GameAlgoWebClient(options);
   }
 
-  /** Bind a TapTap ad unit (or pure H5 orientation/default slot); the shared controller owns preload and playback. */
-  createAdSpace(options: GameAlgoRewardAdSpaceOptions = {}): GameAlgoRewardAdSpace {
-    return this.rewardVideos.createAdSpace(options);
+  /**
+   * Track a TapTap rewarded video ad close event (`ad_view`).
+   * Call inside your native `ad.onClose(res)` handler regardless of `res?.isEnded`.
+   * Automatically extracts TapTap's internal `trackId`, sets `rewarded = (res?.isEnded === true)`,
+   * deduplicates repeated callbacks with the same `trackId`, and flushes immediately.
+   */
+  trackRewardAdClose(
+    adPlacementId: string,
+    closeResult?: GameAlgoRewardVideoCloseResult | unknown,
+    payload: Record<string, JsonValue> = {},
+  ): boolean {
+    if (this.closed) return false;
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+      throw new Error("Ad payload must be an object");
+    }
+    const merged = JSON.parse(JSON.stringify(payload)) as Record<string, JsonValue>;
+    delete merged.trackId;
+    const trackId = extractAdTrackId(closeResult);
+    if (trackId) {
+      if (this.reportedAdTrackIds.has(trackId)) {
+        try { this.webLogger?.("[GameAlgoSDK] reward ad duplicate trackId ignored"); } catch { /* Optional diagnostics. */ }
+        return false;
+      }
+      if (this.reportedAdTrackIds.size >= MAX_REPORTED_AD_TRACK_IDS) {
+        const oldest = this.reportedAdTrackIds.values().next().value;
+        if (oldest !== undefined) this.reportedAdTrackIds.delete(oldest);
+      }
+      this.reportedAdTrackIds.add(trackId);
+      merged.trackId = trackId;
+    }
+    const validPlacementId = typeof adPlacementId === "string" && /^gap_[a-f0-9]{32}$/.test(adPlacementId);
+    if (!validPlacementId && (typeof merged.adType !== "string" || !merged.adType.trim())) {
+      merged.adType = "reward";
+    }
+    const resObj = closeResult && typeof closeResult === "object" && !Array.isArray(closeResult)
+      ? (closeResult as Record<string, unknown>)
+      : undefined;
+    merged.rewarded = Boolean(resObj && (resObj.isEnded === true || resObj.success === true));
+    return this.tracker.trackAdPlacement(adPlacementId, 0, "taptap", merged);
   }
 
-  async showRewardVideoAd(
+  /**
+   * Track a pre-exposure rewarded ad failure (`ad_fail`).
+   * Call inside your native `ad.onError(err)` or `ad.show().catch(err)` handler.
+   * Accepts either an explicit reason string (e.g. `"no_fill"`, `"load_failed"`, `"show_failed"`)
+   * or the raw host error object / Error instance.
+   */
+  trackAdFail(
     adPlacementId: string,
-    options: GameAlgoRewardVideoAdOptions = {},
+    errorOrReason: unknown = "unknown",
     payload: Record<string, JsonValue> = {},
-  ): Promise<void> {
-    return this.rewardVideos.showRewardVideoAd(adPlacementId, options, payload);
+  ): boolean {
+    if (this.closed) return false;
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+      throw new Error("Ad payload must be an object");
+    }
+    const merged = JSON.parse(JSON.stringify(payload)) as Record<string, JsonValue>;
+    const { reason, errorCode, errorMessage } = normalizeAdFailInput(errorOrReason);
+    if (errorCode !== undefined && merged.errorCode === undefined) merged.errorCode = errorCode;
+    if (errorMessage && merged.errorMessage === undefined) merged.errorMessage = errorMessage;
+    return this.tracker.trackAdFail(adPlacementId, reason, merged);
   }
 
   /** Cumulative foreground milliseconds since initialization; NewSession does not reset it. */
@@ -711,18 +685,11 @@ export class GameAlgoWebClient extends GameAlgoRestClient {
     this.configRecovery?.wake?.();
     this.telemetryRouter.close();
     for (const cancel of this.tapDbTelemetryCancels) cancel();
-    this.rewardVideos.close();
     this.stopTapDbContextLinkDiscovery();
     this.tapDbContextLinkProperties = undefined;
     this.documentTarget?.removeEventListener("visibilitychange", this.onVisibilityChange);
-    this.documentTarget?.removeEventListener("pointerdown", this.onUserInteraction, true);
-    this.documentTarget?.removeEventListener("touchstart", this.onUserInteraction, true);
-    this.documentTarget?.removeEventListener("click", this.onUserInteraction, true);
-    this.documentTarget?.removeEventListener("keydown", this.onUserInteraction, true);
     this.lifecycleTarget?.removeEventListener("pagehide", this.onPageHide);
     this.lifecycleTarget?.removeEventListener("pageshow", this.onPageShow);
-    this.lifecycleTarget?.removeEventListener("blur", this.onWindowBlur);
-    this.lifecycleTarget?.removeEventListener("focus", this.onWindowFocus);
     this.lifecycleTarget?.removeEventListener("online", this.onOnline);
     this.lifecycleTarget?.removeEventListener("load", this.onLoad);
     if (this.tapDiscoveryTimer) clearInterval(this.tapDiscoveryTimer);
@@ -735,14 +702,8 @@ export class GameAlgoWebClient extends GameAlgoRestClient {
 
   private attachLifecycle(): void {
     this.documentTarget?.addEventListener("visibilitychange", this.onVisibilityChange);
-    this.documentTarget?.addEventListener("pointerdown", this.onUserInteraction, { capture: true, passive: true });
-    this.documentTarget?.addEventListener("touchstart", this.onUserInteraction, { capture: true, passive: true });
-    this.documentTarget?.addEventListener("click", this.onUserInteraction, { capture: true, passive: true });
-    this.documentTarget?.addEventListener("keydown", this.onUserInteraction, { capture: true, passive: true });
     this.lifecycleTarget?.addEventListener("pagehide", this.onPageHide);
     this.lifecycleTarget?.addEventListener("pageshow", this.onPageShow);
-    this.lifecycleTarget?.addEventListener("blur", this.onWindowBlur);
-    this.lifecycleTarget?.addEventListener("focus", this.onWindowFocus);
     this.lifecycleTarget?.addEventListener("online", this.onOnline);
     this.lifecycleTarget?.addEventListener("load", this.onLoad);
     if (!this.attachTapLifecycle() && this.lifecycleTarget) {
@@ -837,6 +798,64 @@ export function extractAdTrackId(result: unknown): string | undefined {
     }
   }
   return undefined;
+}
+
+function classifyAdFailReason(errorCode: string | number | undefined, message: string): string {
+  const lower = message.toLowerCase();
+  if (errorCode === 1004 || errorCode === "1004" || lower.includes("no fill") || lower.includes("no ad") || lower.includes("无广告") || lower.includes("无合适广告")) {
+    return "no_fill";
+  }
+  if (lower.includes("timeout") || lower.includes("timed out") || lower.includes("超时")) return "load_timeout";
+  if (lower.includes("abort") || lower.includes("cancel")) return "cancelled";
+  if (lower.includes("unavailable") || lower.includes("not supported") || lower.includes("不支持")) return "host_unavailable";
+  if (lower.includes("busy") || lower.includes("already showing")) return "busy";
+  return "show_failed";
+}
+
+function normalizeAdFailInput(source: unknown): {
+  reason: string;
+  errorCode?: string | number;
+  errorMessage?: string;
+} {
+  if (source === undefined || source === null) return { reason: "unknown" };
+  if (typeof source === "string") {
+    const trimmed = source.trim();
+    if (!trimmed) return { reason: "unknown" };
+    if (/^[a-z][a-z0-9_]{0,63}$/.test(trimmed)) return { reason: trimmed };
+    const message = trimmed.slice(0, MAX_AD_FAIL_ERROR_MESSAGE_LENGTH);
+    return { reason: classifyAdFailReason(undefined, message), errorMessage: message };
+  }
+  if (source instanceof Error) {
+    const rawCode = (source as { errCode?: unknown; code?: unknown; errorCode?: unknown }).errCode
+      ?? (source as { code?: unknown }).code
+      ?? (source as { errorCode?: unknown }).errorCode;
+    const errorCode = typeof rawCode === "string" || typeof rawCode === "number" ? rawCode : undefined;
+    const errorMessage = source.message.trim().slice(0, MAX_AD_FAIL_ERROR_MESSAGE_LENGTH) || undefined;
+    const reason = source.name === "AbortError"
+      ? "cancelled"
+      : source.name === "TimeoutError"
+        ? "load_timeout"
+        : classifyAdFailReason(errorCode, errorMessage ?? "");
+    return { reason, ...(errorCode !== undefined ? { errorCode } : {}), ...(errorMessage ? { errorMessage } : {}) };
+  }
+  if (typeof source === "object" && !Array.isArray(source)) {
+    const obj = source as Record<string, unknown>;
+    const rawCode = obj.errorCode ?? obj.errCode ?? obj.code ?? obj.errno;
+    const errorCode = typeof rawCode === "string" || typeof rawCode === "number" ? rawCode : undefined;
+    const rawMsg = obj.errorMessage ?? obj.errMsg ?? obj.message ?? obj.msg;
+    const errorMessage = typeof rawMsg === "string" && rawMsg.trim()
+      ? rawMsg.trim().slice(0, MAX_AD_FAIL_ERROR_MESSAGE_LENGTH)
+      : undefined;
+    const explicitReason = typeof obj.reason === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(obj.reason.trim())
+      ? obj.reason.trim()
+      : undefined;
+    return {
+      reason: explicitReason ?? classifyAdFailReason(errorCode, errorMessage ?? ""),
+      ...(errorCode !== undefined ? { errorCode } : {}),
+      ...(errorMessage ? { errorMessage } : {}),
+    };
+  }
+  return { reason: "show_failed", errorMessage: String(source).slice(0, MAX_AD_FAIL_ERROR_MESSAGE_LENGTH) };
 }
 
 function browserDeviceContext(): Record<string, JsonValue> {

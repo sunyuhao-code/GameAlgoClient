@@ -44,7 +44,7 @@ local MakerAutoStorage = requireSdkModule("MakerAutoStorage")
 local GameAlgo = {}
 local unpackArgs = table.unpack or unpack
 
-local SDK_VERSION = "2.8.1-lua"
+local SDK_VERSION = "2.9.0-lua"
 local CONST = {
     DEFAULT_BASE_URL = "https://game-algo-sdk.dictapis.cn",
     DEFAULT_FLUSH_INTERVAL_MS = 5000,
@@ -280,6 +280,9 @@ local state_ = {
     rewardAdInFlightCount = 0,
     rewardAdInFlightSinceMs = nil,
     rewardAdInFlightGeneration = 0,
+    reportedAdTrackIds = {},
+    reportedAdTrackOrder = {},
+    showRewardVideoAdDeprecatedLogged = false,
     pendingTracks = {},
     consecutiveFlushFailures = 0,
     queuePersistenceDirty = false,
@@ -2909,6 +2912,9 @@ function GameAlgo.Init(options)
     state_.rewardAdInFlightCount = 0
     state_.rewardAdInFlightSinceMs = nil
     state_.rewardAdInFlightGeneration = (state_.rewardAdInFlightGeneration or 0) + 1
+    state_.reportedAdTrackIds = {}
+    state_.reportedAdTrackOrder = {}
+    state_.showRewardVideoAdDeprecatedLogged = false
     state_.consecutiveFlushFailures = 0
     state_.queuePersistenceDirty = false
     state_.milestoneMarkersDirty = false
@@ -3616,6 +3622,42 @@ function adFunnel_.truncateErrorMessage(value)
     return adFunnel_.truncateUtf8Bytes(clean, adFunnel_.MAX_ERROR_MESSAGE_LENGTH)
 end
 
+function adFunnel_.classifyFailReason(errorCode, message)
+    local lower = type(message) == "string" and message:lower() or ""
+    if errorCode == 1004 or tostring(errorCode) == "1004"
+        or lower:find("no fill", 1, true)
+        or lower:find("no ad", 1, true)
+        or lower:find("无广告", 1, true)
+        or lower:find("无合适广告", 1, true) then
+        return "no_fill"
+    end
+    if lower:find("timeout", 1, true) or lower:find("timed out", 1, true) or lower:find("超时", 1, true) then
+        return "load_timeout"
+    end
+    if lower:find("abort", 1, true) or lower:find("cancel", 1, true) then
+        return "cancelled"
+    end
+    if lower:find("unavailable", 1, true) or lower:find("not supported", 1, true) or lower:find("不支持", 1, true) then
+        return "host_unavailable"
+    end
+    if lower:find("busy", 1, true) or lower:find("already showing", 1, true) then
+        return "busy"
+    end
+    return "show_failed"
+end
+
+function adFunnel_.recordReportedTrackId(trackId)
+    if type(trackId) ~= "string" or trackId == "" then return true end
+    if state_.reportedAdTrackIds[trackId] then return false end
+    state_.reportedAdTrackIds[trackId] = true
+    table.insert(state_.reportedAdTrackOrder, trackId)
+    if #state_.reportedAdTrackOrder > 128 then
+        local oldest = table.remove(state_.reportedAdTrackOrder, 1)
+        if oldest then state_.reportedAdTrackIds[oldest] = nil end
+    end
+    return true
+end
+
 function adFunnel_.extractErrorInfo(source)
     if type(source) == "table" then
         local code = source.errorCode or source.errCode or source.code or source.errno
@@ -3966,15 +4008,111 @@ local function queueRewardResult(owner, contextAtRequest, queueLimit, placement,
     return true
 end
 
---- Asks Maker to show a rewarded ad and attributes its result to the initiating session.
---- A result without an original context can use a later one for the same game, user and debug mode.
---- Delivers the first native result to the business callback, including synchronous rejection.
+--- Tracks a native rewarded video ad close event (`ad_view`) without owning ad playback.
+--- Call inside `sdk.RewardedVideoAd.onClose(result)` (or legacy callback) regardless of
+--- whether `result.isEnded` is true; only grant rewards when `result.isEnded == true`.
+--- Automatically extracts TapTap's `trackId`, sets `rewarded`, deduplicates repeated
+--- callbacks with the same `trackId`, and triggers an immediate flush.
+---@param adPlacementId string Registered `gap_*` placement ID.
+---@param result table|nil Raw callback result from `sdk.RewardedVideoAd.onClose(result)`.
+---@param payload table|nil Optional extra event properties.
+---@return boolean accepted
+---@return string|nil error
+function GameAlgo.TrackRewardAdClose(adPlacementId, result, payload, extra)
+    if adPlacementId == GameAlgo then
+        log("TrackRewardAdClose called with colon syntax (:); prefer GameAlgo.TrackRewardAdClose(...)")
+        adPlacementId, result, payload = result, payload, extra
+    end
+    if payload ~= nil and type(payload) ~= "table" then
+        return false, "payload must be a table or nil"
+    end
+    local merged, payloadError = preparePayload(payload)
+    if payloadError then return false, payloadError end
+    merged.trackId = nil
+    local trackId = GameAlgo.ExtractAdTrackId(result)
+    if trackId then
+        if not adFunnel_.recordReportedTrackId(trackId) then
+            log("reward ad duplicate trackId ignored")
+            return false, nil
+        end
+        merged.trackId = trackId
+    end
+    merged.rewarded = (type(result) == "table" and (result.isEnded == true or result.success == true))
+    if not validAdPlacementId(adPlacementId)
+        and (type(merged.adType) ~= "string" or adFunnel_.trimText(merged.adType) == "") then
+        merged.adType = "reward"
+    end
+    return GameAlgo.TrackAdPlacement(adPlacementId, 0, "taptap", merged)
+end
+
+--- Tracks a pre-exposure rewarded ad failure (`ad_fail`).
+--- Call inside `sdk.RewardedVideoAd.onError(err)` or when `load(cb)` returns `success == false`.
+--- Accepts either an explicit snake_case reason string (e.g. `"no_fill"`, `"load_failed"`,
+--- `"show_failed"`) or the raw native error table/message.
+---@param adPlacementId string Registered `gap_*` placement ID.
+---@param errorOrReason string|table|nil Reason code or raw error object from host.
+---@param payload table|nil Optional extra event properties.
+---@return boolean accepted
+---@return string|nil error
+function GameAlgo.TrackAdFail(adPlacementId, errorOrReason, payload, extra)
+    if adPlacementId == GameAlgo then
+        log("TrackAdFail called with colon syntax (:); prefer GameAlgo.TrackAdFail(...)")
+        adPlacementId, errorOrReason, payload = errorOrReason, payload, extra
+    end
+    if payload ~= nil and type(payload) ~= "table" then
+        return false, "payload must be a table or nil"
+    end
+    local merged, payloadError = preparePayload(payload)
+    if payloadError then return false, payloadError end
+    merged.trackId = nil
+    merged.rewarded = nil
+
+    local reason = "unknown"
+    local errorCode, errorMessage
+    if type(errorOrReason) == "string" then
+        local trimmed = adFunnel_.trimText(errorOrReason)
+        if trimmed ~= "" then
+            if trimmed:match("^[a-z][a-z0-9_]*$") and #trimmed <= 64 then
+                reason = trimmed
+            else
+                errorMessage = adFunnel_.truncateErrorMessage(trimmed)
+                reason = adFunnel_.classifyFailReason(nil, errorMessage)
+            end
+        end
+    elseif type(errorOrReason) == "table" then
+        errorCode, errorMessage = adFunnel_.extractErrorInfo(errorOrReason)
+        local explicitReason = type(errorOrReason.reason) == "string" and adFunnel_.trimText(errorOrReason.reason) or ""
+        if explicitReason ~= "" and explicitReason:match("^[a-z][a-z0-9_]*$") and #explicitReason <= 64 then
+            reason = explicitReason
+        else
+            reason = adFunnel_.classifyFailReason(errorCode, errorMessage)
+        end
+    elseif errorOrReason ~= nil then
+        errorMessage = adFunnel_.truncateErrorMessage(tostring(errorOrReason))
+        reason = adFunnel_.classifyFailReason(nil, errorMessage)
+    end
+
+    merged.reason = reason
+    if errorCode ~= nil and merged.errorCode == nil then merged.errorCode = errorCode end
+    if errorMessage ~= nil and merged.errorMessage == nil then merged.errorMessage = errorMessage end
+    adFunnel_.flushPendingOfferForPlacement(adPlacementId, merged)
+    setAdFields(merged, adPlacementId, nil, "taptap", "reward")
+    return GameAlgo.Track("ad_fail", merged)
+end
+
+---@deprecated Use native `sdk.RewardedVideoAd` for loading/showing ads and call
+--- `GameAlgo.TrackAdOffer` / `GameAlgo.TrackRewardAdClose` / `GameAlgo.TrackAdFail` for attribution.
+--- Retained in runtime for backward compatibility with existing games on `urhox-libs` `latest`.
 ---@param adPlacementId string Registered placement ID.
 ---@param callback function|nil Receives the original Maker result once.
 ---@param payload table|nil Additional event properties, captured at request time.
 ---@return boolean accepted
 ---@return string|nil error
 function GameAlgo.ShowRewardVideoAd(adPlacementId, callback, payload, extra)
+    if not state_.showRewardVideoAdDeprecatedLogged then
+        state_.showRewardVideoAdDeprecatedLogged = true
+        log("ShowRewardVideoAd is deprecated; use native sdk.RewardedVideoAd with GameAlgo.TrackRewardAdClose / GameAlgo.TrackAdFail")
+    end
     if adPlacementId == GameAlgo then
         log("ShowRewardVideoAd called with colon syntax (:); prefer GameAlgo.ShowRewardVideoAd(...)")
         adPlacementId, callback, payload = callback, payload, extra
@@ -4958,6 +5096,9 @@ rotateSessionInternal = function(sessionId, callback, skipEndIfSnapshot)
     state_.rewardAdInFlightCount = 0
     state_.rewardAdInFlightSinceMs = nil
     state_.rewardAdInFlightGeneration = (state_.rewardAdInFlightGeneration or 0) + 1
+    state_.reportedAdTrackIds = {}
+    state_.reportedAdTrackOrder = {}
+    state_.showRewardVideoAdDeprecatedLogged = false
     state_.ordinaryEventCounts["pending:" .. tostring(previousSessionId)] = nil
     state_.adOfferLastSeenAtMs = {}
     state_.sessionId = nextSessionId
