@@ -76,7 +76,7 @@ import {
   type CocosTargetSelection,
 } from "./runtime.ts";
 
-export const GAMEPROPEL_COCOS_SDK_VERSION = "2.1.0";
+export const GAMEPROPEL_COCOS_SDK_VERSION = "2.2.0";
 export const GAMEALGO_COCOS_SDK_VERSION = GAMEPROPEL_COCOS_SDK_VERSION;
 
 export interface CocosCapabilities {
@@ -708,6 +708,20 @@ export function connectRoom(
 // Multiplayer SDK re-exports (shared protocol + room client across all Cocos targets)
 export { defineJsonRoomProtocol, defineMultiplayerProtocol } from "../../taptap-h5/src/multiplayer-protocol.ts";
 export { BinaryReader, BinaryWriter } from "../../taptap-h5/src/binary-codec.ts";
+export {
+  defineEntityDeltaCodec,
+  ENTITY_DELTA_MAGIC,
+  type EntityCollection,
+  type EntityDeltaApplyResult,
+  type EntityDeltaCodec,
+  type EntityDeltaCodecOptions,
+  type EntityDeltaEncodeInput,
+  type EntityDeltaPacket,
+  type EntityDeltaPeek,
+  type EntityDeltaTracker,
+  type EntityFieldSpec,
+  type EntityFieldType,
+} from "../../taptap-h5/src/entity-delta.ts";
 export { gunzipBytes, inflateRawBytes } from "../../taptap-h5/src/gzip-inflate.ts";
 export { SERVER_HOST_SEAT } from "../../taptap-h5/src/multiplayer-wire.ts";
 export {

@@ -15,7 +15,7 @@ import { getDouyinHost, type DouyinHost, type DouyinNetworkStatus } from "./host
 import { GamePropelDouyinStorage } from "./storage.ts";
 import { GamePropelDouyinTransport } from "./transport.ts";
 
-export const GAMEPROPEL_DOUYIN_SDK_VERSION = "1.10.0";
+export const GAMEPROPEL_DOUYIN_SDK_VERSION = "1.11.0";
 export const GAMEPROPEL_DOUYIN_CAPABILITIES = Object.freeze({ config: true, parameterExperiments: true, remoteScripts: false, multiplayer: true, cloudBackend: true, leaderboards: true, rewardedAds: true, interstitialAds: false, impressionRevenue: false });
 
 export type GamePropelDouyinClientOptions = Omit<GameAlgoRestClientOptions,
@@ -271,6 +271,20 @@ export { GamePropelDouyinTransport } from "./transport.ts";
 export { createMiniGameSocketFactory } from "../../taptap-h5/src/minigame-socket.ts";
 export { defineJsonRoomProtocol, defineMultiplayerProtocol } from "../../taptap-h5/src/multiplayer-protocol.ts";
 export { BinaryReader, BinaryWriter } from "../../taptap-h5/src/binary-codec.ts";
+export {
+  defineEntityDeltaCodec,
+  ENTITY_DELTA_MAGIC,
+  type EntityCollection,
+  type EntityDeltaApplyResult,
+  type EntityDeltaCodec,
+  type EntityDeltaCodecOptions,
+  type EntityDeltaEncodeInput,
+  type EntityDeltaPacket,
+  type EntityDeltaPeek,
+  type EntityDeltaTracker,
+  type EntityFieldSpec,
+  type EntityFieldType,
+} from "../../taptap-h5/src/entity-delta.ts";
 export { gunzipBytes, inflateRawBytes } from "../../taptap-h5/src/gzip-inflate.ts";
 export { SERVER_HOST_SEAT } from "../../taptap-h5/src/multiplayer-wire.ts";
 export {

@@ -723,4 +723,22 @@ room.sendInput({ action: "play", cards: ["AS", "AH"] }, { reliable: true });
 // Built-in canonical dirty-check + 10Hz leading/trailing throttle (safe to call from your frame loop)
 room.setPresence({ x: 120, y: 80, zone: "town", act: "walk" });
 room.onPresence(({ seat, presence, all }) => { /* render nearby peers; presence === null on leave/clear */ });
+
+// Optional: Schema-driven binary entity delta sync (`rawEvents` / `sendRaw` + `deflate1` + `batch1`)
+// Supports `static: true` (spawn-only fields), `q16` quantization, `epsilon` dead-reckoning, and 1-line Map apply:
+import { defineEntityDeltaCodec } from "@gamepropel/sdk-taptap-h5";
+const mobCodec = defineEntityDeltaCodec({
+  tag: 1,
+  idType: "u16",
+  fields: [
+    { name: "preset", type: "u8", static: true },
+    { name: "x", type: { kind: "q16", scale: 16 }, epsilon: 0.1 },
+    { name: "z", type: { kind: "q16", scale: 16 }, epsilon: 0.1 },
+    { name: "hp", type: "u8" },
+  ],
+});
+const remoteEntities = new Map();
+room.onRaw(({ data }) => {
+  if (mobCodec.isPacket(data)) mobCodec.apply(data, remoteEntities);
+});
 ```
