@@ -44,7 +44,7 @@ local MakerAutoStorage = requireSdkModule("MakerAutoStorage")
 local GameAlgo = {}
 local unpackArgs = table.unpack or unpack
 
-local SDK_VERSION = "2.9.0-lua"
+local SDK_VERSION = "2.10.0-lua"
 local CONST = {
     DEFAULT_BASE_URL = "https://game-algo-sdk.dictapis.cn",
     DEFAULT_FLUSH_INTERVAL_MS = 5000,
@@ -5747,7 +5747,7 @@ function adFunnel_.cloud.isNonNegInt(value)
     return adFunnel_.leaderboard.isFiniteNumber(value) and value >= 0 and math.floor(value) == value
 end
 
-function adFunnel_.cloud.dispatchHttp(method, path, bodyTable, extraHeaders, options, callback, onResponse)
+function adFunnel_.cloud.dispatchHttp(method, path, bodyTable, extraHeaders, options, callback, onResponse, requestBaseUrl)
     local generation = state_.lifecycleGeneration
     local headers = {
         ["X-GameAlgo-Key"] = state_.gameKey,
@@ -5772,7 +5772,7 @@ function adFunnel_.cloud.dispatchHttp(method, path, bodyTable, extraHeaders, opt
         body = encoded
     end
 
-    local baseUrl = state_.cloudBaseUrl or state_.baseUrl
+    local baseUrl = requestBaseUrl or state_.cloudBaseUrl or state_.baseUrl
     local timeoutMs = type(options) == "table" and adFunnel_.leaderboard.isFiniteNumber(options.timeoutMs) and options.timeoutMs > 0
         and math.floor(options.timeoutMs) or 10000
 
@@ -5818,6 +5818,86 @@ function adFunnel_.cloud.dispatchHttp(method, path, bodyTable, extraHeaders, opt
         return false
     end
     return true
+end
+
+-- Live Ops uses the game API origin. Never substitute the local userId or
+-- accountUserId for a verified cloud session, or retry a reward write.
+adFunnel_.liveOps = {}
+
+function adFunnel_.liveOps.request(path, body, options, callback)
+    if type(options) == "function" then callback, options = options, nil end
+    options = type(options) == "table" and options or {}
+    if not state_.gameKey or state_.gameKey == "" or not state_.transport then
+        safeCallback(callback, "GameAlgo.Init must be called before Live Ops", nil, nil)
+        return false
+    end
+    local headers = {}
+    local token = adFunnel_.trimText(options.cloudToken)
+    if path ~= "crashes" and token ~= "" then
+        headers["X-GameAlgo-Cloud-Token"] = token
+    elseif path ~= "state" and path ~= "crashes" then
+        safeCallback(callback, "Live Ops requires a verified cloud session", nil, { status = 401 })
+        return false
+    end
+    if path == "state" then
+        path = path .. adFunnel_.leaderboard.buildQuery({
+            { "platform", options.platform or state_.platform },
+            { "clientBuild", options.clientBuild or state_.appVersion },
+        })
+    elseif path ~= "mail" and (type(body) ~= "table" or body.cloudToken ~= nil) then
+        safeCallback(callback, "Expected a Live Ops body with cloudToken passed separately", nil, nil)
+        return false
+    end
+    return adFunnel_.cloud.dispatchHttp(body and "POST" or "GET", "/v1/liveops/" .. path,
+        body, headers, options, callback, nil, state_.baseUrl)
+end
+
+function GameAlgo.GetLiveOpsState(options, callback)
+    return adFunnel_.liveOps.request("state", nil, options, callback)
+end
+
+function GameAlgo.SyncLiveOpsPlayer(profile, options, callback)
+    profile = type(profile) == "table" and profile or {}
+    return adFunnel_.liveOps.request("players/sync", {
+        platform = profile.platform or state_.platform,
+        clientBuild = profile.clientBuild or state_.appVersion,
+        nickname = profile.nickname,
+        metadata = profile.metadata,
+    }, options, callback)
+end
+
+function GameAlgo.ListLiveOpsMail(options, callback)
+    return adFunnel_.liveOps.request("mail", nil, options, callback)
+end
+
+function GameAlgo.ClaimLiveOpsMail(mailId, options, callback)
+    local id = adFunnel_.trimText(mailId)
+    if id == "" or id == "." or id == ".." then
+        safeCallback(callback, "Invalid mailId", nil, nil)
+        return false
+    end
+    return adFunnel_.liveOps.request("mail/" .. urlEncode(id) .. "/claim", {}, options, callback)
+end
+
+function GameAlgo.RedeemLiveOpsCode(code, options, callback)
+    local value = adFunnel_.trimText(code)
+    if value == "" then
+        safeCallback(callback, "code is required", nil, nil)
+        return false
+    end
+    return adFunnel_.liveOps.request("redeem", { code = value }, options, callback)
+end
+
+function GameAlgo.SubmitLiveOpsFeedback(input, options, callback)
+    return adFunnel_.liveOps.request("feedback", input, options, callback)
+end
+
+function GameAlgo.RecordLiveOpsLedger(entry, options, callback)
+    return adFunnel_.liveOps.request("ledger", entry, options, callback)
+end
+
+function GameAlgo.ReportLiveOpsCrash(crash, options, callback)
+    return adFunnel_.liveOps.request("crashes", crash, options, callback)
 end
 
 --- Lists active cloud save slot metadata for the current player.

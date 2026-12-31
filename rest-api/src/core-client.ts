@@ -1,3 +1,4 @@
+import type * as LiveOps from "./liveops.ts";
 import type {
   CloudActionInvokeOptions,
   CloudActionInvokeResult,
@@ -1372,7 +1373,7 @@ export class GameAlgoRestClient {
       if (accountUserId) pairs.push(["accountUserId", accountUserId]);
     }
     pairs.push(["isDebug", isDebug ? "true" : "false"]);
-    const qs = buildLeaderboardQueryString(pairs);
+    const qs = buildQueryString(pairs);
     return this.requestLeaderboardJson<LeaderboardResponse>(
       this.url(`/v1/leaderboards/${encodeURIComponent(key)}${qs ? `?${qs}` : ""}`),
       { method: "GET" },
@@ -1394,7 +1395,7 @@ export class GameAlgoRestClient {
       ? clean(options.accountUserId)
       : (this.tracker.currentAccountUserId() ?? this.accountUserId);
     const isDebug = options.isDebug ?? this.tracker.isDebugEnabled();
-    const qs = buildLeaderboardQueryString([
+    const qs = buildQueryString([
       ["period", options.period],
       ["periodKey", options.periodKey],
       ["userId", userId],
@@ -1406,6 +1407,102 @@ export class GameAlgoRestClient {
       { method: "GET" },
       { timeoutMs: options.timeoutMs, signal: options.signal },
     );
+  }
+
+  // ---------- Live Ops ----------
+
+  private async requestLiveOps<T>(
+    path: string,
+    body: Record<string, unknown> | undefined,
+    auth: "public" | "optional" | "required",
+    options: LiveOps.LiveOpsRequestOptions = {},
+  ): Promise<T> {
+    this.ensureClientOpen();
+    if (options.signal?.aborted) throw new GameAlgoApiError(0, "Live Ops request aborted", "request_aborted");
+    const url = this.url("/v1/liveops/" + path);
+    const token = auth === "public" ? undefined : clean(options.cloudToken);
+    // A caller supplying an empty credential must not silently switch to the host account.
+    const managed = auth !== "public" && options.cloudToken === undefined;
+    const payload = body === undefined ? undefined : JSON.stringify(body);
+    const session = managed ? await this.resolveCloudAuthContext() : undefined;
+    const header = "X-GameAlgo-Cloud-Token";
+    const firstToken = token ?? session?.headers[header];
+    if ((auth === "required" || (auth === "optional" && !managed)) && !firstToken) {
+      throw new GameAlgoApiError(401, "Live Ops requires a verified cloud session", "unauthorized");
+    }
+    const send = (credential?: string) => this.requestCloudResponse(url, {
+      method: payload === undefined ? "GET" : "POST",
+      headers: {
+        ...(credential ? { [header]: credential } : {}),
+        ...(payload === undefined ? {} : { "Content-Type": "application/json" }),
+      },
+      body: payload,
+    }, options);
+    let response: GameAlgoHttpResponse;
+    try {
+      response = await send(firstToken);
+    } catch (error) {
+      // Only a rejected managed credential is safe to refresh. Never replay an
+      // ambiguous write after a timeout, server error, or change of account.
+      if (!session?.cacheIdentity || !firstToken || options.signal?.aborted ||
+          !(error instanceof GameAlgoApiError) || error.status !== 401 ||
+          (error.code !== "unauthorized" && error.code !== "cloud_token_invalid")) throw error;
+      this.invalidateCloudAuthContext();
+      const next = await this.resolveCloudAuthContext();
+      const nextToken = next.headers[header];
+      if (!nextToken || next.cacheIdentity !== session.cacheIdentity) throw error;
+      response = await send(nextToken);
+    }
+    return response.json() as Promise<T>;
+  }
+
+  getLiveOpsState(options: LiveOps.LiveOpsStateOptions = {}): Promise<LiveOps.LiveOpsState> {
+    const query = buildQueryString([
+      ["platform", options.platform ?? this.platform],
+      ["clientBuild", options.clientBuild ?? this.appVersion],
+    ]);
+    return this.requestLiveOps(query ? "state?" + query : "state", undefined, options.publicOnly ? "public" : "optional", options);
+  }
+
+  syncLiveOpsPlayer(input: LiveOps.LiveOpsPlayerInput = {}, options?: LiveOps.LiveOpsRequestOptions): Promise<LiveOps.LiveOpsSyncResult> {
+    return this.requestLiveOps("players/sync", {
+      nickname: input.nickname, metadata: input.metadata,
+      platform: input.platform ?? this.platform, clientBuild: input.clientBuild ?? this.appVersion,
+    }, "required", options);
+  }
+
+  listLiveOpsMail(options?: LiveOps.LiveOpsRequestOptions): Promise<LiveOps.LiveOpsInbox> {
+    return this.requestLiveOps("mail", undefined, "required", options);
+  }
+
+  async claimLiveOpsMail(mailId: string, options?: LiveOps.LiveOpsRequestOptions): Promise<LiveOps.LiveOpsClaimResult> {
+    const id = clean(mailId);
+    if (!id || id === "." || id === "..") throw new Error("Invalid mailId");
+    return this.requestLiveOps("mail/" + encodeURIComponent(id) + "/claim", {}, "required", options);
+  }
+
+  async redeemLiveOpsCode(code: string, options?: LiveOps.LiveOpsRequestOptions): Promise<LiveOps.LiveOpsRedeemResult> {
+    const value = clean(code);
+    if (!value) throw new Error("code is required");
+    return this.requestLiveOps("redeem", { code: value }, "required", options);
+  }
+
+  submitLiveOpsFeedback(input: LiveOps.LiveOpsFeedbackInput, options?: LiveOps.LiveOpsRequestOptions): Promise<LiveOps.LiveOpsFeedbackResult> {
+    const { kind, source, nickname, targetPlayerId, matchId, reason, content } = input;
+    return this.requestLiveOps("feedback", { kind, source, nickname, targetPlayerId, matchId, reason, content }, "required", options);
+  }
+
+  async recordLiveOpsLedger(input: LiveOps.LiveOpsLedgerInput, options?: LiveOps.LiveOpsRequestOptions): Promise<LiveOps.LiveOpsLedgerResult> {
+    const { currencyKey, delta, balanceAfter, source } = input;
+    if (!Number.isFinite(delta) || (balanceAfter !== undefined && !Number.isFinite(balanceAfter))) {
+      throw new Error("Live Ops ledger amounts must be finite");
+    }
+    return this.requestLiveOps("ledger", { currencyKey, delta, balanceAfter, source }, "required", options);
+  }
+
+  reportLiveOpsCrash(input: LiveOps.LiveOpsCrashInput, options?: Omit<LiveOps.LiveOpsRequestOptions, "cloudToken">): Promise<LiveOps.LiveOpsCrashResult> {
+    const { build, kind, lastPage, signature, message, stack } = input;
+    return this.requestLiveOps("crashes", { build, kind, lastPage, signature, message, stack }, "public", options);
   }
 
   // ---------- Cloud Backend V1 (L1 Storage, Shared KV, Short-Code Shares, L2 Actions) ----------
@@ -1450,7 +1547,7 @@ export class GameAlgoRestClient {
     this.ensureClientOpen();
     const userId = await this.resolveLeaderboardUserId(options.userId);
     const isDebug = options.isDebug ?? this.tracker.isDebugEnabled();
-    const qs = buildLeaderboardQueryString([
+    const qs = buildQueryString([
       ["scope", options.scope],
       ["isDebug", isDebug ? "true" : undefined],
     ]);
@@ -1486,7 +1583,7 @@ export class GameAlgoRestClient {
         init: { method: "GET", headers },
       };
     };
-    const qs = buildLeaderboardQueryString([
+    const qs = buildQueryString([
       ["scope", options.scope],
       ["isDebug", isDebug ? "true" : undefined],
     ]);
@@ -1820,7 +1917,7 @@ export class GameAlgoRestClient {
     const userId = await this.resolveLeaderboardUserId(options.userId);
     const scope = options.scope ?? "public";
     const isDebug = options.isDebug ?? this.tracker.isDebugEnabled();
-    const qs = buildLeaderboardQueryString([
+    const qs = buildQueryString([
       ["scope", options.scope],
       ["expectedRevision", options.expectedRevision],
       ["isDebug", isDebug ? "true" : undefined],
@@ -1861,7 +1958,7 @@ export class GameAlgoRestClient {
     const cached = options.bypassCache ? undefined : this.cloudEtagCache.get(cacheKey);
     const headers: Record<string, string> = {};
     if (cached?.etag) headers["If-None-Match"] = cached.etag;
-    const qs = buildLeaderboardQueryString([["isDebug", isDebug ? "true" : undefined]]);
+    const qs = buildQueryString([["isDebug", isDebug ? "true" : undefined]]);
     try {
       const response = await this.requestCloudResponse(
         this.cloudUrl(`/v1/cloud/kv/${encodeURIComponent(cleanNs)}/${encodeURIComponent(cleanKey)}${qs ? `?${qs}` : ""}`),
@@ -1897,7 +1994,7 @@ export class GameAlgoRestClient {
       return cleaned;
     });
     const isDebug = options.isDebug ?? this.tracker.isDebugEnabled();
-    const qs = buildLeaderboardQueryString([
+    const qs = buildQueryString([
       ["keys", normalizedKeys.join(",")],
       ["isDebug", isDebug ? "true" : undefined],
     ]);
@@ -1917,7 +2014,7 @@ export class GameAlgoRestClient {
     const cleanNs = clean(namespace);
     if (!cleanNs) throw new Error("namespace is required");
     const isDebug = options.isDebug ?? this.tracker.isDebugEnabled();
-    const qs = buildLeaderboardQueryString([
+    const qs = buildQueryString([
       ["minScore", options.minScore],
       ["maxScore", options.maxScore],
       ["order", options.order],
@@ -1975,7 +2072,7 @@ export class GameAlgoRestClient {
     const cached = options.bypassCache ? undefined : this.cloudEtagCache.get(cacheKey);
     const headers: Record<string, string> = {};
     if (cached?.etag) headers["If-None-Match"] = cached.etag;
-    const qs = buildLeaderboardQueryString([["isDebug", isDebug ? "true" : undefined]]);
+    const qs = buildQueryString([["isDebug", isDebug ? "true" : undefined]]);
     try {
       const response = await this.requestCloudResponse(
         this.cloudUrl(`/v1/cloud/shares/${encodeURIComponent(cleanCode)}${qs ? `?${qs}` : ""}`),
@@ -4447,7 +4544,7 @@ function isBrowserHost(platform: Platform): boolean {
   return platform === "web" || platform === "wechat" || platform === "crazygames" || platform === "douyin";
 }
 
-function buildLeaderboardQueryString(
+function buildQueryString(
   pairs: Array<[string, string | number | undefined | null]>,
 ): string {
   const parts: string[] = [];

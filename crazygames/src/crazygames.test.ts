@@ -209,3 +209,15 @@ test("HTTP timeouts include body reads and close cancels active requests", async
   const pending = transport.fetch("https://gamealgo.test");
   const rejected = assert.rejects(pending, /closed/); transport.close(); await rejected;
 });
+
+test("Live Ops sends the verified token only to the player endpoint", async t => {
+  const f = fixture();
+  const client = await GamePropelCrazyGamesClient.init(f.options);
+  t.after(() => client.close());
+  await client.listLiveOpsMail({ cloudToken: "test-session" });
+  await client.reportLiveOpsCrash({ build: "1", signature: "test" });
+  const requests = f.requests.filter(r => r.url.includes("/v1/liveops/"));
+  assert.equal(requests.length, 2);
+  assert.equal(new Headers(requests[0].init.headers).get("X-GameAlgo-Cloud-Token"), "test-session");
+  assert.equal(new Headers(requests[1].init.headers).get("X-GameAlgo-Cloud-Token"), null);
+});

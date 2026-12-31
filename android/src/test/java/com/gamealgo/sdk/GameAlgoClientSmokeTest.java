@@ -23,6 +23,7 @@ public final class GameAlgoClientSmokeTest {
         testFetchConfigSendsHeadersAndCaches();
         testOldUserClassificationSurvivesRestarts();
         testFetchConfigFile();
+        testLiveOps();
         testConstructorPreloadsConfigFilesAndExposesLocalExecutorAndConfigReaders();
         testExecutorExecutesPreloadedScriptAgainstLocalSnapshot();
         testConstructorRestoresPersistedSnapshotThenStillRefreshes();
@@ -203,6 +204,39 @@ public final class GameAlgoClientSmokeTest {
                 else check(Boolean.valueOf(first).equals(body.get("isOldUser")), "first explicit old-user flag survives restart");
                 client.tracker().close();
             }
+        }
+    }
+
+    private static void testLiveOps() throws Exception {
+        FakeHttpClient http = new FakeHttpClient();
+        GameAlgoClient client = new GameAlgoClient("ga_live_test_key_0123456789abcdef", "https://gamealgo.test/prefix",
+                "1.0", null, 1, "android", http, new FakeScriptRuntime(), null, null, GameAlgoLogger.console(), false);
+        for (int i = 0; i < 8; ++i) {
+            http.enqueue(new GameAlgoHttpResponse(200, new LinkedHashMap<>(), "{}".getBytes(StandardCharsets.UTF_8)));
+        }
+        client.getLiveOpsState(null, "v 1", null);
+        client.syncLiveOpsPlayer(null, "session");
+        client.listLiveOpsMail("session");
+        client.claimLiveOpsMail("a/b", "session");
+        client.redeemLiveOpsCode("gift", "session");
+        client.submitLiveOpsFeedback(new LinkedHashMap<>(), "session");
+        client.recordLiveOpsLedger(new LinkedHashMap<>(), "session");
+        client.reportLiveOpsCrash(new LinkedHashMap<>());
+        String[] routes = {"state?platform=android&clientBuild=v+1", "players/sync", "mail", "mail/a%2Fb/claim",
+                "redeem", "feedback", "ledger", "crashes"};
+        for (int i = 0; i < routes.length; ++i) {
+            GameAlgoHttpRequest req = http.requests.get(i);
+            check(req.getUrl().toString().equals("https://gamealgo.test/prefix/v1/liveops/" + routes[i]), "Live Ops URL");
+            String token = req.getHeaders().get("X-GameAlgo-Cloud-Token");
+            check(i == 0 || i == 7 ? token == null : "session".equals(token), "Live Ops credential scope");
+            check(req.getHeaders().containsKey("X-GameAlgo-Key"), "Live Ops SDK key");
+        }
+        check("{}".equals(new String(http.requests.get(3).getBody(), StandardCharsets.UTF_8)), "claim body");
+        try {
+            client.redeemLiveOpsCode("a", " ");
+            throw new AssertionError("missing session");
+        } catch (GameAlgoException expected) {
+            check(http.requests.size() == 8, "missing token must not send");
         }
     }
 

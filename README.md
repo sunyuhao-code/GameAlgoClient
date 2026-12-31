@@ -68,6 +68,7 @@ gamegrowth experiment run create --help
 - [TapTap Maker / Lua SDK](./lua/README.md)
 - [Godot SDK](./godot/README.md)
 - [底层 TypeScript HTTP helper](./rest-api/README.md)
+- [Live Ops 客户端方法与单游戏测试](./examples/liveops.md)
 - [客户端示例](./examples/README.md)
 - [Protocol OpenAPI](./protocol/openapi.yaml)
 

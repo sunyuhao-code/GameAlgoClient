@@ -15,6 +15,7 @@
     "check:web:multiplayer": "npm run build:web && node taptap-h5/e2e/run-multiplayer-demo-test.mjs",
     "check:web:webview": "npm run build:web && node taptap-h5/e2e/run-ios-webview-test.mjs",
     "check:web": "npm run check:taptap-h5",
+    "check:liveops": "npm run build:taptap-h5 && node --test rest-api/src/liveops.test.ts scripts/liveops-e2e.mjs",
     "check:core": "npm run build:runtime && npm run check:web && node --test rest-api/src/*.test.ts && npm run check:web:pack && npm run check:wechat && npm run check:wechat:pack && npm run check:crazygames && npm run check:crazygames:pack && npm run check:douyin && npm run check:douyin:pack && npm run check:cocos && npm run check:cocos:pack && npm run check:performance:adapters && npm run check:performance:pack",
     "check": "npm run build:runtime && npm run check:web && node --test rest-api/src/*.test.ts && npm run check:web:e2e && npm run check:web:webview && npm run check:web:pack && npm run check:wechat && npm run check:wechat:pack && npm run check:crazygames && npm run check:crazygames:pack && npm run check:douyin && npm run check:douyin:pack && npm run check:cocos && npm run check:cocos:pack && npm run check:performance:adapters && npm run check:performance:pack",
     "check:godot": "node scripts/run-godot-tests.mjs",

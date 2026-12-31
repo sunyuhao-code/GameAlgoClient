@@ -22,7 +22,7 @@ import { TapTapTelemetryRouter, telemetryPath, type TapDbProperties } from "./te
 import { encodeUtf8 } from "../../rest-api/src/utf8.ts";
 import { fetchWithDeadline } from "./http-transport.ts";
 
-export const GAMEALGO_WEB_SDK_VERSION = "3.2.0";
+export const GAMEALGO_WEB_SDK_VERSION = "3.3.0";
 const WEB_KEEPALIVE_BODY_LIMIT_BYTES = 60 * 1024;
 const WEB_EVENT_BATCH_BODY_BUDGET_BYTES = 48 * 1024;
 const TAPDB_CONTEXT_LINK_EVENT = "gamealgo_context_link";
@@ -1194,3 +1194,5 @@ export type GamePropelTapTapH5ClientOptions = GameAlgoWebClientOptions;
 export type GamePropelTapTapH5UrlAttributionOptions = GameAlgoWebUrlAttributionOptions;
 export const initGamePropelTapTapH5 = initGameAlgoWeb;
 export const GAMEPROPEL_TAPTAP_H5_SDK_VERSION = GAMEALGO_TAPTAP_H5_SDK_VERSION;
+
+export type * from "../../rest-api/src/liveops.ts";

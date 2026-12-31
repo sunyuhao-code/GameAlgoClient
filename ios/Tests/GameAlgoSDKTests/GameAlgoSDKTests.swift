@@ -502,6 +502,38 @@ final class GameAlgoSDKTests: XCTestCase {
         XCTAssertEqual(requests.count, 2)
     }
 
+    func testLiveOpsRoutesAndSessionScope() async throws {
+        let http = MockHTTPClient()
+        let sdk = GameAlgoSDK(gameKey: gameKey, baseURL: URL(string: "https://gamealgo.test/prefix")!,
+                              experimentIntegrationVersion: 1, httpClient: http, _autoStart: false)
+        for _ in 0..<8 { try await http.enqueueJSON(["ok": true]) }
+        let state = try await sdk.getLiveOpsState(platform: "ios", clientBuild: "1+test")
+        XCTAssertEqual(state["ok"], .bool(true))
+        _ = try await sdk.syncLiveOpsPlayer(cloudToken: "session")
+        _ = try await sdk.listLiveOpsMail(cloudToken: "session")
+        _ = try await sdk.claimLiveOpsMail("a/b", cloudToken: "session")
+        _ = try await sdk.redeemLiveOpsCode("gift", cloudToken: "session")
+        _ = try await sdk.submitLiveOpsFeedback(["content": .string("hi")], cloudToken: "session")
+        _ = try await sdk.recordLiveOpsLedger(["delta": .number(1)], cloudToken: "session")
+        _ = try await sdk.reportLiveOpsCrash(["signature": .string("qa")])
+        let requests = await http.requests
+        let paths = ["state?platform=ios&clientBuild=1%2Btest", "players/sync", "mail", "mail/a%2Fb/claim",
+                     "redeem", "feedback", "ledger", "crashes"]
+        XCTAssertEqual(requests.map { $0.url.absoluteString }, paths.map { "https://gamealgo.test/prefix/v1/liveops/" + $0 })
+        for (i, request) in requests.enumerated() {
+            XCTAssertEqual(request.headers["X-GameAlgo-Key"], gameKey)
+            XCTAssertEqual(request.headers["X-GameAlgo-Cloud-Token"], i == 0 || i == 7 ? nil : "session")
+            XCTAssertEqual(request.method, i == 0 || i == 2 ? .get : .post)
+        }
+        XCTAssertEqual(requests[3].body, Data("{}".utf8))
+        do {
+            _ = try await sdk.listLiveOpsMail(cloudToken: " ")
+            XCTFail("Expected missing session")
+        } catch GameAlgoError.apiError(let status, _, _) {
+            XCTAssertEqual(status, 401)
+        }
+    }
+
     func testFetchConfigFileReturnsTextAndETag() async throws {
         let httpClient = MockHTTPClient()
         await httpClient.enqueue(

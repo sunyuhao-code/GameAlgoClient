@@ -78,6 +78,33 @@ local function assertEq(actual, expected, label)
     end
 end
 
+do
+    local opts = { cloudToken = "test-session", timeoutMs = 321 }
+    local first = #requests
+    assert(GameAlgo.GetLiveOpsState({ platform = "maker", clientBuild = "1+test" }, function() end))
+    assert(GameAlgo.SyncLiveOpsPlayer({ nickname = "Pilot" }, opts))
+    assert(GameAlgo.ListLiveOpsMail(opts))
+    assert(GameAlgo.ClaimLiveOpsMail("a/b", opts))
+    assert(GameAlgo.RedeemLiveOpsCode("gift", opts))
+    assert(GameAlgo.SubmitLiveOpsFeedback({ content = "QA" }, opts))
+    assert(GameAlgo.RecordLiveOpsLedger({ currencyKey = "coins", delta = 3 }, opts))
+    assert(GameAlgo.ReportLiveOpsCrash({ signature = "QA", build = "1" }, opts))
+    for i, route in ipairs({ "state?platform=maker&clientBuild=1%2Btest", "players/sync", "mail", "mail/a%2Fb/claim",
+        "redeem", "feedback", "ledger", "crashes" }) do
+        local req = requests[first + i]
+        assertEq(req.url, "https://game-algo-sdk.dictapis.cn/v1/liveops/" .. route, "Live Ops URL")
+        assertEq(req.method, (i == 1 or i == 3) and "GET" or "POST", "Live Ops method")
+        assertEq(req.headers["X-GameAlgo-Cloud-Token"], (i > 1 and i < 8) and "test-session" or nil, "Live Ops token")
+        assert(not req.body or not req.body.cloudToken)
+    end
+    assertEq(requests[first + 5].body.code, "gift", "code payload")
+    local status
+    assert(not GameAlgo.ListLiveOpsMail(function(_, _, res) status = res.status end))
+    assertEq(status, 401, "Live Ops requires session")
+    assertEq(#requests, first + 8, "Missing token must not send")
+end
+
+
 -- 1. ListCloudSaves uses cloudBaseUrl override and X-GameAlgo-User-Id header
 nextResponse = {
     err = nil,

@@ -20,18 +20,25 @@ namespace GamePropel
             {
                 dispatcher.Configure(NativeTransport.Create(dispatcher.Receive));
                 dispatcher.Initialize(options.ToJson());
-                Client = new GamePropelClient(dispatcher);
+                Client = new GamePropelClient(dispatcher, options);
                 return Client;
             }
             catch { UnityEngine.Object.Destroy(host); throw; }
         }
     }
 
-    public sealed class GamePropelClient
+    public sealed partial class GamePropelClient
     {
-        public const string Version = "1.4.1";
+        public const string Version = "1.5.0";
         private readonly BridgeDispatcher bridge;
-        internal GamePropelClient(BridgeDispatcher bridge) { this.bridge = bridge; }
+        internal GamePropelClient(BridgeDispatcher bridge, GamePropelOptions options, System.Net.Http.HttpClient http = null)
+        {
+            this.bridge = bridge;
+            liveOpsUrl = options.BaseUrl.TrimEnd('/') + "/v1/liveops/";
+            liveOpsGameKey = options.GameKey;
+            liveOpsBuild = options.AppVersion ?? Application.version;
+            liveOpsHttp = http;
+        }
         public JsonObject Identity => (JsonObject)bridge.Read("identity");
         public long GetForegroundTimeMs() => bridge.GetForegroundTimeMs();
         public async Task<bool> WaitForReadyAsync(int timeoutMs = 5000)

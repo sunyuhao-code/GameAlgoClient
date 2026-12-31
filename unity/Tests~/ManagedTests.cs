@@ -10,6 +10,53 @@ internal static class ManagedTests
 {
     private static int assertions;
     private static void Check(bool value, string message) { assertions++; if (!value) throw new Exception(message); }
+    private sealed class LiveOpsTransport : System.Net.Http.HttpMessageHandler
+    {
+        internal readonly List<string> Routes = new List<string>();
+        protected override async Task<System.Net.Http.HttpResponseMessage> SendAsync(
+            System.Net.Http.HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var uri = request.RequestUri.AbsoluteUri;
+            Check(uri.StartsWith("https://offline-test.invalid/prefix/v1/liveops/"), "Live Ops origin");
+            Routes.Add(uri.Substring(uri.IndexOf("/liveops/") + 9));
+            Check(request.Headers.GetValues("X-GameAlgo-Key").Single() == "ga_live_offline_test", "game key");
+            Check(request.Headers.Contains("X-GameAlgo-Cloud-Token") == (Routes.Count != 1 && Routes.Count != 8), "token scope");
+            if (request.Content != null)
+            {
+                var body = await request.Content.ReadAsStringAsync();
+                Check(!body.Contains("session"), "no session in body");
+                if (Routes.Count == 4) Check(body == "{}", "claim object");
+            }
+            return new System.Net.Http.HttpResponseMessage(Routes.Count == 9 ? System.Net.HttpStatusCode.Conflict : System.Net.HttpStatusCode.OK) {
+                Content = new System.Net.Http.StringContent(Routes.Count == 9 ? "{\"error\":\"conflict\"}" : "{}")
+            };
+        }
+    }
+
+    private static async Task TestLiveOps(BridgeDispatcher bridge, GamePropelOptions options)
+    {
+        var transport = new LiveOpsTransport();
+        using (var http = new System.Net.Http.HttpClient(transport))
+        {
+            var client = new GamePropelClient(bridge, options, http);
+            await client.GetLiveOpsStateAsync("ios", "1+test");
+            await client.SyncLiveOpsPlayerAsync(null, "session");
+            await client.ListLiveOpsMailAsync("session");
+            await client.ClaimLiveOpsMailAsync("a/b", "session");
+            await client.RedeemLiveOpsCodeAsync("gift", "session");
+            await client.SubmitLiveOpsFeedbackAsync(new JsonObject { ["content"] = "test" }, "session");
+            await client.RecordLiveOpsLedgerAsync(new JsonObject { ["delta"] = 1 }, "session");
+            await client.ReportLiveOpsCrashAsync(new JsonObject { ["signature"] = "test" });
+            Check(transport.Routes.SequenceEqual(new[] { "state?platform=ios&clientBuild=1%2Btest", "players/sync", "mail",
+                "mail/a%2Fb/claim", "redeem", "feedback", "ledger", "crashes" }), "Live Ops routes");
+            try { await client.ListLiveOpsMailAsync(""); throw new Exception("missing session accepted"); }
+            catch (LiveOpsException error) { Check(error.Status == 401, "session required"); }
+            try { await client.RedeemLiveOpsCodeAsync("gift", "session"); throw new Exception("duplicate accepted"); }
+            catch (LiveOpsException error) { Check(error.Status == 409 && error.Code == "conflict", "duplicate code"); }
+            Check(transport.Routes.Count == 9, "no retry");
+        }
+    }
+
     public static void Main()
     {
         JsonTests.Run();
@@ -19,13 +66,14 @@ internal static class ManagedTests
         var bridge = new BridgeDispatcher();
         var native = new Fake(bridge.Receive);
         bridge.Configure(native);
-        var client = new GamePropelClient(bridge);
         var options = new GamePropelOptions {
             GameKey = "ga_live_offline_test", BaseUrl = "https://offline-test.invalid/prefix",
             ExperimentIntegrationVersion = 1,
             Device = new JsonObject { ["runtime"] = "override", ["custom"] = "你好" }
         };
         var serialized = options.ToJson();
+        var client = new GamePropelClient(bridge, options);
+        TestLiveOps(bridge, options).GetAwaiter().GetResult();
         Check(serialized["device"].Value<string>("runtime") == "unity", "runtime is owned by the binding");
         Check(options.Device.Value<string>("runtime") == "override", "options are copied");
         Check(serialized["device"].Value<string>("custom") == "你好", "Unicode survives option serialization");

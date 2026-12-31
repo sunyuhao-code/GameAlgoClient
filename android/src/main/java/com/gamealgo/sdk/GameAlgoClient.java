@@ -21,7 +21,7 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
 
 public final class GameAlgoClient {
-    public static final String DEFAULT_SDK_VERSION = "2.7.0";
+    public static final String DEFAULT_SDK_VERSION = "2.8.0";
     private static final String USER_ID_KEY = "gamealgo_user_id";
     private static final String USER_CREATED_AT_KEY = "gamealgo_user_created_at";
     private static final String USER_CREATED_LOCAL_AT_KEY = "gamealgo_user_created_local_at";
@@ -431,6 +431,65 @@ public final class GameAlgoClient {
             log("config fetch failed: " + error.getMessage());
             throw error;
         }
+    }
+
+    // Network methods, like fetchConfigFile. The server derives the player from the session.
+    public Map<String, Object> getLiveOpsState(String platform, String clientBuild, String cloudToken) throws GameAlgoException {
+        Map<String, String> query = new LinkedHashMap<>();
+        query.put("platform", platform == null ? defaultPlatform : platform);
+        query.put("clientBuild", clientBuild == null ? defaultAppVersion : clientBuild);
+        return liveOps("state", query, null, cloudToken, false);
+    }
+
+    public Map<String, Object> syncLiveOpsPlayer(Map<String, Object> profile, String cloudToken) throws GameAlgoException {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("platform", defaultPlatform);
+        if (defaultAppVersion != null) body.put("clientBuild", defaultAppVersion);
+        if (profile != null) body.putAll(profile);
+        return liveOps("players/sync", null, body, cloudToken, true);
+    }
+
+    public Map<String, Object> listLiveOpsMail(String cloudToken) throws GameAlgoException {
+        return liveOps("mail", null, null, cloudToken, true);
+    }
+
+    public Map<String, Object> claimLiveOpsMail(String mailId, String cloudToken) throws GameAlgoException {
+        String id = mailId == null ? "" : mailId.trim();
+        if (id.isEmpty() || id.equals(".") || id.equals("..")) throw new GameAlgoException("Invalid mailId");
+        return liveOps("mail/" + urlEncodePath(id) + "/claim", null, new LinkedHashMap<>(), cloudToken, true);
+    }
+
+    public Map<String, Object> redeemLiveOpsCode(String code, String cloudToken) throws GameAlgoException {
+        if (code == null || code.trim().isEmpty()) throw new GameAlgoException("code is required");
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("code", code.trim());
+        return liveOps("redeem", null, body, cloudToken, true);
+    }
+
+    public Map<String, Object> submitLiveOpsFeedback(Map<String, Object> body, String cloudToken) throws GameAlgoException {
+        return liveOps("feedback", null, body, cloudToken, true);
+    }
+
+    public Map<String, Object> recordLiveOpsLedger(Map<String, Object> body, String cloudToken) throws GameAlgoException {
+        return liveOps("ledger", null, body, cloudToken, true);
+    }
+
+    public Map<String, Object> reportLiveOpsCrash(Map<String, Object> body) throws GameAlgoException {
+        return liveOps("crashes", null, body, null, false);
+    }
+
+    private Map<String, Object> liveOps(String path, Map<String, String> query, Map<String, Object> body,
+                                        String cloudToken, boolean playerRequired) throws GameAlgoException {
+        String token = cloudToken == null ? "" : cloudToken.trim();
+        if (playerRequired && token.isEmpty()) {
+            throw new GameAlgoException(401, "unauthorized", "Live Ops requires a verified cloud session");
+        }
+        boolean get = path.equals("state") || path.equals("mail");
+        if (!get && body == null) throw new GameAlgoException("Live Ops body is required");
+        if (body != null && body.containsKey("cloudToken")) throw new GameAlgoException("Pass cloudToken separately");
+        byte[] data = get ? null : GameAlgoJson.stringify(body).getBytes(StandardCharsets.UTF_8);
+        return parseJsonObject(request(endpoint("/v1/liveops/" + path, query),
+                get ? GameAlgoHttpMethod.GET : GameAlgoHttpMethod.POST, data, token));
     }
 
     public synchronized GameAlgoConfigFile fetchConfigFile(String name) throws GameAlgoException {
@@ -1029,8 +1088,13 @@ public final class GameAlgoClient {
     }
 
     private GameAlgoHttpResponse request(URL url, GameAlgoHttpMethod method, byte[] body) throws GameAlgoException {
+        return request(url, method, body, "");
+    }
+
+    private GameAlgoHttpResponse request(URL url, GameAlgoHttpMethod method, byte[] body, String cloudToken) throws GameAlgoException {
         Map<String, String> headers = new LinkedHashMap<>();
         headers.put("X-GameAlgo-Key", gameKey);
+        if (!cloudToken.isEmpty()) headers.put("X-GameAlgo-Cloud-Token", cloudToken);
         headers.put("Accept", "application/json");
         if (body != null) {
             headers.put("Content-Type", "application/json");
