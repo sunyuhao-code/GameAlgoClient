@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { gzipSync } from "node:zlib";
+import { deflateRawSync, gzipSync } from "node:zlib";
 import { BinaryReader, BinaryWriter } from "./binary-codec.ts";
-import { gunzipBytes } from "./gzip-inflate.ts";
+import { gunzipBytes, inflateRawWithDictionary } from "./gzip-inflate.ts";
 import { defineJsonRoomProtocol } from "./multiplayer-protocol.ts";
 import {
+  appendDeflateHistory,
   COMPRESSED_FLAG,
+  DEFLATE_STREAM_WINDOW_BYTES,
   encodeMultiplayerFrame,
   MultiplayerMessageType,
   NO_TARGET_SEAT,
@@ -226,4 +228,231 @@ test("MultiplayerRoom advertises gzip1 + world1, transparently decompresses COMP
 
   room.disconnect();
   void onOpenCb;
+});
+
+test("inflateRawWithDictionary matches Node deflateRawSync across 25 frames with 16 KiB sliding history rollover", () => {
+  let encHist: Uint8Array = new Uint8Array(0);
+  let decHist: Uint8Array = new Uint8Array(0);
+  let totalRaw = 0;
+  let totalCompressed = 0;
+  for (let tick = 1; tick <= 25; tick++) {
+    const payload = Buffer.from(JSON.stringify({
+      tick,
+      actors: Array.from({ length: 40 }, (_, i) => [1000 + i, i * 100 + tick * 3, i * 50 - tick * 2, 100]),
+    }), "utf8");
+    const compressed = deflateRawSync(payload, {
+      level: 1,
+      windowBits: 14,
+      ...(encHist.byteLength > 0 ? { dictionary: Buffer.from(encHist) } : {}),
+    });
+    const decoded = inflateRawWithDictionary(new Uint8Array(compressed), decHist);
+    assert.deepEqual(Buffer.from(decoded), payload, `mismatch at tick ${tick}`);
+    encHist = appendDeflateHistory(encHist, payload, DEFLATE_STREAM_WINDOW_BYTES);
+    decHist = appendDeflateHistory(decHist, decoded, DEFLATE_STREAM_WINDOW_BYTES);
+    assert.ok(decHist.byteLength <= DEFLATE_STREAM_WINDOW_BYTES);
+    if (tick >= 5) {
+      totalRaw += payload.byteLength;
+      totalCompressed += compressed.byteLength;
+    }
+  }
+  assert.ok(
+    totalCompressed < totalRaw * 0.45,
+    `expected >55% cross-frame savings, got raw=${totalRaw}, comp=${totalCompressed}`,
+  );
+});
+
+test("MultiplayerRoom decodes deflateStream wrapping batch frames and resets dictionary on desync/resume", async () => {
+  type Listener = (event: { data?: unknown; code?: number; reason?: string }) => void;
+  const sockets: Array<{
+    sent: string[];
+    closed?: { code?: number; reason?: string };
+    emit: (type: string, ev?: { data?: unknown; code?: number; reason?: string }) => void;
+  }> = [];
+
+  const room = await connectRoom("ws://relay.test/room", "ticket-d1", defineJsonRoomProtocol({ id: "d1-test", version: 1 }), {
+    connectRetries: 0,
+    reconnect: true,
+    retryDelayMs: 50,
+    socketFactory: () => {
+      const listeners = new Map<string, Set<Listener>>();
+      const sock = {
+        sent: [] as string[],
+        closed: undefined as { code?: number; reason?: string } | undefined,
+        emit(type: string, ev: { data?: unknown; code?: number; reason?: string } = {}) {
+          for (const fn of listeners.get(type) ?? []) fn(ev);
+        },
+      };
+      sockets.push(sock);
+      const fakeWs = {
+        readyState: 1,
+        binaryType: "arraybuffer",
+        addEventListener(type: string, fn: Listener) {
+          if (!listeners.has(type)) listeners.set(type, new Set());
+          listeners.get(type)!.add(fn);
+        },
+        send(data: string | Uint8Array) {
+          if (typeof data === "string") {
+            sock.sent.push(data);
+            const parsed = JSON.parse(data);
+            if (parsed.type === "join" || parsed.type === "resume") {
+              setTimeout(() => {
+                sock.emit("message", {
+                  data: JSON.stringify({
+                    type: "welcome",
+                    roomId: "r-d1",
+                    seat: 0,
+                    hostSeat: 0xfe,
+                    hostEpoch: 1,
+                    phase: "active",
+                    sessionToken: "sess-d1",
+                    features: ["binary1", "gzip1", "batch1", "deflate1"],
+                    roster: [{ seat: 0, connected: true, canHost: false }],
+                  }),
+                });
+              }, 0);
+            }
+          }
+        },
+        close(code?: number, reason?: string) {
+          fakeWs.readyState = 3;
+          sock.closed = { code, reason };
+          setTimeout(() => sock.emit("close", { code: code ?? 1000, reason: reason ?? "" }), 0);
+        },
+      };
+      setTimeout(() => sock.emit("open"), 0);
+      return fakeWs as unknown as WebSocket;
+    },
+  });
+
+  try {
+    const joinMsg = JSON.parse(sockets[0].sent[0]);
+    assert.ok(joinMsg.features.includes("batch1"));
+    assert.ok(joinMsg.features.includes("deflate1"));
+
+    const states: Array<{ shared?: Record<string, unknown>; seat?: Record<string, unknown> }> = [];
+    const raws: Uint8Array[] = [];
+    const errors: Error[] = [];
+    room.onState((s) => states.push({ shared: s.sharedState, seat: s.seatState }));
+    room.onRaw((ev) => raws.push(ev.data));
+    room.onError((err) => errors.push(err));
+
+    const encodeBatch = (frames: Uint8Array[]) => {
+      let total = 2;
+      for (const f of frames) total += 4 + f.byteLength;
+      const out = new Uint8Array(total);
+      const dv = new DataView(out.buffer);
+      dv.setUint16(0, frames.length, true);
+      let off = 2;
+      for (const f of frames) {
+        dv.setUint32(off, f.byteLength, true);
+        off += 4;
+        out.set(f, off);
+        off += f.byteLength;
+      }
+      return out;
+    };
+
+    let srvHist: Buffer = Buffer.alloc(0);
+    const sendDeflatedBatch = (sockIdx: number, seq: number, frames: Uint8Array[]) => {
+      const batchFrame = encodeMultiplayerFrame({
+        type: MultiplayerMessageType.batch,
+        flags: 0,
+        targetSeat: NO_TARGET_SEAT,
+        hostEpoch: 1,
+        sequence: 0,
+        stateRevision: seq,
+        payload: encodeBatch(frames),
+      });
+      const comp = deflateRawSync(batchFrame, {
+        level: 1,
+        windowBits: 14,
+        ...(srvHist.byteLength > 0 ? { dictionary: srvHist } : {}),
+      });
+      srvHist = Buffer.from(appendDeflateHistory(srvHist, batchFrame));
+      const outer = encodeMultiplayerFrame({
+        type: MultiplayerMessageType.deflateStream,
+        flags: 0,
+        targetSeat: NO_TARGET_SEAT,
+        hostEpoch: 1,
+        sequence: seq,
+        stateRevision: seq,
+        payload: new Uint8Array(comp),
+      });
+      sockets[sockIdx].emit("message", {
+        data: outer.buffer.slice(outer.byteOffset, outer.byteOffset + outer.byteLength),
+      });
+    };
+
+    for (let seq = 1; seq <= 2; seq++) {
+      const f1 = encodeMultiplayerFrame({
+        type: MultiplayerMessageType.sharedState,
+        flags: 0,
+        targetSeat: NO_TARGET_SEAT,
+        hostEpoch: 1,
+        sequence: seq,
+        stateRevision: seq,
+        payload: Buffer.from(JSON.stringify({ tick: seq, actors: Array.from({ length: 12 }, (_, i) => [i, i * 10 + seq]) }), "utf8"),
+      });
+      const f2 = encodeMultiplayerFrame({
+        type: MultiplayerMessageType.seatState,
+        flags: 0,
+        targetSeat: 0,
+        hostEpoch: 1,
+        sequence: seq,
+        stateRevision: seq,
+        payload: Buffer.from(JSON.stringify({ hp: 100 - seq }), "utf8"),
+      });
+      const f3 = encodeMultiplayerFrame({
+        type: MultiplayerMessageType.gameEvent,
+        flags: RAW_BINARY_FLAG | VOLATILE_FLAG,
+        targetSeat: NO_TARGET_SEAT,
+        hostEpoch: 1,
+        sequence: seq,
+        stateRevision: seq,
+        payload: new Uint8Array([seq, 0xaa, 0xbb]),
+      });
+      sendDeflatedBatch(0, seq, [f1, f2, f3]);
+    }
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(errors.length, 0);
+    assert.equal(raws.length, 2);
+    assert.equal(raws[1][0], 2);
+    assert.equal(states[states.length - 1].shared?.tick, 2);
+    assert.equal(states[states.length - 1].seat?.hp, 98);
+
+    const badOuter = encodeMultiplayerFrame({
+      type: MultiplayerMessageType.deflateStream,
+      flags: 0,
+      targetSeat: NO_TARGET_SEAT,
+      hostEpoch: 1,
+      sequence: 99,
+      stateRevision: 99,
+      payload: new Uint8Array([1, 2, 3]),
+    });
+    sockets[0].emit("message", {
+      data: badOuter.buffer.slice(badOuter.byteOffset, badOuter.byteOffset + badOuter.byteLength),
+    });
+    await new Promise((r) => setTimeout(r, 350));
+    assert.equal(sockets[0].closed?.code, 4008);
+    assert.equal(sockets[0].closed?.reason, "deflate_desync");
+    assert.equal(sockets.length, 2, "expected automatic resume onto a fresh socket");
+
+    srvHist = Buffer.alloc(0);
+    sendDeflatedBatch(1, 1, [
+      encodeMultiplayerFrame({
+        type: MultiplayerMessageType.sharedState,
+        flags: 0,
+        targetSeat: NO_TARGET_SEAT,
+        hostEpoch: 1,
+        sequence: 10,
+        stateRevision: 10,
+        payload: Buffer.from(JSON.stringify({ tick: 10, recovered: true }), "utf8"),
+      }),
+    ]);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(states[states.length - 1].shared?.tick, 10);
+    assert.equal(states[states.length - 1].shared?.recovered, true);
+  } finally {
+    room.disconnect({ reconnect: false });
+  }
 });

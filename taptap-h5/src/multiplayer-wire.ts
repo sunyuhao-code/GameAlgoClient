@@ -15,7 +15,12 @@ export const MultiplayerMessageType = {
   chunkFull: 10,
   chunkDelta: 11,
   chunkEvict: 12,
+  batch: 13,
+  deflateStream: 14,
 } as const;
+
+export const DEFLATE_STREAM_WINDOW_BYTES = 16 * 1024;
+export const BATCH_FRAME_MAX_COUNT = 256;
 
 export const RELIABLE_INPUT_FLAG = 1;
 export const KEYTABLE_STATE_FLAG = 2;
@@ -103,5 +108,42 @@ export function decodeChunkEvictPayload(payload: Uint8Array): number[] {
   for (let i = 0; i < count; i++) {
     out[i] = view.getUint32(2 + i * 4, true);
   }
+  return out;
+}
+
+export function decodeBatchFramePayload(payload: Uint8Array): Uint8Array[] {
+  if (payload.byteLength < 2) throw new Error("invalid batch payload");
+  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  const count = view.getUint16(0, true);
+  if (count > BATCH_FRAME_MAX_COUNT) throw new Error("batch frame limit exceeded");
+  const frames: Uint8Array[] = new Array(count);
+  let offset = 2;
+  for (let i = 0; i < count; i++) {
+    if (offset + 4 > payload.byteLength) throw new Error("invalid batch payload");
+    const len = view.getUint32(offset, true);
+    offset += 4;
+    if (offset + len > payload.byteLength) throw new Error("invalid batch payload");
+    frames[i] = payload.subarray(offset, offset + len);
+    offset += len;
+  }
+  if (offset !== payload.byteLength) throw new Error("invalid batch payload");
+  return frames;
+}
+
+export function appendDeflateHistory(
+  prev: Uint8Array,
+  chunk: Uint8Array,
+  windowBytes = DEFLATE_STREAM_WINDOW_BYTES,
+): Uint8Array {
+  if (chunk.byteLength === 0) return prev;
+  if (chunk.byteLength >= windowBytes) {
+    return chunk.slice(chunk.byteLength - windowBytes);
+  }
+  const keep = Math.min(prev.byteLength, windowBytes - chunk.byteLength);
+  const out = new Uint8Array(keep + chunk.byteLength);
+  if (keep > 0) {
+    out.set(prev.subarray(prev.byteLength - keep), 0);
+  }
+  out.set(chunk, keep);
   return out;
 }
