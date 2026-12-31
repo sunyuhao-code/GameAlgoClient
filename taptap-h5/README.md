@@ -255,8 +255,6 @@ async function onReviveAdClick(levelNo: number) {
 
   ad.onClose(onClose);
   ad.onError?.(onError);
-  // Optional: suppress background currency_summary flush while fullscreen ad hides the WebView.
-  gamePropel.setAdShowing(true);
 
   try {
     await ad.show();
@@ -271,7 +269,6 @@ async function onReviveAdClick(levelNo: number) {
 - **Always call `trackRewardAdClose` in `onClose`, even when `res?.isEnded === false`**: early close is still a real ad impression (`ad_view` with `rewarded: false`); only gate your game reward on `res?.isEnded === true`.
 - **Always guard `onError` + `show().catch` with `settled`**: ensures one failed playback emits at most one `ad_fail` and never fires after `onClose`.
 - **Do not create/load ads at `t=0` startup**: create the native instance lazily when entering an ad screen or on click so early-exit players do not inflate unfilled requests and depress show/fill rate.
-- **Other ad formats/providers**: use `client.trackAdPlacement(adPlacementId, actualRevenue, network, payload)` inside your mediation impression callback.
 
 For storage diagnosis only, pass `browserStorage: { logger: console.info }`
 (or a logger to an explicitly created `GameAlgoBrowserStorage`). It records

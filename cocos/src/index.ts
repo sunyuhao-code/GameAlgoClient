@@ -488,12 +488,6 @@ export class GamePropelCocosClient {
     return this.tracker.trackAdFail(adPlacementId, "show_failed", merged);
   }
 
-  setAdShowing(showing: boolean): void {
-    if (this.delegate instanceof GamePropelTapTapH5Client) {
-      this.delegate.setAdShowing(showing);
-    }
-  }
-
   trackCurrency(
     currency: string,
     delta: number,

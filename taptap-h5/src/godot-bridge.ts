@@ -579,7 +579,6 @@ export function createGodotTapTapH5Bridge(deps: GodotBridgeDeps = {}): GodotTapT
             };
             ad.onClose(onCloseListener);
             ad.onError?.(onErrorListener);
-            active.setAdShowing(true);
             void Promise.resolve(ad.show()).catch((error: unknown) => {
               if (settled) return;
               active.trackAdFail(adPlacementId, error, payload);

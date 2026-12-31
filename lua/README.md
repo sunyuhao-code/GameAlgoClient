@@ -1,6 +1,6 @@
 # GameGrowth TapTap Maker / 小游戏 Lua SDK
 
-当前仓库源码版本：`2.9.0-lua`。新增纯广告归因埋点接口（`GameAlgo.TrackRewardAdClose` / `GameAlgo.TrackAdFail` / `GameAlgo.SetAdShowing`，直接适配 Maker 官方 `sdk.RewardedVideoAd` 预加载接口，不再要求通过 SDK 代理广告播放；旧 `GameAlgo.ShowRewardVideoAd` 在运行时保留为 `@deprecated` 兼容壳）。延续托管云后端（Cloud Backend V1，Pro / Enterprise）L1 云存档 / 共享 KV / 短码分享与 L2 权威云动作 10 个核心接口（支持 `cloudBaseUrl` 独立配置与弱 `ETag`/`304` 自动缓存）、经济监控窗口聚合接口（`2.7.0-lua`+：`TrackCurrency` / `currency_summary`，前台阶梯定时 + 生命周期聚合）与可选性能监控模块（`Performance.lua`、`PerformanceDelivery.lua`、`PerformanceBudgetStore.lua`，复用既有事件上报通道并按单用户持久化日上限控量）、广告漏斗标准事件（`2.5.0-lua`+：`TrackAdOffer` 内置 1s 防抖与 120s 独立聚合窗口）、广告位容错上报（`2.4.2-lua`+）、会话增强（`2.4.0-lua`+：30 分钟空闲自动轮换与 `snapshotSeq` / `sessionSeq` / `previousPage`）、标准化会话状态与退出页面上报接口（`2.3.0-lua`+：`SetPage` / `SetSessionState` / `ClearSessionState`）及 `2.2.0-lua`+ `experimentIntegrationVersion` 为必填正整数（`>= 1`）的规范。
+当前仓库源码版本：`2.9.0-lua`。新增纯广告归因埋点接口（`GameAlgo.TrackRewardAdClose` / `GameAlgo.TrackAdFail`，直接适配 Maker 官方 `sdk.RewardedVideoAd` 预加载接口，不再要求通过 SDK 代理广告播放；旧 `GameAlgo.ShowRewardVideoAd` 在运行时保留为 `@deprecated` 兼容壳）。延续托管云后端（Cloud Backend V1，Pro / Enterprise）L1 云存档 / 共享 KV / 短码分享与 L2 权威云动作 10 个核心接口（支持 `cloudBaseUrl` 独立配置与弱 `ETag`/`304` 自动缓存）、经济监控窗口聚合接口（`2.7.0-lua`+：`TrackCurrency` / `currency_summary`，前台阶梯定时 + 生命周期聚合）与可选性能监控模块（`Performance.lua`、`PerformanceDelivery.lua`、`PerformanceBudgetStore.lua`，复用既有事件上报通道并按单用户持久化日上限控量）、广告漏斗标准事件（`2.5.0-lua`+：`TrackAdOffer` 内置 1s 防抖与 120s 独立聚合窗口）、广告位容错上报（`2.4.2-lua`+）、会话增强（`2.4.0-lua`+：30 分钟空闲自动轮换与 `snapshotSeq` / `sessionSeq` / `previousPage`）、标准化会话状态与退出页面上报接口（`2.3.0-lua`+：`SetPage` / `SetSessionState` / `ClearSessionState`）及 `2.2.0-lua`+ `experimentIntegrationVersion` 为必填正整数（`>= 1`）的规范。
 
 > **行为变更提示（`2.4.2-lua`+）：** `TrackAdPlacement`、`TrackRewardAdClose` 与 `TrackAdFail` 在传入非法或未登记格式的 `adPlacementId` 时，不再直接返回 `false` 阻断上报，而是照常执行并携带兜底诊断字段（`adPlacementUnregistered = true`、`invalidAdPlacementId`；`placement` 优先保留调用方传入值或截断后的非法 ID，仅为空时回退 `"未登记广告位"`），由服务端保留归因并提示修复；依赖返回值拦截非法广告位 ID 的调用方请改为在接入校验阶段核对。
 
@@ -456,8 +456,6 @@ function OnReviveAdClicked(round, wave)
         adShowing = true
         ad.onClose(onClose)
         if ad.onError then ad.onError(onError) end
-        -- 可选：通知 SDK 正在展示全屏广告，避免退后台时误提前 flush currency_summary
-        GameAlgo.SetAdShowing(true)
         ad.show()
     end
 

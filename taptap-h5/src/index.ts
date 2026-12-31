@@ -100,7 +100,6 @@ export class GameAlgoWebClient extends GameAlgoRestClient {
   private readonly onLoad: () => void;
   private readonly onOnline: () => void;
   private readonly autoSessionLifecycle: boolean;
-  private adShowing = false;
   private readonly reportedAdTrackIds = new Set<string>();
   private endedSessionId?: string;
   private tapLifecycle?: TapLifecycle;
@@ -182,7 +181,6 @@ export class GameAlgoWebClient extends GameAlgoRestClient {
     this.cloudAuthStorage = storage;
     this.cloudAuthStorageKey = `gamealgo:v1:cloud-auth:taptap:${tapFsNamespace}`;
     this.cloudAuthClockNow = options.now ?? (() => Date.now());
-    this.tracker.setAdInFlightCheck(() => this.adShowing);
     this.deviceOverrides = withoutRuntimeIdentity(options.device);
     this.matchmaking = new GameAlgoMatchmakingClient({
       apiBaseUrl: options.baseUrl,
@@ -249,7 +247,6 @@ export class GameAlgoWebClient extends GameAlgoRestClient {
     payload: Record<string, JsonValue> = {},
   ): boolean {
     if (this.closed) return false;
-    this.adShowing = false;
     if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
       throw new Error("Ad payload must be an object");
     }
@@ -291,7 +288,6 @@ export class GameAlgoWebClient extends GameAlgoRestClient {
     payload: Record<string, JsonValue> = {},
   ): boolean {
     if (this.closed) return false;
-    this.adShowing = false;
     if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
       throw new Error("Ad payload must be an object");
     }
@@ -300,22 +296,6 @@ export class GameAlgoWebClient extends GameAlgoRestClient {
     if (errorCode !== undefined && merged.errorCode === undefined) merged.errorCode = errorCode;
     if (errorMessage && merged.errorMessage === undefined) merged.errorMessage = errorMessage;
     return this.tracker.trackAdFail(adPlacementId, reason, merged);
-  }
-
-  /** Track a generic ad placement exposure (`ad_view`). For TapTap rewarded ads prefer `trackRewardAdClose`. */
-  trackAdPlacement(adPlacementId: string, revenue: number, payload?: JsonValue): boolean;
-  trackAdPlacement(adPlacementId: string, revenue: number, network?: string, payload?: JsonValue): boolean;
-  trackAdPlacement(
-    adPlacementId: string,
-    revenue: number,
-    networkOrPayload?: string | JsonValue,
-    payload: JsonValue = {},
-  ): boolean {
-    if (this.closed) return false;
-    if (typeof networkOrPayload === "string") {
-      return this.tracker.trackAdPlacement(adPlacementId, revenue, networkOrPayload, payload);
-    }
-    return this.tracker.trackAdPlacement(adPlacementId, revenue, networkOrPayload);
   }
 
   /** Cumulative foreground milliseconds since initialization; NewSession does not reset it. */
@@ -683,14 +663,9 @@ export class GameAlgoWebClient extends GameAlgoRestClient {
     });
   }
 
-  /**
-   * Optional hint indicating a fullscreen native ad overlay is currently showing.
-   * Suppresses background `currency_summary` flushing while the ad hides the WebView;
-   * automatically cleared by `trackRewardAdClose`, `trackAdFail`, and `close`.
-   */
-  setAdShowing(showing: boolean): void {
-    this.adShowing = Boolean(showing);
-  }
+  /** @deprecated Hides now report a session-end snapshot during ads as well.
+   * Retained for compatibility with games that already report their ad state. */
+  setAdShowing(_showing: boolean): void {}
 
   /** Capture allow-listed campaign parameters without sending the full URL. */
   async syncUrlAttribution(options: GameAlgoWebUrlAttributionOptions = {}): Promise<UserAttributionResponse> {
@@ -706,7 +681,6 @@ export class GameAlgoWebClient extends GameAlgoRestClient {
   close(): void {
     void this.flushManagedCloudSaves("close");
     this.closed = true;
-    this.adShowing = false;
     if (this.configRecovery?.timer) clearTimeout(this.configRecovery.timer);
     this.configRecovery?.wake?.();
     this.telemetryRouter.close();

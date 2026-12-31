@@ -4008,23 +4008,6 @@ local function queueRewardResult(owner, contextAtRequest, queueLimit, placement,
     return true
 end
 
---- Optional hint indicating a native fullscreen rewarded ad overlay is currently showing.
---- Suppresses background `currency_summary` flush while hidden; cleared automatically
---- by `TrackRewardAdClose` and `TrackAdFail`.
----@param showing boolean
-function GameAlgo.SetAdShowing(showing, extra)
-    if showing == GameAlgo then showing = extra end
-    if showing == true then
-        if (state_.rewardAdInFlightCount or 0) == 0 then
-            state_.rewardAdInFlightSinceMs = clockMs()
-        end
-        state_.rewardAdInFlightCount = math.max(1, state_.rewardAdInFlightCount or 0)
-    else
-        state_.rewardAdInFlightCount = 0
-        state_.rewardAdInFlightSinceMs = nil
-    end
-end
-
 --- Tracks a native rewarded video ad close event (`ad_view`) without owning ad playback.
 --- Call inside `sdk.RewardedVideoAd.onClose(result)` (or legacy callback) regardless of
 --- whether `result.isEnded` is true; only grant rewards when `result.isEnded == true`.
@@ -4040,8 +4023,6 @@ function GameAlgo.TrackRewardAdClose(adPlacementId, result, payload, extra)
         log("TrackRewardAdClose called with colon syntax (:); prefer GameAlgo.TrackRewardAdClose(...)")
         adPlacementId, result, payload = result, payload, extra
     end
-    state_.rewardAdInFlightCount = 0
-    state_.rewardAdInFlightSinceMs = nil
     if payload ~= nil and type(payload) ~= "table" then
         return false, "payload must be a table or nil"
     end
@@ -4078,8 +4059,6 @@ function GameAlgo.TrackAdFail(adPlacementId, errorOrReason, payload, extra)
         log("TrackAdFail called with colon syntax (:); prefer GameAlgo.TrackAdFail(...)")
         adPlacementId, errorOrReason, payload = errorOrReason, payload, extra
     end
-    state_.rewardAdInFlightCount = 0
-    state_.rewardAdInFlightSinceMs = nil
     if payload ~= nil and type(payload) ~= "table" then
         return false, "payload must be a table or nil"
     end

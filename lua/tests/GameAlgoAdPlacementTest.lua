@@ -735,9 +735,8 @@ do
         return out
     end
 
-    -- 1. Offer + SetAdShowing + sdk.RewardedVideoAd onClose (isEnded=true + extra JSON trackId)
+    -- 1. Offer + sdk.RewardedVideoAd onClose (isEnded=true + extra JSON trackId)
     assert(pureSdk.TrackAdOffer(id, { scene = "revive" }) == true)
-    pureSdk.SetAdShowing(true)
     assert(pureSdk.TrackRewardAdClose(id, { isEnded = true, extra = '{"trackId":"maker_trk_100"}' }, { scene = "revive" }) == true)
     -- Duplicate trackId must be ignored
     assert(pureSdk.TrackRewardAdClose(id, { isEnded = true, trackId = "maker_trk_100" }) == false)
