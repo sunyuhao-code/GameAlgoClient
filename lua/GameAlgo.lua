@@ -44,7 +44,7 @@ local MakerAutoStorage = requireSdkModule("MakerAutoStorage")
 local GameAlgo = {}
 local unpackArgs = table.unpack or unpack
 
-local SDK_VERSION = "2.9.0-lua"
+local SDK_VERSION = "2.10.0-lua"
 local CONST = {
     DEFAULT_BASE_URL = "https://game-algo-sdk.dictapis.cn",
     DEFAULT_FLUSH_INTERVAL_MS = 5000,

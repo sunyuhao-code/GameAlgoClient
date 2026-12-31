@@ -4,7 +4,7 @@ import UIKit
 #endif
 
 public actor GameAlgoSDK {
-    public static let defaultSDKVersion = "2.7.0"
+    public static let defaultSDKVersion = "2.8.0"
 
     private let gameKey: String
     private let baseURL: URL

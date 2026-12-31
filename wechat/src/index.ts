@@ -15,7 +15,7 @@ import { GameAlgoWechatStorage } from "./storage.ts";
 import { GameAlgoWechatTransport } from "./transport.ts";
 import { isNewWechatIdentity } from "./identity.ts";
 
-export const GAMEALGO_WECHAT_SDK_VERSION = "1.12.0";
+export const GAMEALGO_WECHAT_SDK_VERSION = "1.13.0";
 export const GAMEALGO_WECHAT_CAPABILITIES = Object.freeze({ config: true, parameterExperiments: true, remoteScripts: false, multiplayer: true, cloudBackend: true, leaderboards: true });
 
 export type GameAlgoWechatClientOptions = Omit<GameAlgoRestClientOptions,

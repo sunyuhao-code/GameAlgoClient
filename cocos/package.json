@@ -1,6 +1,6 @@
 {
   "name": "@gamepropel/sdk-cocos",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "description": "GameGrowth unified SDK for Cocos Creator 3.x (TapTap H5/Web, WeChat, Douyin, Android/iOS Native)",
   "repository": {
     "type": "git",
