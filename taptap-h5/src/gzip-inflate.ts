@@ -144,22 +144,28 @@ class BitReader {
   }
 }
 
-/** Inflate raw RFC 1951 DEFLATE stream. */
+/** Inflate raw RFC 1951 DEFLATE stream, optionally seeded with a preset LZ77 history dictionary. */
 export function inflateRawBytes(
   input: Uint8Array,
   startOffset = 0,
   maxOutputBytes = DEFAULT_MAX_OUTPUT_BYTES,
+  dictionary?: Uint8Array,
 ): { bytes: Uint8Array; nextOffset: number } {
   const reader = new BitReader(input, startOffset);
-  let out = new Uint8Array(Math.min(maxOutputBytes, Math.max(256, input.byteLength * 3)));
-  let outLen = 0;
+  const dictLen = dictionary ? dictionary.byteLength : 0;
+  const maxTotal = dictLen + maxOutputBytes;
+  let out = new Uint8Array(Math.min(maxTotal, dictLen + Math.max(256, input.byteLength * 3)));
+  if (dictLen > 0 && dictionary) {
+    out.set(dictionary, 0);
+  }
+  let outLen = dictLen;
 
   const ensureCapacity = (extra: number) => {
     const needed = outLen + extra;
-    if (needed > maxOutputBytes) throw new Error("gzip_output_limit_exceeded");
+    if (needed > maxTotal) throw new Error("gzip_output_limit_exceeded");
     if (needed <= out.length) return;
     let nextCap = out.length;
-    while (nextCap < needed) nextCap = Math.min(maxOutputBytes, nextCap * 2);
+    while (nextCap < needed) nextCap = Math.min(maxTotal, nextCap * 2);
     const grown = new Uint8Array(nextCap);
     grown.set(out.subarray(0, outLen));
     out = grown;
@@ -250,7 +256,17 @@ export function inflateRawBytes(
   }
 
   reader.alignByte();
-  return { bytes: out.subarray(0, outLen), nextOffset: reader.bytePos };
+  const decoded = dictLen > 0 ? out.slice(dictLen, outLen) : out.subarray(0, outLen);
+  return { bytes: decoded, nextOffset: reader.bytePos };
+}
+
+/** Synchronously decompress an RFC 1951 raw-DEFLATE payload using an optional preset LZ77 dictionary. */
+export function inflateRawWithDictionary(
+  input: Uint8Array,
+  dictionary?: Uint8Array,
+  maxOutputBytes = DEFAULT_MAX_OUTPUT_BYTES,
+): Uint8Array {
+  return inflateRawBytes(input, 0, maxOutputBytes, dictionary).bytes;
 }
 
 /** Decompress an RFC 1952 gzip byte buffer synchronously across all JS runtimes. */

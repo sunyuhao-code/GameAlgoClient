@@ -1,4 +1,6 @@
+export const MULTIPLAYER_WIRE_SHORT_VERSION = 2;
 export const MULTIPLAYER_FRAME_HEADER_BYTES = 20;
+export const DEFLATE_STREAM_HEADER_BYTES = 6;
 export const NO_TARGET_SEAT = 0xff;
 export const SERVER_HOST_SEAT = 0xfe;
 
@@ -15,7 +17,12 @@ export const MultiplayerMessageType = {
   chunkFull: 10,
   chunkDelta: 11,
   chunkEvict: 12,
+  batch: 13,
+  deflateStream: 14,
 } as const;
+
+export const DEFLATE_STREAM_WINDOW_BYTES = 16 * 1024;
+export const BATCH_FRAME_MAX_COUNT = 256;
 
 export const RELIABLE_INPUT_FLAG = 1;
 export const KEYTABLE_STATE_FLAG = 2;
@@ -65,8 +72,38 @@ export function encodeMultiplayerFrame(frame: MultiplayerFrame): Uint8Array<Arra
   return result;
 }
 
+export function encodeDeflateStreamFrame(sequence: number, payload: Uint8Array): Uint8Array<ArrayBuffer> {
+  const result = new Uint8Array(DEFLATE_STREAM_HEADER_BYTES + payload.byteLength);
+  const view = new DataView(result.buffer);
+  result[0] = 0x47;
+  result[1] = 0x41;
+  result[2] = MULTIPLAYER_WIRE_SHORT_VERSION;
+  result[3] = MultiplayerMessageType.deflateStream;
+  view.setUint16(4, sequence & 0xffff, true);
+  result.set(payload, DEFLATE_STREAM_HEADER_BYTES);
+  return result;
+}
+
 export function decodeMultiplayerFrame(value: ArrayBuffer | Uint8Array): MultiplayerFrame {
   const bytes = value instanceof Uint8Array ? value : new Uint8Array(value);
+  if (
+    bytes.byteLength >= DEFLATE_STREAM_HEADER_BYTES
+    && bytes[0] === 0x47
+    && bytes[1] === 0x41
+    && bytes[2] === MULTIPLAYER_WIRE_SHORT_VERSION
+    && bytes[3] === MultiplayerMessageType.deflateStream
+  ) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    return {
+      type: MultiplayerMessageType.deflateStream,
+      flags: 0,
+      targetSeat: NO_TARGET_SEAT,
+      hostEpoch: 0,
+      sequence: view.getUint16(4, true),
+      stateRevision: 0,
+      payload: bytes.subarray(DEFLATE_STREAM_HEADER_BYTES),
+    };
+  }
   if (bytes.byteLength < MULTIPLAYER_FRAME_HEADER_BYTES || bytes[0] !== 0x47 || bytes[1] !== 0x41 || bytes[2] !== 1) {
     throw new Error("invalid multiplayer frame");
   }
@@ -103,5 +140,42 @@ export function decodeChunkEvictPayload(payload: Uint8Array): number[] {
   for (let i = 0; i < count; i++) {
     out[i] = view.getUint32(2 + i * 4, true);
   }
+  return out;
+}
+
+export function decodeBatchFramePayload(payload: Uint8Array): Uint8Array[] {
+  if (payload.byteLength < 2) throw new Error("invalid batch payload");
+  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  const count = view.getUint16(0, true);
+  if (count > BATCH_FRAME_MAX_COUNT) throw new Error("batch frame limit exceeded");
+  const frames: Uint8Array[] = new Array(count);
+  let offset = 2;
+  for (let i = 0; i < count; i++) {
+    if (offset + 4 > payload.byteLength) throw new Error("invalid batch payload");
+    const len = view.getUint32(offset, true);
+    offset += 4;
+    if (offset + len > payload.byteLength) throw new Error("invalid batch payload");
+    frames[i] = payload.subarray(offset, offset + len);
+    offset += len;
+  }
+  if (offset !== payload.byteLength) throw new Error("invalid batch payload");
+  return frames;
+}
+
+export function appendDeflateHistory(
+  prev: Uint8Array,
+  chunk: Uint8Array,
+  windowBytes = DEFLATE_STREAM_WINDOW_BYTES,
+): Uint8Array {
+  if (chunk.byteLength === 0) return prev;
+  if (chunk.byteLength >= windowBytes) {
+    return chunk.slice(chunk.byteLength - windowBytes);
+  }
+  const keep = Math.min(prev.byteLength, windowBytes - chunk.byteLength);
+  const out = new Uint8Array(keep + chunk.byteLength);
+  if (keep > 0) {
+    out.set(prev.subarray(prev.byteLength - keep), 0);
+  }
+  out.set(chunk, keep);
   return out;
 }

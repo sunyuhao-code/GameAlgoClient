@@ -1,7 +1,9 @@
 import type { MultiplayerProtocol } from "./multiplayer-protocol.ts";
 import { applyStatePatch, decodeKeyTableValue } from "./multiplayer-state-codec.ts";
 import {
+  appendDeflateHistory,
   COMPRESSED_FLAG,
+  decodeBatchFramePayload,
   decodeChunkEvictPayload,
   decodeChunkFramePayload,
   decodeMultiplayerFrame,
@@ -18,7 +20,7 @@ import {
   SERVER_HOST_SEAT,
   VOLATILE_FLAG,
 } from "./multiplayer-wire.ts";
-import { gunzipBytes } from "./gzip-inflate.ts";
+import { gunzipBytes, inflateRawWithDictionary } from "./gzip-inflate.ts";
 import { decodeUtf8, encodeUtf8 } from "../../rest-api/src/utf8.ts";
 import { parseHttpBaseUrl } from "../../rest-api/src/http-url.ts";
 
@@ -30,7 +32,7 @@ const INPUT_PAYLOAD_LIMIT_BYTES = 16 * 1024;
 const GAME_EVENT_PAYLOAD_LIMIT_BYTES = 32 * 1024;
 const PRESENCE_PAYLOAD_LIMIT_BYTES = 1024;
 const ROOM_SNAPSHOT_MAX_BYTES = 2 * 1024 * 1024;
-const ROOM_WIRE_FEATURES = ["kt1", "delta1", "presence1", "binary1", "gzip1", "world1"] as const;
+const ROOM_WIRE_FEATURES = ["kt1", "delta1", "sdelta1", "presence1", "binary1", "gzip1", "world1", "batch1", "deflate1"] as const;
 
 export type MultiplayerSocketFactory = (url: string) => WebSocket;
 
@@ -937,6 +939,7 @@ export class MultiplayerRoom {
   private reliableInputQueue?: MultiplayerInputQueue;
   private sharedState?: Record<string, unknown>;
   private sharedStateRevision = 0;
+  private seatStateRevision = 0;
   private keyTable: string[] = [];
   private lastResyncSentAt = 0;
   private seatState?: Record<string, unknown>;
@@ -1015,6 +1018,8 @@ export class MultiplayerRoom {
   private readonly protocol: MultiplayerProtocol;
   private readonly options: ConnectRoomOptions;
   private readonly statePublishIntervalMs: number;
+  private deflateHistory: Uint8Array = new Uint8Array(0);
+  private deflateSeq = 0;
 
   constructor(
     relayUrl: string,
@@ -1423,6 +1428,9 @@ export class MultiplayerRoom {
     return new Promise((resolve, reject) => {
       const socket = (this.options.socketFactory ?? defaultSocketFactory)(this.relayUrl);
       this.socket = socket;
+      // Reset connection-scoped deflate1 history on every join / resume socket.
+      this.deflateHistory = new Uint8Array(0);
+      this.deflateSeq = 0;
       socket.binaryType = "arraybuffer";
       let welcomed = false;
       let settled = false;
@@ -1531,6 +1539,7 @@ export class MultiplayerRoom {
     this.sessionToken = String(message.sessionToken);
     this.keyTable = [];
     this.sharedStateRevision = 0;
+    this.seatStateRevision = 0;
     this.lastDedupedInputKey = undefined;
     this.presenceMap.clear();
     if (this.localPresenceValue !== null && this.seat >= 0) {
@@ -1742,6 +1751,42 @@ export class MultiplayerRoom {
     this.rxBytes += value.byteLength;
     this.rxFrames += 1;
     const rawFrame = decodeMultiplayerFrame(value);
+    return this.handleDecodedFrame(rawFrame, 0);
+  }
+
+  private async handleDecodedFrame(rawFrame: ReturnType<typeof decodeMultiplayerFrame>, depth: number): Promise<void> {
+    if (rawFrame.type === MultiplayerMessageType.deflateStream) {
+      if (depth > 0) throw new Error("nested_deflate_stream");
+      const expectedSeq = (this.deflateSeq + 1) & 0xffff;
+      let plain: Uint8Array;
+      try {
+        if (rawFrame.sequence !== expectedSeq) {
+          throw new Error(`deflate_seq_mismatch:${rawFrame.sequence}:${expectedSeq}`);
+        }
+        plain = inflateRawWithDictionary(rawFrame.payload, this.deflateHistory);
+        this.deflateSeq = expectedSeq;
+        this.deflateHistory = appendDeflateHistory(this.deflateHistory, plain);
+      } catch (err) {
+        // Trigger clean reconnect/resume with a fresh empty sliding window instead of getting stuck.
+        if (this.socket && this.socket.readyState === 1) {
+          try {
+            this.socket.close(4008, "deflate_desync");
+          } catch {
+            // Ignore close errors.
+          }
+        }
+        throw err;
+      }
+      return this.handleDecodedFrame(decodeMultiplayerFrame(plain), depth + 1);
+    }
+    if (rawFrame.type === MultiplayerMessageType.batch) {
+      if (depth > 1) throw new Error("nested_batch_frame");
+      const innerFrames = decodeBatchFramePayload(rawFrame.payload);
+      for (let i = 0; i < innerFrames.length; i += 1) {
+        await this.handleDecodedFrame(decodeMultiplayerFrame(innerFrames[i]), depth + 1);
+      }
+      return;
+    }
     const frame = (rawFrame.flags & COMPRESSED_FLAG) !== 0
       ? { ...rawFrame, flags: rawFrame.flags & ~COMPRESSED_FLAG, payload: gunzipBytes(rawFrame.payload) }
       : rawFrame;
@@ -1793,8 +1838,50 @@ export class MultiplayerRoom {
       return this.emitState(frame.stateRevision);
     }
     if (frame.type === MultiplayerMessageType.seatState) {
-      this.seatState = this.protocol.decodeSeatState(frame.payload);
-      return this.emitState(frame.stateRevision);
+      const isKeyTable = (frame.flags & KEYTABLE_STATE_FLAG) !== 0;
+      const isDelta = (frame.flags & DELTA_STATE_FLAG) !== 0;
+      if (!isKeyTable && !isDelta) {
+        this.seatState = this.protocol.decodeSeatState(frame.payload);
+        this.seatStateRevision = frame.stateRevision;
+        return this.emitState(frame.stateRevision);
+      }
+      if (isDelta) {
+        if (this.seatState === undefined || frame.sequence !== this.seatStateRevision) {
+          this.requestResync();
+          return;
+        }
+        let patch: unknown;
+        try {
+          patch = decodeKeyTableValue(frame.payload, this.keyTable);
+        } catch (error) {
+          if (error instanceof Error && error.message === "key_table_out_of_sync") {
+            this.requestResync();
+            return;
+          }
+          throw error;
+        }
+        try {
+          this.seatState = applyStatePatch(this.seatState, patch) as Record<string, unknown>;
+        } catch {
+          this.requestResync();
+          return;
+        }
+        this.seatStateRevision = frame.stateRevision;
+        return this.emitState(this.sharedStateRevision > 0 ? this.stateRevision : frame.stateRevision);
+      }
+      let decoded: unknown;
+      try {
+        decoded = decodeKeyTableValue(frame.payload, this.keyTable);
+      } catch (error) {
+        if (error instanceof Error && error.message === "key_table_out_of_sync") {
+          this.requestResync();
+          return;
+        }
+        throw error;
+      }
+      this.seatState = decoded as Record<string, unknown>;
+      this.seatStateRevision = frame.stateRevision;
+      return this.emitState(this.sharedStateRevision > 0 ? this.stateRevision : frame.stateRevision);
     }
     if (frame.type === MultiplayerMessageType.inputBatch) {
       if (!this.isHost || this.hostYieldPending || frame.hostEpoch !== this.hostEpoch) return;
