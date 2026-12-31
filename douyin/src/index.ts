@@ -410,3 +410,5 @@ export type {
   ManagedCloudSaveSyncState,
 } from "../../rest-api/src/types.ts";
 
+
+export type * from "../../rest-api/src/liveops.ts";

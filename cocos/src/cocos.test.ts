@@ -58,6 +58,15 @@ async function startMockServer() {
       return;
     }
 
+    if (url.endsWith("/v1/liveops/redeem")) {
+      if (req.headers["x-gamealgo-cloud-token"] !== "test-session" || body.playerId || body.cloudToken) {
+        res.statusCode = 401;
+        res.end(JSON.stringify({ error: "unauthorized" }));
+        return;
+      }
+      res.end(JSON.stringify({ ok: true, code: body.code, rewards: [] }));
+      return;
+    }
     if (url.includes("/v1/cloud/saves/")) {
       const slot = decodeURIComponent(url.split("/v1/cloud/saves/")[1].split("?")[0]);
       if (req.method === "PUT") {
@@ -278,6 +287,8 @@ test("Cocos Web / TapTap H5 target tags device.runtime=cocos and supports config
 
   const put = await sdk.putCloudSave("main", { level: 3, coins: 200 });
   assert.equal(put.revision, 1);
+  assert.equal(sdk.capabilities.liveOps, true);
+  assert.equal((await sdk.redeemLiveOpsCode("gift", { cloudToken: "test-session" })).code, "gift");
   const read = await sdk.getCloudSave("main");
   assert.equal(read.exists, true);
   assert.deepEqual(read.data, { level: 3, coins: 200 });
@@ -315,6 +326,8 @@ test("Cocos WeChat and Douyin targets route through wx/tt hosts and support mini
   assert.equal(wxSdk.target, "wechat");
   assert.equal(await wxSdk.waitForReady(3_000), true);
   assert.equal(wxSdk.executor("difficulty").number("speed"), 1.5);
+  assert.equal(wxSdk.capabilities.liveOps, true);
+  assert.equal((await wxSdk.redeemLiveOpsCode("gift", { cloudToken: "test-session" })).code, "gift");
   await wxSdk.putCloudSave("wx_slot", { stage: 2 });
   assert.deepEqual((await wxSdk.getCloudSave("wx_slot")).data, { stage: 2 });
 
@@ -338,6 +351,8 @@ test("Cocos WeChat and Douyin targets route through wx/tt hosts and support mini
 
   assert.equal(ttSdk.target, "douyin");
   assert.equal(await ttSdk.waitForReady(3_000), true);
+  assert.equal(ttSdk.capabilities.liveOps, true);
+  assert.equal((await ttSdk.redeemLiveOpsCode("gift", { cloudToken: "test-session" })).code, "gift");
   await ttSdk.submitScore("tt_board", 420);
   assert.equal((await ttSdk.getLeaderboard("tt_board")).entries[0]?.score, 420);
 
@@ -485,6 +500,8 @@ test("Cocos Native Android JSB bridge chains native.bridge.onNative, runs teleme
   assert.ok(nativeEvents.some((e) => e.name === "currency_summary"));
 
   // Cloud Save + Leaderboard on native reuse native userId
+  assert.equal(sdk.capabilities.liveOps, true);
+  assert.equal((await sdk.redeemLiveOpsCode("gift", { cloudToken: "test-session" })).code, "gift");
   await sdk.putCloudSave("native_slot", { progress: 77 });
   const loaded = await sdk.getCloudSave("native_slot");
   assert.deepEqual(loaded.data, { progress: 77 });

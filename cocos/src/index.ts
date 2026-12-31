@@ -1,3 +1,4 @@
+import type * as LiveOps from "../../rest-api/src/liveops.ts";
 import {
   extractAdTrackId,
   GamePropelTapTapH5Client,
@@ -86,6 +87,7 @@ export interface CocosCapabilities {
   readonly rewardedAds: boolean;
   readonly cloudSave: boolean;
   readonly leaderboards: boolean;
+  readonly liveOps: boolean;
   readonly multiplayer: boolean;
   readonly nativeBridge: boolean;
 }
@@ -173,6 +175,7 @@ function createCapabilities(target: CocosRuntimeTarget, options: GamePropelCocos
       rewardedAds: Boolean(options.nativeAdAdapter),
       cloudSave: true,
       leaderboards: true,
+      liveOps: true,
       multiplayer: true,
       nativeBridge: true,
     });
@@ -184,6 +187,7 @@ function createCapabilities(target: CocosRuntimeTarget, options: GamePropelCocos
     rewardedAds: true,
     cloudSave: true,
     leaderboards: true,
+    liveOps: true,
     multiplayer: true,
     nativeBridge: false,
   });
@@ -562,6 +566,39 @@ export class GamePropelCocosClient {
     return Promise.reject(new Error(`CAID is only supported on Cocos native iOS (current target: ${this.target})`));
   }
 
+  // --- Live Ops ---
+  getLiveOpsState(options: LiveOps.LiveOpsStateOptions = {}): Promise<LiveOps.LiveOpsState> {
+    return this.delegate.getLiveOpsState(options);
+  }
+
+  syncLiveOpsPlayer(input: LiveOps.LiveOpsPlayerInput = {}, options?: LiveOps.LiveOpsRequestOptions): Promise<LiveOps.LiveOpsSyncResult> {
+    return this.delegate.syncLiveOpsPlayer(input, options);
+  }
+
+  listLiveOpsMail(options?: LiveOps.LiveOpsRequestOptions): Promise<LiveOps.LiveOpsInbox> {
+    return this.delegate.listLiveOpsMail(options);
+  }
+
+  claimLiveOpsMail(mailId: string, options?: LiveOps.LiveOpsRequestOptions): Promise<LiveOps.LiveOpsClaimResult> {
+    return this.delegate.claimLiveOpsMail(mailId, options);
+  }
+
+  redeemLiveOpsCode(code: string, options?: LiveOps.LiveOpsRequestOptions): Promise<LiveOps.LiveOpsRedeemResult> {
+    return this.delegate.redeemLiveOpsCode(code, options);
+  }
+
+  submitLiveOpsFeedback(input: LiveOps.LiveOpsFeedbackInput, options?: LiveOps.LiveOpsRequestOptions): Promise<LiveOps.LiveOpsFeedbackResult> {
+    return this.delegate.submitLiveOpsFeedback(input, options);
+  }
+
+  recordLiveOpsLedger(input: LiveOps.LiveOpsLedgerInput, options?: LiveOps.LiveOpsRequestOptions): Promise<LiveOps.LiveOpsLedgerResult> {
+    return this.delegate.recordLiveOpsLedger(input, options);
+  }
+
+  reportLiveOpsCrash(input: LiveOps.LiveOpsCrashInput, options?: Omit<LiveOps.LiveOpsRequestOptions, "cloudToken">): Promise<LiveOps.LiveOpsCrashResult> {
+    return this.delegate.reportLiveOpsCrash(input, options);
+  }
+
   // --- L1 Cloud Save & Managed Cloud Save ---
   getCloudSave<T = JsonValue>(slot: string, options?: CloudSaveGetOptions): Promise<CloudSaveReadResult<T>> {
     return this.delegate.getCloudSave<T>(slot, options);
@@ -846,3 +883,5 @@ export type {
   UserAttributionInput,
   UserAttributionResponse,
 } from "../../rest-api/src/types.ts";
+
+export type * from "../../rest-api/src/liveops.ts";

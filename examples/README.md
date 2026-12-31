@@ -8,6 +8,7 @@ GameGrowth 原名 GamePropel / GameAlgo，现有 `GameAlgo*` API、模块名和�
 
 | 示例 | 位置 | 用途 |
 | --- | --- | --- |
+| Live Ops | [客户端接入示例](./liveops.md) | 运营状态、玩家会话、邮件与兑换 |
 | Node HTTP helper | `../rest-api/examples/node/basic.ts` | 底层传输协议示例 |
 | Curl | 本文下方 | 直接验证配置和事件接口 |
 | DDA 脚本 | `dda/level-dda.js`、`dda/level-dda.lua` | JavaScript / Lua 关卡策略模板 |

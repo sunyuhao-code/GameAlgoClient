@@ -242,3 +242,5 @@ export type {
   LeaderboardSubmitResponse,
   LeaderboardUpdateStrategy,
 } from "../../rest-api/src/types.ts";
+
+export type * from "../../rest-api/src/liveops.ts";

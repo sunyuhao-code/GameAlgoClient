@@ -123,6 +123,38 @@ func fetch_config_file(file_name: String) -> Dictionary:
 	return await _call_async("fetch_config_file", {"name": file_name})
 
 
+func get_live_ops_state(options: Dictionary = {}) -> Dictionary:
+	return await _call_async("get_live_ops_state", {"options": options})
+
+
+func sync_live_ops_player(profile: Dictionary, options: Dictionary = {}) -> Dictionary:
+	return await _call_async("sync_live_ops_player", {"body": profile, "options": options})
+
+
+func list_live_ops_mail(options: Dictionary = {}) -> Dictionary:
+	return await _call_async("list_live_ops_mail", {"options": options})
+
+
+func claim_live_ops_mail(mail_id: String, options: Dictionary = {}) -> Dictionary:
+	return await _call_async("claim_live_ops_mail", {"mailId": mail_id, "options": options})
+
+
+func redeem_live_ops_code(code: String, options: Dictionary = {}) -> Dictionary:
+	return await _call_async("redeem_live_ops_code", {"code": code, "options": options})
+
+
+func submit_live_ops_feedback(input: Dictionary, options: Dictionary = {}) -> Dictionary:
+	return await _call_async("submit_live_ops_feedback", {"body": input, "options": options})
+
+
+func record_live_ops_ledger(entry: Dictionary, options: Dictionary = {}) -> Dictionary:
+	return await _call_async("record_live_ops_ledger", {"body": entry, "options": options})
+
+
+func report_live_ops_crash(crash: Dictionary) -> Dictionary:
+	return await _call_async("report_live_ops_crash", {"body": crash})
+
+
 func snapshot() -> Dictionary:
 	var res := _call_sync("snapshot", {})
 	if bool(res.get("ok", false)) and res.get("data") is Dictionary:

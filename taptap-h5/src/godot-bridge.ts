@@ -1,3 +1,7 @@
+import type {
+  LiveOpsStateOptions, LiveOpsPlayerInput, LiveOpsRequestOptions,
+  LiveOpsFeedbackInput, LiveOpsLedgerInput, LiveOpsCrashInput,
+} from "../../rest-api/src/liveops.ts";
 import { GameAlgoApiError } from "../../rest-api/src/core-client.ts";
 import type {
   ConfigFileResponse,
@@ -472,6 +476,23 @@ export function createGodotTapTapH5Bridge(deps: GodotBridgeDeps = {}): GodotTapT
         emitSnapshotUpdates(active);
         return config;
       }
+
+      case "get_live_ops_state":
+        return active.getLiveOpsState(args.options as LiveOpsStateOptions);
+      case "sync_live_ops_player":
+        return active.syncLiveOpsPlayer(args.body as LiveOpsPlayerInput, args.options as LiveOpsRequestOptions);
+      case "list_live_ops_mail":
+        return active.listLiveOpsMail(args.options as LiveOpsRequestOptions);
+      case "claim_live_ops_mail":
+        return active.claimLiveOpsMail(cleanString(args.mailId), args.options as LiveOpsRequestOptions);
+      case "redeem_live_ops_code":
+        return active.redeemLiveOpsCode(cleanString(args.code), args.options as LiveOpsRequestOptions);
+      case "submit_live_ops_feedback":
+        return active.submitLiveOpsFeedback(args.body as LiveOpsFeedbackInput, args.options as LiveOpsRequestOptions);
+      case "record_live_ops_ledger":
+        return active.recordLiveOpsLedger(args.body as LiveOpsLedgerInput, args.options as LiveOpsRequestOptions);
+      case "report_live_ops_crash":
+        return active.reportLiveOpsCrash(args.body as LiveOpsCrashInput);
 
       case "fetch_config_file": {
         const name = cleanString(args.name);

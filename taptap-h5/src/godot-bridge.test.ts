@@ -22,6 +22,9 @@ function createMockFetch() {
     const body = typeof init?.body === "string" && init.body ? JSON.parse(init.body) : null;
     requests.push({ url, method, body });
 
+    if (url.includes("/v1/liveops/")) {
+      return Response.json({ token: new Headers(init?.headers).get("X-GameAlgo-Cloud-Token") });
+    }
     if (url.endsWith("/v1/config")) {
       return new Response(JSON.stringify({
         contextId: "ctx_godot_h5_1",
@@ -125,6 +128,12 @@ test("Godot TapTap H5 bridge initializes with platform=web, device.runtime=godot
   assert.equal(readyRes.ok, true);
   assert.equal(readyRes.data.ready, true);
   assert.equal(readyRes.data.snapshot.config.contextId, "ctx_godot_h5_1");
+
+  const claim = await callAsyncPromise(bridge, received, "req_live_ops", "claim_live_ops_mail", {
+    mailId: "a/b", options: { cloudToken: "session" },
+  });
+  assert.equal(claim.data.token, "session");
+  assert.ok(requests.some((r) => r.url.endsWith("/v1/liveops/mail/a%2Fb/claim")));
 
   // Verify /v1/config carried platform="web" and device.runtime="godot"
   const configReq = requests.find((r) => r.url.endsWith("/v1/config"));

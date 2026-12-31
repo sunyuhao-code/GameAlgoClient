@@ -567,6 +567,64 @@ func executor(key: String) -> GameAlgoExperimentExecutor:
 	return GameAlgoExperimentExecutor.new(self, key)
 
 
+## Live Ops returns {ok, data} on success. Each player request needs a verified
+## cloudToken in options, separate from the JSON payload.
+func get_live_ops_state(options: Dictionary = {}) -> Dictionary:
+	var platform := String(options.get("platform", _platform)).uri_encode()
+	var build := String(options.get("clientBuild", _app_version)).uri_encode()
+	var query := "?platform=" + platform + ("&clientBuild=" + build if not build.is_empty() else "")
+	return await _live_ops("state" + query, null, {} if options.get("publicOnly", false) else options, false)
+
+
+func sync_live_ops_player(profile: Dictionary, options: Dictionary = {}) -> Dictionary:
+	var body := profile.duplicate()
+	body.merge({"platform": _platform, "clientBuild": _app_version})
+	return await _live_ops("players/sync", body, options)
+
+
+func list_live_ops_mail(options: Dictionary = {}) -> Dictionary:
+	return await _live_ops("mail", null, options)
+
+
+func claim_live_ops_mail(mail_id: String, options: Dictionary = {}) -> Dictionary:
+	var id := mail_id.strip_edges()
+	if id.is_empty() or id == "." or id == "..":
+		return {"ok": false, "error": {"code": "invalid_mail_id"}}
+	return await _live_ops("mail/" + id.uri_encode() + "/claim", {}, options)
+
+
+func redeem_live_ops_code(code: String, options: Dictionary = {}) -> Dictionary:
+	if code.strip_edges().is_empty():
+		return {"ok": false, "error": {"code": "invalid_code"}}
+	return await _live_ops("redeem", {"code": code.strip_edges()}, options)
+
+
+func submit_live_ops_feedback(input: Dictionary, options: Dictionary = {}) -> Dictionary:
+	return await _live_ops("feedback", input, options)
+
+
+func record_live_ops_ledger(entry: Dictionary, options: Dictionary = {}) -> Dictionary:
+	return await _live_ops("ledger", entry, options)
+
+
+func report_live_ops_crash(crash: Dictionary) -> Dictionary:
+	return await _live_ops("crashes", crash, {}, false)
+
+
+func _live_ops(path: String, body: Variant, options: Dictionary, player_required: bool = true) -> Dictionary:
+	if _game_key.is_empty():
+		return {"ok": false, "error": {"code": "not_configured"}}
+	var token := GameAlgoUtil.clean(options.get("cloudToken", ""))
+	if player_required and token.is_empty():
+		return {"ok": false, "error": {"code": "unauthorized", "status": 401}}
+	if body is Dictionary and body.has("cloudToken"):
+		return {"ok": false, "error": {"code": "pass_token_separately"}}
+	var result := await _request_json("GET" if body == null else "POST", "/v1/liveops/" + path, body, token)
+	if not result.ok:
+		return {"ok": false, "error": {"code": result.error, "status": result.get("status", 0)}}
+	return {"ok": true, "data": result.value}
+
+
 func fetch_config_file(name: String) -> Dictionary:
 	var normalized := _normalize_file_name(name)
 	if normalized.is_empty():
@@ -1131,10 +1189,10 @@ func _config_request() -> Dictionary:
 	return request
 
 
-func _request_json(method: String, path: String, body: Variant = null) -> Dictionary:
-	var response := await _request_raw(method, path, body)
+func _request_json(method: String, path: String, body: Variant = null, cloud_token: String = "") -> Dictionary:
+	var response := await _request_raw(method, path, body, 2 * 1024 * 1024, cloud_token)
 	if not response.get("ok", null) is bool or not response["ok"]:
-		return {"ok": false, "error": response.get("error", "request_failed")}
+		return {"ok": false, "error": response.get("error", "request_failed"), "status": response.get("status", 0)}
 	var body_value: Variant = response.get("body", PackedByteArray())
 	var response_bytes := PackedByteArray()
 	if body_value is PackedByteArray:
@@ -1165,7 +1223,8 @@ func _request_raw(
 	method: String,
 	path: String,
 	body: Variant = null,
-	body_limit_bytes: int = 2 * 1024 * 1024
+	body_limit_bytes: int = 2 * 1024 * 1024,
+	cloud_token: String = ""
 ) -> Dictionary:
 	if _transport == null:
 		_transport = GameAlgoHttpTransport.new()
@@ -1174,6 +1233,8 @@ func _request_raw(
 	if GameAlgoUtil.origin(url) != GameAlgoUtil.origin(_base_url):
 		return {"ok": false, "error": "cross_origin_request_rejected"}
 	var headers := {"Accept": "application/json", "X-GameAlgo-Key": _game_key}
+	if not cloud_token.is_empty():
+		headers["X-GameAlgo-Cloud-Token"] = cloud_token
 	var encoded := ""
 	if body != null:
 		if not GameAlgoUtil.valid_json_value(body):

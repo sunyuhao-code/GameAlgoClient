@@ -502,3 +502,5 @@ export type GamePropelWechatClientOptions = GameAlgoWechatClientOptions;
 export const initGamePropelWechat = initGameAlgoWechat;
 export const GAMEPROPEL_WECHAT_SDK_VERSION = GAMEALGO_WECHAT_SDK_VERSION;
 export const GAMEPROPEL_WECHAT_CAPABILITIES = GAMEALGO_WECHAT_CAPABILITIES;
+
+export type * from "../../rest-api/src/liveops.ts";

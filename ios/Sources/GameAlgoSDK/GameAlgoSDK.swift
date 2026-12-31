@@ -1064,6 +1064,84 @@ private struct CachedConfig: Sendable {
     let expiresAt: Date
 }
 
+// MARK: - Live Ops
+
+extension GameAlgoSDK {
+    public func getLiveOpsState(platform: String? = nil, clientBuild: String? = nil,
+                                cloudToken: String? = nil) async throws -> [String: JSONValue] {
+        var query = [URLQueryItem(name: "platform", value: platform ?? defaultPlatform.rawValue)]
+        if let build = clientBuild ?? defaultAppVersion {
+            query.append(URLQueryItem(name: "clientBuild", value: build))
+        }
+        return try await liveOps("state", query: query, cloudToken: cloudToken, playerRequired: false)
+    }
+
+    public func syncLiveOpsPlayer(_ profile: [String: JSONValue] = [:], cloudToken: String) async throws -> [String: JSONValue] {
+        var body = profile
+        if body["platform"] == nil { body["platform"] = .string(defaultPlatform.rawValue) }
+        if body["clientBuild"] == nil, let version = defaultAppVersion { body["clientBuild"] = .string(version) }
+        return try await liveOps("players/sync", body: body, cloudToken: cloudToken)
+    }
+
+    public func listLiveOpsMail(cloudToken: String) async throws -> [String: JSONValue] {
+        try await liveOps("mail", cloudToken: cloudToken)
+    }
+
+    public func claimLiveOpsMail(_ mailId: String, cloudToken: String) async throws -> [String: JSONValue] {
+        let id = mailId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty, id != ".", id != "..",
+              let path = id.addingPercentEncoding(withAllowedCharacters: .alphanumerics) else {
+            throw GameAlgoError.encodingFailed("Invalid mailId")
+        }
+        return try await liveOps("mail/" + path + "/claim", body: [:], cloudToken: cloudToken)
+    }
+
+    public func redeemLiveOpsCode(_ code: String, cloudToken: String) async throws -> [String: JSONValue] {
+        let value = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty else { throw GameAlgoError.encodingFailed("code is required") }
+        return try await liveOps("redeem", body: ["code": .string(value)], cloudToken: cloudToken)
+    }
+
+    public func submitLiveOpsFeedback(_ input: [String: JSONValue], cloudToken: String) async throws -> [String: JSONValue] {
+        try await liveOps("feedback", body: input, cloudToken: cloudToken)
+    }
+
+    public func recordLiveOpsLedger(_ entry: [String: JSONValue], cloudToken: String) async throws -> [String: JSONValue] {
+        try await liveOps("ledger", body: entry, cloudToken: cloudToken)
+    }
+
+    public func reportLiveOpsCrash(_ crash: [String: JSONValue]) async throws -> [String: JSONValue] {
+        try await liveOps("crashes", body: crash, cloudToken: nil, playerRequired: false)
+    }
+
+    private func liveOps(_ path: String, query: [URLQueryItem] = [], body: [String: JSONValue]? = nil,
+                         cloudToken: String?, playerRequired: Bool = true) async throws -> [String: JSONValue] {
+        var url = try endpoint("/v1/liveops/" + path)
+        if !query.isEmpty {
+            guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+                throw GameAlgoError.invalidURL(path)
+            }
+            components.queryItems = query
+            // URLSearchParams decodes a literal plus as a space.
+            components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+            guard let resolved = components.url else { throw GameAlgoError.invalidURL(path) }
+            url = resolved
+        }
+        var headers: [String: String] = [:]
+        if let token = cloudToken?.trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty {
+            headers["X-GameAlgo-Cloud-Token"] = token
+        } else if playerRequired {
+            throw GameAlgoError.apiError(statusCode: 401, code: "unauthorized", message: "Live Ops requires a verified cloud session")
+        }
+        if let body {
+            guard body["cloudToken"] == nil else { throw GameAlgoError.encodingFailed("Pass cloudToken separately") }
+            headers["Content-Type"] = "application/json"
+        }
+        return try await requestJSON(GameAlgoHTTPRequest(url: url, method: body == nil ? .get : .post,
+                                                        headers: headers, body: try body.map { try encode($0) }))
+    }
+}
+
 private final class GameAlgoReadyTaskStore: @unchecked Sendable {
     private let lock = NSLock()
     private var task: Task<Void, Error>?

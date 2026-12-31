@@ -76,6 +76,8 @@ class TransportFixture:
 	func send(spec: Dictionary) -> Dictionary:
 		requests.append(spec.duplicate(true))
 		var url := String(spec.get("url", ""))
+		if url.contains("/v1/liveops/"):
+			return _json({"test": true})
 		if url.ends_with("/v1/attribution"):
 			if not attribution_ok:
 				return {
@@ -400,6 +402,7 @@ func _run() -> void:
 	_test_device_os_version()
 	_test_string_name_payload_normalization()
 	await _test_foreground_clock()
+	await _test_live_ops()
 	await _test_config_request_envelope()
 	await _test_old_user_classification()
 	await _test_device_version_override()
@@ -616,6 +619,30 @@ func _test_old_user_classification() -> void:
 					_check(bodies[0].get("isOldUser") == first, "first explicit flag survives restart")
 			client.free()
 	_check(not _configure_result({"is_old_user": "false"})["ok"], "old-user string rejected")
+
+
+func _test_live_ops() -> void:
+	var transport := TransportFixture.new()
+	var client := _make_client({"transport": transport, "app_version": "1.2.3"})
+	var auth := {"cloudToken": "session"}
+	var state: Dictionary = await client.get_live_ops_state({"platform": "android"})
+	_check(state.ok and state.data.test, "Live Ops state decoded")
+	_check(transport.requests.back().url.ends_with("/state?platform=android&clientBuild=1.2.3"), "Live Ops state query")
+	_check(not transport.requests.back().headers.has("X-GameAlgo-Cloud-Token"), "Live Ops public state")
+	var rejected: Dictionary = await client.list_live_ops_mail()
+	_check(not rejected.ok and rejected.error.status == 401, "Live Ops rejects missing session")
+	await client.sync_live_ops_player({}, auth)
+	await client.list_live_ops_mail(auth)
+	await client.claim_live_ops_mail("a/b", auth)
+	_check(transport.requests.back().url.to_lower().ends_with("/mail/a%2fb/claim"), "Live Ops mail id encoded")
+	_check(transport.requests.back().body == "{}", "Live Ops claim JSON")
+	await client.redeem_live_ops_code("gift", auth)
+	await client.submit_live_ops_feedback({"content": "QA"}, auth)
+	await client.record_live_ops_ledger({"currencyKey": "coins", "delta": 1}, auth)
+	_check(transport.requests.back().headers["X-GameAlgo-Cloud-Token"] == "session", "Live Ops player auth")
+	await client.report_live_ops_crash({"signature": "QA", "build": "1"})
+	_check(not transport.requests.back().headers.has("X-GameAlgo-Cloud-Token"), "Live Ops crash is public")
+	client.free()
 
 
 func _test_config_request_envelope() -> void:

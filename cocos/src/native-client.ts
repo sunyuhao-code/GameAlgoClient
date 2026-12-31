@@ -1,3 +1,4 @@
+import type * as LiveOps from "../../rest-api/src/liveops.ts";
 import { GameAlgoRestClient } from "../../rest-api/src/core-client.ts";
 import { CurrencyAggregator, type CurrencyFlushReason } from "../../rest-api/src/currency-tracker.ts";
 import { RewardVideoManager, type RewardAdSpace, type RewardAdSpaceOptions } from "../../rest-api/src/reward-video-manager.ts";
@@ -194,7 +195,7 @@ export class CocosNativeClient {
       nativeSdkVersion: typeof initResult.nativeSdkVersion === "string" ? initResult.nativeSdkVersion : undefined,
     };
 
-    // Lightweight auxiliary REST client used ONLY for Cloud Save / KV / Share / Actions / Leaderboards.
+    // Lightweight auxiliary REST client for Live Ops, Cloud Save, KV, Share, Actions and Leaderboards.
     // Telemetry timers are disabled (eventFlushIntervalMs: 0) so native SDK remains the sole telemetry owner.
     this.cloudClient = new GameAlgoRestClient({
       baseUrl: options.baseUrl,
@@ -540,6 +541,39 @@ export class CocosNativeClient {
       this.cloudClient.tracker.identify(resolved.userId, resolved.sessionId || undefined, undefined, this.accountUserId);
     }
     return { client: this.cloudClient, userId: resolved.userId || undefined };
+  }
+
+  // --- Live Ops ---
+  getLiveOpsState(options: LiveOps.LiveOpsStateOptions = {}): Promise<LiveOps.LiveOpsState> {
+    return this.cloudClient.getLiveOpsState(options);
+  }
+
+  syncLiveOpsPlayer(input: LiveOps.LiveOpsPlayerInput = {}, options?: LiveOps.LiveOpsRequestOptions): Promise<LiveOps.LiveOpsSyncResult> {
+    return this.cloudClient.syncLiveOpsPlayer(input, options);
+  }
+
+  listLiveOpsMail(options?: LiveOps.LiveOpsRequestOptions): Promise<LiveOps.LiveOpsInbox> {
+    return this.cloudClient.listLiveOpsMail(options);
+  }
+
+  claimLiveOpsMail(mailId: string, options?: LiveOps.LiveOpsRequestOptions): Promise<LiveOps.LiveOpsClaimResult> {
+    return this.cloudClient.claimLiveOpsMail(mailId, options);
+  }
+
+  redeemLiveOpsCode(code: string, options?: LiveOps.LiveOpsRequestOptions): Promise<LiveOps.LiveOpsRedeemResult> {
+    return this.cloudClient.redeemLiveOpsCode(code, options);
+  }
+
+  submitLiveOpsFeedback(input: LiveOps.LiveOpsFeedbackInput, options?: LiveOps.LiveOpsRequestOptions): Promise<LiveOps.LiveOpsFeedbackResult> {
+    return this.cloudClient.submitLiveOpsFeedback(input, options);
+  }
+
+  recordLiveOpsLedger(input: LiveOps.LiveOpsLedgerInput, options?: LiveOps.LiveOpsRequestOptions): Promise<LiveOps.LiveOpsLedgerResult> {
+    return this.cloudClient.recordLiveOpsLedger(input, options);
+  }
+
+  reportLiveOpsCrash(input: LiveOps.LiveOpsCrashInput, options?: Omit<LiveOps.LiveOpsRequestOptions, "cloudToken">): Promise<LiveOps.LiveOpsCrashResult> {
+    return this.cloudClient.reportLiveOpsCrash(input, options);
   }
 
   // --- L1 Cloud Save & Managed Cloud Save ---
