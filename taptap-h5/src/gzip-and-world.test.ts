@@ -7,8 +7,14 @@ import { defineJsonRoomProtocol } from "./multiplayer-protocol.ts";
 import {
   appendDeflateHistory,
   COMPRESSED_FLAG,
+  decodeMultiplayerFrame,
+  DEFLATE_STREAM_HEADER_BYTES,
   DEFLATE_STREAM_WINDOW_BYTES,
+  DELTA_STATE_FLAG,
+  encodeDeflateStreamFrame,
   encodeMultiplayerFrame,
+  KEYTABLE_STATE_FLAG,
+  MULTIPLAYER_WIRE_SHORT_VERSION,
   MultiplayerMessageType,
   NO_TARGET_SEAT,
   RAW_BINARY_FLAG,
@@ -369,15 +375,9 @@ test("MultiplayerRoom decodes deflateStream wrapping batch frames and resets dic
         ...(srvHist.byteLength > 0 ? { dictionary: srvHist } : {}),
       });
       srvHist = Buffer.from(appendDeflateHistory(srvHist, batchFrame));
-      const outer = encodeMultiplayerFrame({
-        type: MultiplayerMessageType.deflateStream,
-        flags: 0,
-        targetSeat: NO_TARGET_SEAT,
-        hostEpoch: 1,
-        sequence: seq,
-        stateRevision: seq,
-        payload: new Uint8Array(comp),
-      });
+      const outer = encodeDeflateStreamFrame(seq, new Uint8Array(comp));
+      assert.equal(outer.byteLength, DEFLATE_STREAM_HEADER_BYTES + comp.byteLength);
+      assert.equal(outer[2], MULTIPLAYER_WIRE_SHORT_VERSION);
       sockets[sockIdx].emit("message", {
         data: outer.buffer.slice(outer.byteOffset, outer.byteOffset + outer.byteLength),
       });
@@ -420,15 +420,7 @@ test("MultiplayerRoom decodes deflateStream wrapping batch frames and resets dic
     assert.equal(states[states.length - 1].shared?.tick, 2);
     assert.equal(states[states.length - 1].seat?.hp, 98);
 
-    const badOuter = encodeMultiplayerFrame({
-      type: MultiplayerMessageType.deflateStream,
-      flags: 0,
-      targetSeat: NO_TARGET_SEAT,
-      hostEpoch: 1,
-      sequence: 99,
-      stateRevision: 99,
-      payload: new Uint8Array([1, 2, 3]),
-    });
+    const badOuter = encodeDeflateStreamFrame(99, new Uint8Array([1, 2, 3]));
     sockets[0].emit("message", {
       data: badOuter.buffer.slice(badOuter.byteOffset, badOuter.byteOffset + badOuter.byteLength),
     });
@@ -452,6 +444,150 @@ test("MultiplayerRoom decodes deflateStream wrapping batch frames and resets dic
     await new Promise((r) => setTimeout(r, 15));
     assert.equal(states[states.length - 1].shared?.tick, 10);
     assert.equal(states[states.length - 1].shared?.recovered, true);
+  } finally {
+    room.disconnect({ reconnect: false });
+  }
+});
+
+test("encodeDeflateStreamFrame 6-byte header round-trips u16le wraparound cleanly", () => {
+  for (const seq of [1, 255, 65535, 65536, 65537]) {
+    const encoded = encodeDeflateStreamFrame(seq, new Uint8Array([0xde, 0xad, 0xbe]));
+    assert.equal(encoded.byteLength, DEFLATE_STREAM_HEADER_BYTES + 3);
+    const decoded = decodeMultiplayerFrame(encoded);
+    assert.equal(decoded.type, MultiplayerMessageType.deflateStream);
+    assert.equal(decoded.sequence, seq & 0xffff);
+    assert.deepEqual([...decoded.payload], [0xde, 0xad, 0xbe]);
+  }
+});
+
+test("MultiplayerRoom decodes sdelta1 kt1/delta1 seatState and auto-resyncs on revision mismatch", async () => {
+  type Listener = (event: { data?: unknown }) => void;
+  const sent: string[] = [];
+  const listeners = new Map<string, Set<Listener>>();
+  const emit = (type: string, ev: { data?: unknown } = {}) => {
+    for (const fn of listeners.get(type) ?? []) fn(ev);
+  };
+
+  const room = await connectRoom("ws://relay.test/room", "ticket-sd1", defineJsonRoomProtocol({ id: "sd1-test", version: 1 }), {
+    connectRetries: 0,
+    reconnect: false,
+    socketFactory: () => {
+      const fakeWs = {
+        readyState: 1,
+        binaryType: "arraybuffer",
+        addEventListener(type: string, fn: Listener) {
+          if (!listeners.has(type)) listeners.set(type, new Set());
+          listeners.get(type)!.add(fn);
+        },
+        send(data: string | Uint8Array) {
+          if (typeof data === "string") {
+            sent.push(data);
+            const parsed = JSON.parse(data);
+            if (parsed.type === "join") {
+              setTimeout(() => {
+                emit("message", {
+                  data: JSON.stringify({
+                    type: "welcome",
+                    roomId: "r-sd1",
+                    seat: 0,
+                    hostSeat: 0xfe,
+                    hostEpoch: 1,
+                    phase: "active",
+                    sessionToken: "sess-sd1",
+                    features: ["kt1", "delta1", "sdelta1"],
+                    roster: [{ seat: 0, connected: true, canHost: false }],
+                  }),
+                });
+              }, 0);
+            }
+          }
+        },
+        close() {
+          fakeWs.readyState = 3;
+        },
+      };
+      setTimeout(() => emit("open"), 0);
+      return fakeWs as unknown as WebSocket;
+    },
+  });
+
+  try {
+    const joinMsg = JSON.parse(sent[0]);
+    assert.ok(joinMsg.features.includes("sdelta1"));
+
+    const seatSnapshots: Array<Record<string, unknown> | undefined> = [];
+    room.onState((s) => seatSnapshots.push(s.seatState));
+
+    // Seed key table: 0="hp", 1="ammo", 2="perks"
+    emit("message", {
+      data: JSON.stringify({ type: "key_table", reset: true, keys: ["hp", "ammo", "perks"] }),
+    });
+
+    // Full kt1 seatState: fixmap(3): key0(hp)->100 (0x64), key1(ammo)->30 (0x1e), key2(perks)->fixarray(2)[1, 2]
+    const fullSeatPayload = new Uint8Array([0x83, 0x00, 0x64, 0x01, 0x1e, 0x02, 0x92, 0x01, 0x02]);
+    const fullFrame = encodeMultiplayerFrame({
+      type: MultiplayerMessageType.seatState,
+      flags: KEYTABLE_STATE_FLAG,
+      targetSeat: 0,
+      hostEpoch: 1,
+      sequence: 1,
+      stateRevision: 1,
+      payload: fullSeatPayload,
+    });
+    emit("message", { data: fullFrame.buffer.slice(fullFrame.byteOffset, fullFrame.byteOffset + fullFrame.byteLength) });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(seatSnapshots.length, 1);
+    assert.deepEqual(seatSnapshots[0], { hp: 100, ammo: 30, perks: [1, 2] });
+
+    // Delta kt1 seatState (baseRev=1 -> rev=2): fixmap(1): key1(ammo)->29 (0x1d)
+    const deltaSeatPayload = new Uint8Array([0x81, 0x01, 0x1d]);
+    const deltaFrame = encodeMultiplayerFrame({
+      type: MultiplayerMessageType.seatState,
+      flags: KEYTABLE_STATE_FLAG | DELTA_STATE_FLAG,
+      targetSeat: 0,
+      hostEpoch: 1,
+      sequence: 1,
+      stateRevision: 2,
+      payload: deltaSeatPayload,
+    });
+    emit("message", { data: deltaFrame.buffer.slice(deltaFrame.byteOffset, deltaFrame.byteOffset + deltaFrame.byteLength) });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(seatSnapshots.length, 2);
+    assert.deepEqual(seatSnapshots[1], { hp: 100, ammo: 29, perks: [1, 2] });
+
+    // Stale/gapped delta (baseRev=99 !== 2) must be ignored and trigger { type: "resync" }
+    sent.length = 0;
+    const staleDelta = encodeMultiplayerFrame({
+      type: MultiplayerMessageType.seatState,
+      flags: KEYTABLE_STATE_FLAG | DELTA_STATE_FLAG,
+      targetSeat: 0,
+      hostEpoch: 1,
+      sequence: 99,
+      stateRevision: 100,
+      payload: deltaSeatPayload,
+    });
+    emit("message", { data: staleDelta.buffer.slice(staleDelta.byteOffset, staleDelta.byteOffset + staleDelta.byteLength) });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(seatSnapshots.length, 2, "stale seatState delta must not corrupt seatState");
+    assert.ok(
+      sent.some((v) => JSON.parse(v).type === "resync"),
+      "client must send resync on seatState delta baseRevision mismatch",
+    );
+
+    // Resync reply with full kt1 seatState (rev=10) recovers cleanly
+    const resyncFull = encodeMultiplayerFrame({
+      type: MultiplayerMessageType.seatState,
+      flags: KEYTABLE_STATE_FLAG,
+      targetSeat: 0,
+      hostEpoch: 1,
+      sequence: 10,
+      stateRevision: 10,
+      payload: new Uint8Array([0x83, 0x00, 0x50, 0x01, 0x0f, 0x02, 0x92, 0x01, 0x02]),
+    });
+    emit("message", { data: resyncFull.buffer.slice(resyncFull.byteOffset, resyncFull.byteOffset + resyncFull.byteLength) });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(seatSnapshots.length, 3);
+    assert.deepEqual(seatSnapshots[2], { hp: 80, ammo: 15, perks: [1, 2] });
   } finally {
     room.disconnect({ reconnect: false });
   }

@@ -1,4 +1,6 @@
+export const MULTIPLAYER_WIRE_SHORT_VERSION = 2;
 export const MULTIPLAYER_FRAME_HEADER_BYTES = 20;
+export const DEFLATE_STREAM_HEADER_BYTES = 6;
 export const NO_TARGET_SEAT = 0xff;
 export const SERVER_HOST_SEAT = 0xfe;
 
@@ -70,8 +72,38 @@ export function encodeMultiplayerFrame(frame: MultiplayerFrame): Uint8Array<Arra
   return result;
 }
 
+export function encodeDeflateStreamFrame(sequence: number, payload: Uint8Array): Uint8Array<ArrayBuffer> {
+  const result = new Uint8Array(DEFLATE_STREAM_HEADER_BYTES + payload.byteLength);
+  const view = new DataView(result.buffer);
+  result[0] = 0x47;
+  result[1] = 0x41;
+  result[2] = MULTIPLAYER_WIRE_SHORT_VERSION;
+  result[3] = MultiplayerMessageType.deflateStream;
+  view.setUint16(4, sequence & 0xffff, true);
+  result.set(payload, DEFLATE_STREAM_HEADER_BYTES);
+  return result;
+}
+
 export function decodeMultiplayerFrame(value: ArrayBuffer | Uint8Array): MultiplayerFrame {
   const bytes = value instanceof Uint8Array ? value : new Uint8Array(value);
+  if (
+    bytes.byteLength >= DEFLATE_STREAM_HEADER_BYTES
+    && bytes[0] === 0x47
+    && bytes[1] === 0x41
+    && bytes[2] === MULTIPLAYER_WIRE_SHORT_VERSION
+    && bytes[3] === MultiplayerMessageType.deflateStream
+  ) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    return {
+      type: MultiplayerMessageType.deflateStream,
+      flags: 0,
+      targetSeat: NO_TARGET_SEAT,
+      hostEpoch: 0,
+      sequence: view.getUint16(4, true),
+      stateRevision: 0,
+      payload: bytes.subarray(DEFLATE_STREAM_HEADER_BYTES),
+    };
+  }
   if (bytes.byteLength < MULTIPLAYER_FRAME_HEADER_BYTES || bytes[0] !== 0x47 || bytes[1] !== 0x41 || bytes[2] !== 1) {
     throw new Error("invalid multiplayer frame");
   }

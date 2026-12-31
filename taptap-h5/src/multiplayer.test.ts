@@ -910,7 +910,7 @@ test("L3 room negotiates kt1/delta1 features, decodes key-table full/delta share
 
   const joinMsg = JSON.parse(socket.sent[0] as string) as { type: string; features?: string[] };
   assert.equal(joinMsg.type, "join");
-  assert.deepEqual(joinMsg.features, ["kt1", "delta1", "presence1", "binary1", "gzip1", "world1", "batch1", "deflate1"]);
+  assert.deepEqual(joinMsg.features, ["kt1", "delta1", "sdelta1", "presence1", "binary1", "gzip1", "world1", "batch1", "deflate1"]);
 
   const states: Array<{ sharedState?: Record<string, unknown>; stateRevision: number }> = [];
   room.onState((st) => states.push(st));
