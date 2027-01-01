@@ -468,6 +468,29 @@ challenge. The policy applies to new access tokens across all platforms.
 - Verified players appear under game-specific aliases in lobby and room
   rosters. Use your seat or member ID to identify yourself.
 
+For recorded or ranked matches, configure an authoritative room and bind its
+queue in the dashboard first. Use a test key with a test queue and a live key
+with a production queue. Pass `useCloudToken: true` when joining the queue or
+creating or joining the party. The room submits the outcome for every seat.
+Players can only read results.
+
+```ts
+const season = { ladderId: "duo", seasonId: "s1" };
+const match = await client.ranked.getMatch(matched.roomId);
+if (match.status === "settled") {
+  console.log(match.result, match.delta, match.tierAfter?.name);
+}
+const { items, nextCursor } = await client.ranked.listMyMatches({ mode: "ranked", ...season });
+const profile = await client.ranked.getMyRank(season);
+const board = await client.ranked.getLeaderboard(season);
+```
+
+Read again later if the result is `pending`. Use `cursor: nextCursor` for the next
+page when the cursor is non-null. Use `mode: "history"` without a ladder or season
+for unranked recorded matches. Reads use managed cloud login by default. For
+caller-managed sessions, pass `{ cloudToken }` as the second argument to
+`getMatch` or include it in the options of the other three methods.
+
 Define a static binary protocol once. Its field order and bounds produce the
 `protocolHash` used by matchmaking, so incompatible builds never share a room.
 

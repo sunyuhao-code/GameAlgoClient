@@ -420,3 +420,63 @@ test("TapTap H5 cloud saves fall back gracefully to anonymous userId when server
     else (globalThis as { tap?: unknown }).tap = prevTap;
   }
 });
+
+test("ranked API keeps credentials out of URLs, refuses anonymous access and refreshes only for the same owner", async () => {
+  let owner = "A",
+    token = "",
+    refreshed = "A";
+  const calls: string[] = [];
+  class RankedTestClient extends GamePropelTapTapH5Client {
+    protected override async resolveCloudAuthContext() {
+      return { headers: { "X-GameAlgo-Cloud-Token": token }, cacheIdentity: owner };
+    }
+    protected override invalidateCloudAuthContext() {
+      owner = refreshed;
+      token = "new-session";
+    }
+  }
+  const client = new RankedTestClient({
+    gameKey: "ga_live_test",
+    baseUrl: "https://game.test",
+    cloudBaseUrl: "https://cloud.test",
+    experimentIntegrationVersion: 1,
+    autoLifecycle: false,
+    autoSessionLifecycle: false,
+    autoSessionHeartbeat: false,
+    autoUrlAttribution: false,
+    fetchImpl: async (url, init) => {
+      calls.push(String(url));
+      assert.equal(init?.method, "GET");
+      const sent = (init?.headers as Record<string, string>)["X-GameAlgo-Cloud-Token"];
+      assert.ok(sent && !String(url).includes(sent));
+      if (sent === "expired") return makeResp(401, { error: "cloud_token_invalid" });
+      return makeResp(200, { rating: 1010, items: [], status: "settled" });
+    },
+  });
+  try {
+    const season = { ladderId: "duo", seasonId: "s1" };
+    await assert.rejects(client.ranked.getMyRank(season), { code: "multiplayer_cloud_token_required" });
+    assert.equal(calls.length, 0);
+    await client.ranked.getMatch("room-id", { cloudToken: "explicit" });
+    await client.ranked.listMyMatches({ mode: "ranked", cursor: "0:end", cloudToken: "explicit" });
+    await client.ranked.getLeaderboard({ ...season, cloudToken: "explicit" });
+    token = "expired";
+    assert.equal((await client.ranked.getMyRank(season)).rating, 1010);
+    assert.deepEqual(
+      calls.map((url) => url.replace("https://cloud.test/v1/cloud/ranked/", "")),
+      [
+        "match?matchId=room-id",
+        "matches?mode=ranked&cursor=0%3Aend",
+        "board?ladderId=duo&seasonId=s1",
+        "rank?ladderId=duo&seasonId=s1",
+        "rank?ladderId=duo&seasonId=s1",
+      ],
+    );
+    token = "expired";
+    refreshed = "B";
+    await assert.rejects(client.ranked.getMyRank(season), { code: "cloud_token_invalid" });
+    assert.equal(calls.length, 6);
+  } finally {
+    await client.close();
+  }
+});

@@ -1,5 +1,7 @@
 import { GameAlgoApiError } from "../../rest-api/src/core-client.ts";
 import { SocialEnabledRestClient } from "../../rest-api/src/social-client.ts";
+import { GameAlgoRankedClient, type RankedRequestOptions } from "./ranked.ts";
+export * from "./ranked.ts";
 import type {
   ConfigResponse,
   CurrencySource,
@@ -129,6 +131,7 @@ export class GameAlgoWebClient extends SocialEnabledRestClient {
   private cloudAuthUnconfiguredMiniappId?: string;
   private cloudAuthInFlight?: Promise<{ headers: Record<string, string>; cacheIdentity?: string }>;
   readonly matchmaking: GameAlgoMatchmakingClient;
+  readonly ranked: GameAlgoRankedClient;
 
   constructor(options: GameAlgoWebClientOptions) {
     const tapFsNamespace = sha256HexSync(`${options.baseUrl}\0${options.gameKey}`).slice(0, 16);
@@ -183,6 +186,7 @@ export class GameAlgoWebClient extends SocialEnabledRestClient {
     this.cloudAuthStorageKey = `gamealgo:v1:cloud-auth:taptap:${tapFsNamespace}`;
     this.cloudAuthClockNow = options.now ?? (() => Date.now());
     this.deviceOverrides = withoutRuntimeIdentity(options.device);
+    this.ranked = new GameAlgoRankedClient((path, request) => this.readRanked(path, request));
     this.matchmaking = new GameAlgoMatchmakingClient({
       apiBaseUrl: options.baseUrl,
       gameKey: options.gameKey,
@@ -375,6 +379,29 @@ export class GameAlgoWebClient extends SocialEnabledRestClient {
   }
 
   protected override useAttributionAckCache(): boolean { return !this.telemetryRouter.enabled("tapdb"); }
+
+  private async readRanked<T>(path: string, options: RankedRequestOptions): Promise<T> {
+    const read = async (token: string | undefined): Promise<T> => {
+      if (!token?.trim()) throw new GameAlgoApiError(401, "Verified cloud session required", "multiplayer_cloud_token_required");
+      const response = await this.requestCloudResponse(
+        this.cloudUrl("/v1/cloud/ranked/" + path),
+        { method: "GET", headers: { "X-GameAlgo-Cloud-Token": token.trim() } },
+        options,
+      );
+      return response.json() as Promise<T>;
+    };
+    if (options.cloudToken !== undefined) return read(options.cloudToken);
+    const session = await this.resolveCloudAuthContext();
+    try {
+      return await read(session.headers["X-GameAlgo-Cloud-Token"]);
+    } catch (error) {
+      if (!(error instanceof GameAlgoApiError) || error.status !== 401 || error.code !== "cloud_token_invalid") throw error;
+      this.invalidateCloudAuthContext();
+      const next = await this.resolveCloudAuthContext();
+      if (!session.cacheIdentity || session.cacheIdentity !== next.cacheIdentity) throw error;
+      return read(next.headers["X-GameAlgo-Cloud-Token"]);
+    }
+  }
 
   protected override invalidateCloudAuthContext(): void {
     this.cloudAuthCache = undefined;
