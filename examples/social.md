@@ -1,5 +1,7 @@
 # Cloud Social for TapTap H5 and Maker
 
+Use `@gamepropel/sdk-taptap-h5` or `@gamealgo/web` 3.4.0 or later, or Maker `GameAlgo.lua` 2.11.0-lua or later. Check the version installed in the Maker project because the bundled library may lag behind this repository.
+
 Enable the feature for the current game and environment in **云服务 → 好友与聊天**. The game owns its UI. Render player names and text as plain text and provide a block and report action. Before production launch, integrate and verify automatic moderation of nicknames and chat text. The service does not yet provide automatic moderation.
 
 Nicknames must fit within 32 UTF-16 code units both before and after NFKC normalization. Invisible formatting, bidi controls and zero-width characters cause a 400 response. This also excludes some composite emoji. Show the friend code alongside the nickname to distinguish players with similar names.

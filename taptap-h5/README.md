@@ -4,6 +4,8 @@ GameGrowth (formerly GamePropel / GameAlgo) SDK for **TapTap H5 minigames**, pub
 Other minigame hosts, including WeChat, require their own host SDK; browser
 fallbacks are retained for local previews and compatible WebViews.
 
+Version 3.4.0 adds [Cloud Social](https://github.com/sunyuhao-code/GameAlgoClient/blob/main/examples/social.md) for friends, private messages, world chat and room chat. Enable the feature for your game and environment, then call `await client.openSocial()` with a verified TapTap session or supply a server-issued `cloudToken`. Reuse one handle per player. Stop watching world chat when its panel closes, call `leaveRoom(roomId)` on room exit, and close the handle on sign-out.
+
 Version 2.2.0 requires `experimentIntegrationVersion` to be an explicit positive integer (`>= 1`) at initialization (and when overridden in `fetchConfig`).
 
 Version 2.1.12 adds optional `isOldUser` at initialization and persists its first explicit value for the `new_user` standard milestone funnel.

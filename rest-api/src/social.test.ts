@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { GameAlgoRestClient } from "./core-client.ts";
+import { GameAlgoRestClient } from "./client.ts";
 import type { GameAlgoHttpRequest } from "./types.ts";
 
 function fixture() {
@@ -96,4 +96,8 @@ test("Cloud Social only acknowledges durable inbox writes, deduplicates, scopes 
   assert.equal((await again.history("direct")).length, 2);
   a.close();
   await assert.rejects(a.sync("direct"));
+  client.tracker.close();
+  await assert.rejects(again.friends(), /Social session closed/);
+  await assert.rejects(b.friends(), /Social session closed/);
+  await assert.rejects(client.openSocial({ cloudToken: "B" }), /client is closed/);
 });

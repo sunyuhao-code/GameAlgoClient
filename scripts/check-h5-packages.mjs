@@ -63,6 +63,10 @@ const options = {
   fetchImpl: async (input, init) => {
     const body = JSON.parse(String(init?.body));
     requests.push({ url: String(input), body });
+    if (String(input).endsWith("/v1/cloud/social/profile")) {
+      assert.equal(init.headers["X-GameAlgo-Cloud-Token"], "player-token");
+      return Response.json({ code: "player", gameId: "package-test", env: "test", contacts: [] });
+    }
     if (offline && String(input).endsWith("/v1/events/batch")) return new Response("offline", { status: 503 });
     return Response.json(String(input).endsWith("/v1/config")
       ? { contextId: "ctx-package-test", gameId: "package-test", environment: "live", configVersion: "1", ttlSeconds: 60, experiments: [], configFiles: [] }
@@ -77,7 +81,10 @@ try {
   const identity = await first.userIdentity();
   assert.equal(first.tracker.trackLevelStart({ levelId: "pending-before-package-migration" }), true);
   await first.flush().catch(() => undefined);
+  const social = await first.openSocial({ cloudToken: "player-token" });
+  assert.equal(social.profile.code, "player");
   first.close();
+  await assert.rejects(social.friends(), /Social session closed/);
   offline = false;
   requests.length = 0;
   second = current.GamePropelTapTapH5Client.init(options);
@@ -108,6 +115,10 @@ current.trackAdOffer("gap_0123456789abcdef0123456789abcdef");
 current.trackRewardAdClose("gap_0123456789abcdef0123456789abcdef", { isEnded: true, trackId: "type-check-only" });
 current.trackAdFail("gap_0123456789abcdef0123456789abcdef", { errCode: 1004, errMsg: "no ad" });
 legacy.getForegroundTimeMs();
+const social: import("@gamepropel/sdk-taptap-h5").SocialClient = await legacy.openSocial({ cloudToken: "player" });
+const stop = social.watch("world", undefined, page => { page.messages.map(message => message.text); });
+stop();
+social.close();
 `);
   await run(process.execPath, [join(root, "node_modules/typescript/bin/tsc"), "--noEmit", "--strict", "--skipLibCheck", "--target", "ES2022", "--module", "NodeNext", join(directory, "types.mts")], { cwd: directory });
   const canonical = JSON.parse(await readFile(join(directory, "node_modules/@gamepropel/sdk-taptap-h5/package.json"), "utf8"));

@@ -44,7 +44,7 @@ local MakerAutoStorage = requireSdkModule("MakerAutoStorage")
 local GameAlgo = {}
 local unpackArgs = table.unpack or unpack
 
-local SDK_VERSION = "2.10.0-lua"
+local SDK_VERSION = "2.11.0-lua"
 local CONST = {
     DEFAULT_BASE_URL = "https://game-algo-sdk.dictapis.cn",
     DEFAULT_FLUSH_INTERVAL_MS = 5000,
@@ -5820,8 +5820,6 @@ function adFunnel_.cloud.dispatchHttp(method, path, bodyTable, extraHeaders, opt
     return true
 end
 
--- Live Ops uses the game API origin. Never substitute the local userId or
--- accountUserId for a verified cloud session, or retry a reward write.
 --- Open a verified, game-scoped social handle. Close it when the account changes.
 function GameAlgo.OpenSocial(options, callback)
     options = type(options) == "table" and options or {}
@@ -6073,6 +6071,8 @@ function GameAlgo.OpenSocial(options, callback)
     end)
 end
 
+-- Live Ops uses the game API origin. Never substitute the local userId or
+-- accountUserId for a verified cloud session, or retry a reward write.
 adFunnel_.liveOps = {}
 
 function adFunnel_.liveOps.request(path, body, options, callback)
