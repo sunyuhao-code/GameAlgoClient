@@ -5822,6 +5822,184 @@ end
 
 -- Live Ops uses the game API origin. Never substitute the local userId or
 -- accountUserId for a verified cloud session, or retry a reward write.
+--- Open a verified, game-scoped social handle. Close it when the account changes.
+function GameAlgo.OpenSocial(options, callback)
+    options = type(options) == "table" and options or {}
+    local token = adFunnel_.trimText(options.cloudToken)
+    if token == "" or not state_.transport or not state_.gameKey then
+        safeCallback(callback, "Initialize GameAlgo and supply a verified cloudToken", nil, nil)
+        return false
+    end
+    local generation = state_.lifecycleGeneration
+    local suffix = state_.isDebug and "?isDebug=1" or ""
+    local closed, selfCode = false, nil
+    local function post(action, body, done)
+        if closed or generation ~= state_.lifecycleGeneration then
+            safeCallback(done, "Social session closed", nil, nil)
+            return false
+        end
+        body.self = selfCode
+        return adFunnel_.cloud.dispatchHttp("POST", "/v1/cloud/social/" .. action .. suffix, body,
+            {["X-GameAlgo-Cloud-Token"] = token}, options, function(err, data, response)
+                if closed then safeCallback(done, "Social session closed", nil, nil)
+                else safeCallback(done, err, data, response) end
+            end)
+    end
+    return post("profile", { name = options.name, version = 1 }, function(err, profile, response)
+        if err or not profile or not profile.code then
+            safeCallback(callback, err or "Missing social profile", nil, response)
+            return
+        end
+        selfCode = profile.code
+        local key = "gamealgo:social:v1:" .. profile.gameId .. ":" .. profile.env .. ":" .. selfCode
+        local handle = { profile = profile }
+        local rooms, history, watching = {}, {}, {}
+        local function reload()
+            local saved = storageGet(key)
+            if type(saved) == "table" then history = saved end
+        end
+        local function peer(m)
+            if m.channel == "direct" and m.sender ~= selfCode then return m.sender end
+            return m.target
+        end
+        local function save(channel, target, messages, mark)
+            if closed or generation ~= state_.lifecycleGeneration then return false end
+            local room = channel == "room"
+            if not room then reload() end
+            local rows = room and (rooms[target] or {}) or history
+            local seen, counts, keep = {}, {}, {}
+            for _, m in ipairs(rows) do seen[m.id] = true end
+            for _, m in ipairs(messages) do
+                if not seen[m.id] then
+                    seen[m.id] = true
+                    local copy = {}
+                    for k,v in pairs(m) do copy[k] = v end
+                    copy.unread = m.sender ~= selfCode
+                    rows[#rows+1] = copy
+                end
+            end
+            -- Maker checkpoints the SDK snapshot as a unit. Bound the history to 512 KiB.
+            local bytes = 2
+            for i = #rows, 1, -1 do
+                local m = rows[i]
+                if mark and m.channel == channel and peer(m) == target then m.unread = false end
+                local group = m.channel == "direct" and peer(m) or m.channel
+                local count = counts[group] or 0
+                if count < (m.channel == "direct" and 500 or 200) then
+                    bytes = bytes + #cjson.encode(m) + 1
+                    if bytes > 512 * 1024 then break end
+                    keep[#keep+1] = m
+                    counts[group] = count + 1
+                end
+            end
+            local nextRows, kept = {}, {}
+            for i = #keep, 1, -1 do
+                nextRows[#nextRows+1] = keep[i]
+                kept[keep[i].id] = true
+            end
+            if room then rooms[target] = nextRows; return false end
+            history = nextRows
+            if not state_.persistentStorageAvailable or not storageSet(key, history) then return false end
+            for _, m in ipairs(messages) do if not kept[m.id] then return false end end
+            return true
+        end
+        function handle:Friends(done)
+            return post("friends", {}, function(e, result, res)
+                if not e then self.profile = result end
+                safeCallback(done, e, result, res)
+            end)
+        end
+        function handle:Friend(action, target, done)
+            return post("friend", {action=action,target=target}, done)
+        end
+        function handle:Send(input, done)
+            return post("send", {channel=input.channel,target=input.target,kind=input.kind,
+                text=input.text,nonce=input.nonce or randomId("social")}, function(e, result, res)
+                if not e and result.message then
+                    local m = result.message
+                    result.persisted = save(m.channel, m.target, {m})
+                end
+                safeCallback(done, e, result, res)
+            end)
+        end
+        function handle:Invite(target, roomCode, done)
+            return self:Send({channel="direct",target=target,kind="invite",text=roomCode},done)
+        end
+        function handle:Sync(input, done)
+            return post("sync", {channel=input.channel,target=input.target,cursor=input.cursor}, function(e, page, res)
+                if e then safeCallback(done, e, nil, res); return end
+                local messages = page.messages or {}
+                page.persisted = (#messages > 0) and save(input.channel, page.target, messages) or false
+                if input.channel == "direct" and page.persisted then
+                    local ids = {}
+                    for _, m in ipairs(messages) do ids[#ids+1] = m.id end
+                    post("ack", {ids=ids}, function(ackErr)
+                        page.acknowledged = not ackErr
+                        safeCallback(done, ackErr, page, res)
+                    end)
+                else safeCallback(done, nil, page, res) end
+            end)
+        end
+        function handle:Report(message, reason, done)
+            return post("report", {message=message,reason=reason}, done)
+        end
+        function handle:History(channel, target)
+            if closed or generation ~= state_.lifecycleGeneration then return {} end
+            if channel ~= "room" then reload() end
+            local result = {}
+            for _, m in ipairs(channel == "room" and (rooms[target] or {}) or history) do
+                if m.channel == channel and (not target or peer(m) == target) then
+                    local copy = {}
+                    for k,v in pairs(m) do copy[k] = v end
+                    result[#result+1] = copy
+                end
+            end
+            return result
+        end
+        function handle:MarkRead(channel, target) return save(channel,target,{},true) end
+        function handle:LeaveRoom(roomId) rooms[roomId] = nil end
+        --- Schedule one request at a time on Maker's existing update driver.
+        function handle:Watch(input, done)
+            local scheduler = state_.scheduler
+            if closed or not scheduler or not scheduler.Schedule then
+                safeCallback(done, "Social watch needs an active SDK scheduler", nil, nil)
+                return nil
+            end
+            local query = {channel=input.channel, target=input.target, cursor=input.cursor}
+            local interval = math.max(2000, tonumber(input.intervalMs) or 4000)
+            local task, stopped
+            local function stop()
+                stopped = true
+                if task and scheduler.Cancel then scheduler:Cancel(task) end
+                if query.channel == "room" and query.target then self:LeaveRoom(query.target) end
+                watching[stop] = nil
+            end
+            local function poll()
+                if stopped or closed or generation ~= state_.lifecycleGeneration then return end
+                self:Sync(query, function(e, page, res)
+                    if stopped or closed or generation ~= state_.lifecycleGeneration then return end
+                    if page then
+                        query.cursor = page.cursor
+                        if query.channel == "world" then query.target = page.target end
+                    end
+                    safeCallback(done, e, page, res)
+                    if stopped or closed then return end
+                    if e and res and (res.status == 401 or res.status == 403) then stop(); return end
+                    task = scheduler:Schedule(e and math.max(15000,interval) or interval, poll)
+                end)
+            end
+            watching[stop] = true
+            poll()
+            return stop
+        end
+        function handle:Close()
+            for stop in pairs(watching) do stop() end
+            closed, history, rooms, token = true, {}, {}, nil
+        end
+        safeCallback(callback, nil, handle, response)
+    end)
+end
+
 adFunnel_.liveOps = {}
 
 function adFunnel_.liveOps.request(path, body, options, callback)

@@ -70,6 +70,7 @@ import type {
 } from "./types.ts";
 import { createManagedCloudSave } from "./managed-cloud-save.ts";
 import { sha256HexSync } from "./sha256.ts";
+import { SocialClient, type SocialOptions, type SocialProfile } from "./social.ts";
 import { encodeUtf8 } from "./utf8.ts";
 import { parseHttpBaseUrl, resolveHttpUrl, type HttpBaseUrl } from "./http-url.ts";
 import type { GameAlgoDDAOptions } from "./types.ts";
@@ -288,6 +289,7 @@ export class GameAlgoRestClient {
         this.persistRotatedSessionSeq(userId, nextSeq);
       },
       onClose: () => {
+        for (const social of Array.from(this.socialClients)) social.close();
         this.leaderboardBestCache.clear();
         this.cloudEtagCache.clear();
         this.cloudSaveMetaCache.clear();
@@ -1409,17 +1411,32 @@ export class GameAlgoRestClient {
     );
   }
 
+  private readonly socialClients = new Set<SocialClient>();
+
+  async openSocial(options: SocialOptions = {}): Promise<SocialClient> {
+    const { name, ...auth } = options;
+    const call = <T>(action: string, body: Record<string,unknown>) =>
+      this.requestVerifiedResponse<T>(action, body, "required", auth, true);
+    const profile = await call<SocialProfile>("profile",{name});
+    this.ensureClientOpen();
+    const client: SocialClient = new SocialClient(profile, call, this.cloudUrl("/v1/cloud/social/stream"),
+      this.storage, () => this.socialClients.delete(client));
+    this.socialClients.add(client);
+    return client;
+  }
+
   // ---------- Live Ops ----------
 
-  private async requestLiveOps<T>(
+  private async requestVerifiedResponse<T>(
     path: string,
     body: Record<string, unknown> | undefined,
     auth: "public" | "optional" | "required",
     options: LiveOps.LiveOpsRequestOptions = {},
+    social = false,
   ): Promise<T> {
     this.ensureClientOpen();
-    if (options.signal?.aborted) throw new GameAlgoApiError(0, "Live Ops request aborted", "request_aborted");
-    const url = this.url("/v1/liveops/" + path);
+    if (options.signal?.aborted) throw new GameAlgoApiError(0, social ? "Social request aborted" : "Live Ops request aborted", "request_aborted");
+    const url = social ? this.cloudUrl("/v1/cloud/social/" + path + (this.isDebug ? "?isDebug=1" : "")) : this.url("/v1/liveops/" + path);
     const token = auth === "public" ? undefined : clean(options.cloudToken);
     // A caller supplying an empty credential must not silently switch to the host account.
     const managed = auth !== "public" && options.cloudToken === undefined;
@@ -1428,7 +1445,7 @@ export class GameAlgoRestClient {
     const header = "X-GameAlgo-Cloud-Token";
     const firstToken = token ?? session?.headers[header];
     if ((auth === "required" || (auth === "optional" && !managed)) && !firstToken) {
-      throw new GameAlgoApiError(401, "Live Ops requires a verified cloud session", "unauthorized");
+      throw new GameAlgoApiError(401, social ? "Social requires a verified cloud session" : "Live Ops requires a verified cloud session", "unauthorized");
     }
     const send = (credential?: string) => this.requestCloudResponse(url, {
       method: payload === undefined ? "GET" : "POST",
@@ -1461,35 +1478,35 @@ export class GameAlgoRestClient {
       ["platform", options.platform ?? this.platform],
       ["clientBuild", options.clientBuild ?? this.appVersion],
     ]);
-    return this.requestLiveOps(query ? "state?" + query : "state", undefined, options.publicOnly ? "public" : "optional", options);
+    return this.requestVerifiedResponse(query ? "state?" + query : "state", undefined, options.publicOnly ? "public" : "optional", options);
   }
 
   syncLiveOpsPlayer(input: LiveOps.LiveOpsPlayerInput = {}, options?: LiveOps.LiveOpsRequestOptions): Promise<LiveOps.LiveOpsSyncResult> {
-    return this.requestLiveOps("players/sync", {
+    return this.requestVerifiedResponse("players/sync", {
       nickname: input.nickname, metadata: input.metadata,
       platform: input.platform ?? this.platform, clientBuild: input.clientBuild ?? this.appVersion,
     }, "required", options);
   }
 
   listLiveOpsMail(options?: LiveOps.LiveOpsRequestOptions): Promise<LiveOps.LiveOpsInbox> {
-    return this.requestLiveOps("mail", undefined, "required", options);
+    return this.requestVerifiedResponse("mail", undefined, "required", options);
   }
 
   async claimLiveOpsMail(mailId: string, options?: LiveOps.LiveOpsRequestOptions): Promise<LiveOps.LiveOpsClaimResult> {
     const id = clean(mailId);
     if (!id || id === "." || id === "..") throw new Error("Invalid mailId");
-    return this.requestLiveOps("mail/" + encodeURIComponent(id) + "/claim", {}, "required", options);
+    return this.requestVerifiedResponse("mail/" + encodeURIComponent(id) + "/claim", {}, "required", options);
   }
 
   async redeemLiveOpsCode(code: string, options?: LiveOps.LiveOpsRequestOptions): Promise<LiveOps.LiveOpsRedeemResult> {
     const value = clean(code);
     if (!value) throw new Error("code is required");
-    return this.requestLiveOps("redeem", { code: value }, "required", options);
+    return this.requestVerifiedResponse("redeem", { code: value }, "required", options);
   }
 
   submitLiveOpsFeedback(input: LiveOps.LiveOpsFeedbackInput, options?: LiveOps.LiveOpsRequestOptions): Promise<LiveOps.LiveOpsFeedbackResult> {
     const { kind, source, nickname, targetPlayerId, matchId, reason, content } = input;
-    return this.requestLiveOps("feedback", { kind, source, nickname, targetPlayerId, matchId, reason, content }, "required", options);
+    return this.requestVerifiedResponse("feedback", { kind, source, nickname, targetPlayerId, matchId, reason, content }, "required", options);
   }
 
   async recordLiveOpsLedger(input: LiveOps.LiveOpsLedgerInput, options?: LiveOps.LiveOpsRequestOptions): Promise<LiveOps.LiveOpsLedgerResult> {
@@ -1497,12 +1514,12 @@ export class GameAlgoRestClient {
     if (!Number.isFinite(delta) || (balanceAfter !== undefined && !Number.isFinite(balanceAfter))) {
       throw new Error("Live Ops ledger amounts must be finite");
     }
-    return this.requestLiveOps("ledger", { currencyKey, delta, balanceAfter, source }, "required", options);
+    return this.requestVerifiedResponse("ledger", { currencyKey, delta, balanceAfter, source }, "required", options);
   }
 
   reportLiveOpsCrash(input: LiveOps.LiveOpsCrashInput, options?: Omit<LiveOps.LiveOpsRequestOptions, "cloudToken">): Promise<LiveOps.LiveOpsCrashResult> {
     const { build, kind, lastPage, signature, message, stack } = input;
-    return this.requestLiveOps("crashes", { build, kind, lastPage, signature, message, stack }, "public", options);
+    return this.requestVerifiedResponse("crashes", { build, kind, lastPage, signature, message, stack }, "public", options);
   }
 
   // ---------- Cloud Backend V1 (L1 Storage, Shared KV, Short-Code Shares, L2 Actions) ----------

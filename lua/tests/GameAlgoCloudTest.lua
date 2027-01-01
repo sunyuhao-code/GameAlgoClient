@@ -2,9 +2,11 @@ package.path = "lua/?.lua;lua/tests/?.lua;" .. package.path
 
 local cjson = require("cjson")
 local files = {}
+local failSocialWrite = false
 FILE_READ = 1
 FILE_WRITE = 2
 function File(name, mode)
+    if mode == FILE_WRITE and failSocialWrite then error("disk full") end
     local buffer = files[name] or ""
     return {
         IsOpen = function() return mode == FILE_WRITE or files[name] ~= nil end,
@@ -76,6 +78,39 @@ local function assertEq(actual, expected, label)
     if actual ~= expected then
         error((label or "assertion failed") .. ": expected=" .. tostring(expected) .. " actual=" .. tostring(actual))
     end
+end
+
+do
+    local handle, page
+    nextResponse = {response={status=200,body='{"gameId":"demo","env":"prod","code":"ME"}'}}
+    assert(GameAlgo.OpenSocial({cloudToken="session",name="Alice"},function(_,result) handle=result end))
+    assertEq(lastRequest().url,"https://gamegrowth.dirichlet.cn/v1/cloud/social/profile")
+    assertEq(lastRequest().headers["X-GameAlgo-Cloud-Token"],"session")
+    assertEq(lastRequest().body.cloudToken,nil)
+    local inbox = {response={status=200,body='{"target":"ME","messages":[{"sender":"FRIEND","channel":"direct","target":"ME","id":"m1","text":"hi"}]}'}}
+    failSocialWrite = true
+    nextResponse = inbox
+    assert(handle:Sync({channel="direct"},function(_,result) page=result end))
+    assertEq(page.persisted,false)
+    assertEq(lastRequest().url,"https://gamegrowth.dirichlet.cn/v1/cloud/social/sync")
+    failSocialWrite = false
+    nextResponse = inbox
+    assert(handle:Sync({channel="direct"},function(_,result) page=result end))
+    assertEq(page.acknowledged,true)
+    assertEq(lastRequest().url,"https://gamegrowth.dirichlet.cn/v1/cloud/social/ack")
+    assertEq(lastRequest().body.ids[1],"m1")
+    assertEq(#handle:History("direct","FRIEND"),1)
+    handle:MarkRead("direct","FRIEND")
+    assertEq(handle:History("direct","FRIEND")[1].unread,false)
+    assert(handle:Invite("FRIEND","demo-room"))
+    assertEq(lastRequest().body.kind,"invite")
+    nextResponse = {response={status=200,body='{"target":"1","cursor":"123-0","messages":[]}' }}
+    local stop = handle:Watch({channel="world"},function(_,result) page=result end)
+    assertEq(page.cursor,"123-0")
+    assertEq(lastRequest().body.channel,"world")
+    stop()
+    handle:Close()
+    assert(not handle:Friends())
 end
 
 do

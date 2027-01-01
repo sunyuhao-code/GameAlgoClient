@@ -1196,3 +1196,4 @@ export const initGamePropelTapTapH5 = initGameAlgoWeb;
 export const GAMEPROPEL_TAPTAP_H5_SDK_VERSION = GAMEALGO_TAPTAP_H5_SDK_VERSION;
 
 export type * from "../../rest-api/src/liveops.ts";
+export type * from "../../rest-api/src/social.ts";
