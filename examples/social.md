@@ -1,6 +1,8 @@
 # Cloud Social for TapTap H5 and Maker
 
-Enable the feature for the current game and environment in **云服务 → 好友与聊天**. The game owns its UI. Render player names and text as plain text and provide a block and report action. The service does not run automated text moderation.
+Enable the feature for the current game and environment in **云服务 → 好友与聊天**. The game owns its UI. Render player names and text as plain text and provide a block and report action. Before production launch, integrate and verify automatic moderation of nicknames and chat text. The service does not yet provide automatic moderation.
+
+Nicknames must fit within 32 UTF-16 code units both before and after NFKC normalization. Invisible formatting, bidi controls and zero-width characters cause a 400 response. This also excludes some composite emoji. Show the friend code alongside the nickname to distinguish players with similar names.
 
 H5 can reuse the verified TapTap Cloud Token. For a game with its own login, have the trusted game server verify the player and exchange the verified ID at `POST /v1/cloud/social/session`. Send both `X-GameAlgo-Key` and `X-GameAlgo-Server-Key` with `{"playerId":"verified-account-id"}`. Only return the one-hour `socialToken` to that player. Pass it to the SDK as `cloudToken`. Keep server keys out of clients.
 
@@ -46,7 +48,9 @@ chat.close()
 
 One H5 handle shares a WebSocket across private messages, rooms, the selected world line and visible friends. Subscribe to at most eight feeds. The SDK renews each subscription in place after five minutes. A user can request up to 12 tickets per minute, including renewals. Changing the visible list or world line replaces the previous subscription.
 
-If a one-use ticket expires or has already been used, H5 requests one replacement for that subscription on the same socket. An expired login or revoked permission requires the game to handle the error. The server retries transient delivery failures up to three times from the same cursor. World and room pushes can reuse player and channel checks for five seconds. Each delivery still checks blocks and the current room membership or world line.
+If a one-use ticket expires or has already been used, H5 requests one replacement for that subscription on the same socket. An expired login or revoked permission requires the game to handle the error. The server retries transient delivery failures up to five times from the same cursor. The randomized delays total at most 23.25 seconds, excluding I/O. H5 waits up to 35 seconds for a page. A 503 frame includes `retryAfter` in seconds. Each affected feed pauses its pulls and ticket requests independently, including after a reconnect. One handle limits initial subscriptions, replacement tickets, renewals and reconnects to 12 ticket attempts per minute. The server enforces the player limit across devices.
+
+Both host and server rooms use the queue’s `roomBundleEnv` for chat. Set `test` explicitly for test queues. Omission selects `prod`. World and room pushes can reuse player and channel checks for five seconds. Each delivery still checks blocks and the current room membership or world line.
 
 The socket delivers messages directly and checks for missed pages every 60 seconds. Reconnection uses the last processed cursor. HTTP covers disconnections and hosts without WebSocket support. Install the server update before the client for v2 delivery. The SDK caches contacts per session and refreshes when `friendsVersion` changes. Call `friends()` to refresh display names explicitly. Online status is limited to mutual friends and checked every 30 seconds while subscribed. A presence lease expires after 90 seconds of inactivity.
 

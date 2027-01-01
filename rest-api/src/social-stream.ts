@@ -13,6 +13,8 @@ type Watch = {
   handlers: Set<Handler>;
   ready: boolean;
   retriedTicket?: boolean;
+  retryAt?: number;
+  pausePulls?: boolean;
   timer?: ReturnType<typeof setTimeout>;
   lease?: ReturnType<typeof setTimeout>;
   timeout?: ReturnType<typeof setTimeout>;
@@ -43,6 +45,7 @@ export class SocialStream {
   private opening?: ReturnType<typeof setTimeout>;
   private serial = 0;
   private failures = 0;
+  private readonly ticketTimes: number[] = [];
   private httpOnly = false;
   private feeds = new Map<string, Watch>();
 
@@ -133,14 +136,32 @@ export class SocialStream {
     for (const h of feed.handlers) h.error?.(e);
     if (terminal(e) || (feed.channel === "world" && (e as { status?: number })?.status === 409)) this.stop(feed);
   }
+  // Count attempts across renewals, one-use ticket replacements and reconnects.
+  // Reserve a second at the edge of the server's 12/minute window.
+  private ticketDelay(feed: Watch) {
+    const now = Date.now();
+    while (this.ticketTimes.length && this.ticketTimes[0] + 61000 <= now) this.ticketTimes.shift();
+    const available = this.ticketTimes.length < 12 ? 0 : this.ticketTimes[0] + 61000;
+    return Math.max(0, Math.max(available, feed.retryAt ?? 0) - now);
+  }
+  private canPull(feed: Watch) {
+    return !feed.queued && (!feed.pausePulls || Date.now() >= (feed.retryAt ?? 0));
+  }
   // A busy channel or a throttled ticket must not reconnect all healthy feeds.
   private subscriptionFailed(ws: WebSocket, feed: Watch, error: unknown) {
     this.failed(feed, error);
     if (!feed.handlers.size || ws !== this.socket) return;
-    if (!Array.from(this.feeds.values()).some((other) => other !== feed && other.ready)) {
-      this.disconnect();
-      return;
-    }
+    const { status, retryAfter } = (error as { status?: number; retryAfter?: number }) ?? {};
+    const unavailable = (status ?? 0) >= 500;
+    const seconds =
+      typeof retryAfter === "number" && Number.isFinite(retryAfter) && retryAfter > 0
+        ? Math.min(120, retryAfter)
+        : unavailable
+          ? 20 + Math.random() * 20
+          : 60;
+    // Keep each deadline even when the last subscription loses the socket.
+    feed.retryAt = Date.now() + seconds * 1000 + (unavailable ? Math.random() * 1000 : 0);
+    feed.pausePulls = unavailable;
     clearTimeout(feed.response);
     clearTimeout(feed.lease);
     clearTimeout(feed.timeout);
@@ -148,10 +169,27 @@ export class SocialStream {
     if (ws !== this.socket) return;
     feed.ready = false;
     this.plan(feed);
-    feed.lease = setTimeout(() => void this.subscribe(ws, feed), 60000);
+    if (Array.from(this.feeds.values()).every((f) => !f.ready && (f.retryAt ?? 0) > Date.now())) {
+      this.disconnect();
+      return;
+    }
+    feed.lease = setTimeout(() => void this.subscribe(ws, feed), this.ticketDelay(feed));
   }
   private connect() {
     if (!this.feeds.size || this.httpOnly || this.socket || typeof WebSocket === "undefined") return;
+    // The server retires empty sockets after five seconds. Open one only
+    // when at least one subscription can actually acquire a ticket.
+    const delay = Array.from(this.feeds.values()).reduce(
+      (min, feed) => Math.min(min, this.ticketDelay(feed)),
+      Infinity,
+    );
+    if (delay > 0) {
+      this.retry = setTimeout(() => {
+        this.retry = undefined;
+        this.connect();
+      }, delay);
+      return;
+    }
     try {
       const ws = (this.socket = new WebSocket(this.url));
       this.opening = setTimeout(() => {
@@ -165,12 +203,11 @@ export class SocialStream {
       ws.onmessage = (event) => {
         if (this.socket !== ws) return;
         try {
-          const { op, id, page, status, reason } = JSON.parse(event.data);
+          const { op, id, page, status, reason, retryAfter } = JSON.parse(event.data);
           const feed = Array.from(this.feeds.values()).find((f) => f.id === id);
           if (!feed) return;
           if (op === "ready") {
             clearTimeout(feed.timeout);
-            this.failures = 0;
             feed.retriedTicket = false;
             if (!feed.ready) this.expectPage(feed);
             feed.ready = true;
@@ -178,6 +215,8 @@ export class SocialStream {
             feed.lease = setTimeout(() => void this.subscribe(ws, feed), 300_000);
           } else if (op === "page" && feed.ready && Array.isArray(page?.messages)) {
             clearTimeout(feed.response);
+            feed.response = undefined;
+            this.failures = 0;
             this.enqueue(feed, page, ws);
           } else if (op === "error") {
             // Only a rejected one-use ticket permits one automatic reissue.
@@ -192,7 +231,7 @@ export class SocialStream {
               void this.subscribe(ws, feed);
               return;
             }
-            const e = Object.assign(new Error("Social subscription unavailable"), { status });
+            const e = Object.assign(new Error("Social subscription unavailable"), { status, retryAfter });
             this.subscriptionFailed(ws, feed, e);
           }
         } catch {
@@ -218,7 +257,7 @@ export class SocialStream {
       clearTimeout(feed.response);
       if (!this.failures || this.httpOnly) {
         this.plan(feed);
-        if (!feed.queued) this.enqueue(feed);
+        if (this.canPull(feed)) this.enqueue(feed);
       }
     }
     if (this.feeds.size && !this.retry && !this.httpOnly) {
@@ -233,6 +272,14 @@ export class SocialStream {
   }
   private async subscribe(ws: WebSocket, feed: Watch) {
     if (ws !== this.socket || !feed.handlers.size) return;
+    const delay = this.ticketDelay(feed);
+    if (delay > 0) {
+      feed.lease = setTimeout(() => void this.subscribe(ws, feed), delay);
+      return;
+    }
+    feed.retryAt = undefined;
+    feed.pausePulls = false;
+    this.ticketTimes.push(Date.now());
     try {
       const grant = await this.transport.ticket(feed.channel, feed.target, feed.codes);
       if (ws !== this.socket || !feed.handlers.size) return;
@@ -253,7 +300,9 @@ export class SocialStream {
   }
   private expectPage(feed: Watch) {
     clearTimeout(feed.response);
-    feed.response = setTimeout(() => this.disconnect(), 15000);
+    // Five server retries take up to 23.25s plus I/O. Do not let a presence
+    // sync at 30s extend a missing response indefinitely.
+    feed.response = setTimeout(() => this.disconnect(), 35000);
   }
   private plan(feed: Watch) {
     clearTimeout(feed.timer);
@@ -261,9 +310,11 @@ export class SocialStream {
       () => {
         if (!feed.handlers.size) return;
         if (feed.ready) {
-          this.expectPage(feed);
-          this.send({ op: "sync", id: feed.id });
-        } else if (!feed.queued) this.enqueue(feed);
+          if (!feed.response) {
+            this.expectPage(feed);
+            this.send({ op: "sync", id: feed.id });
+          }
+        } else if (this.canPull(feed)) this.enqueue(feed);
         this.plan(feed);
       },
       feed.channel === "presence" ? 30000 : feed.ready ? 60000 : 15000,

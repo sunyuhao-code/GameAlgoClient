@@ -4,7 +4,7 @@ import { setImmediate as settle } from "node:timers/promises";
 import { SocialClient, type SocialProfile } from "./social.ts";
 
 function fixture(t: TestContext) {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_800_000_000_000 });
   const previous = globalThis.WebSocket;
   const sockets: Socket[] = [];
   let revision = 1,
@@ -298,6 +298,96 @@ test("an expired ticket retries only its own feed once, never a login failure", 
   assert.equal(errors.length, 2);
   assert.equal(calls.length, 3);
   assert.equal(ws.readyState, 3);
+});
+
+test("slow recovery does not disconnect at 15s or restart the presence timeout on its 30s tick", async (t) => {
+  const { client, sockets, commands } = fixture(t);
+  client.watchPresence(["friend"], () => {});
+  client.watch("direct", undefined, () => {});
+  const ws = sockets[0];
+  ws.open();
+  await settle();
+  const [presence, dm] = commands;
+  for (const cmd of commands) ws.reply({ op: "ready", id: cmd.id });
+  t.mock.timers.tick(24000);
+  assert.equal(ws.readyState, 1);
+  ws.page(dm.id);
+  t.mock.timers.tick(7000);
+  assert.equal(commands.filter((c) => c.id === presence.id && c.op === "sync").length, 0);
+  assert.equal(ws.readyState, 1);
+  t.mock.timers.tick(4001);
+  assert.equal(ws.readyState, 3, "a truly silent socket still times out");
+});
+
+function fourFeeds(client: SocialClient) {
+  const ignore = () => {};
+  client.watch("direct", undefined, ignore);
+  client.watchPresence(["friend"], ignore);
+  client.watch("room", "party", ignore);
+  client.watch("world", "1", ignore);
+}
+
+test("four 503s retain independent retryAfter deadlines across a shared reconnect", async (t) => {
+  const { client, sockets, commands, calls } = fixture(t);
+  fourFeeds(client);
+  const first = sockets[0];
+  first.open();
+  await settle();
+  const ids = commands.map((c) => c.id);
+  for (const id of ids) first.reply({ op: "ready", id });
+  for (const [i, id] of ids.entries()) first.reply({ op: "error", id, status: 503, retryAfter: 20 + i * 5 });
+  assert.equal(first.readyState, 3);
+  t.mock.timers.tick(19999);
+  await settle();
+  assert.equal(sockets.length, 1);
+  assert.equal(calls.length, 4, "no early tickets, fallback pulls or roster refreshes");
+  t.mock.timers.tick(1002);
+  const second = sockets[1];
+  second.open();
+  await settle();
+  const watches = () => calls.filter((c) => c.action === "watch");
+  for (const [i, id] of ids.entries()) {
+    if (i) {
+      t.mock.timers.tick(5000);
+      await settle();
+    }
+    assert.equal(watches().length, 5 + i);
+    assert.equal(commands.at(-1)?.id, id);
+    second.reply({ id, op: "ready" });
+    second.page(id);
+    await settle();
+  }
+  assert.equal(sockets.length, 2);
+});
+
+test("repeated four-feed reconnects never attempt more than 12 tickets in a minute", async (t) => {
+  const { client, sockets, commands, calls } = fixture(t);
+  fourFeeds(client);
+  const watches = () => calls.filter((c) => c.action === "watch").length;
+  for (let i = 0; i < 3; i++) {
+    const ws = sockets[i];
+    ws.open();
+    await settle();
+    assert.equal(watches(), 4 * (i + 1));
+    for (const { id } of commands.slice(-4)) {
+      ws.reply({ id, op: "ready" });
+      ws.page(id);
+    }
+    await settle();
+    ws.close();
+    t.mock.timers.tick(8000);
+    await settle();
+  }
+  t.mock.timers.tick(36000);
+  assert.equal(sockets.length, 3, "do not open an idle socket while out of tickets");
+  assert.equal(watches(), 12);
+  t.mock.timers.tick(1001);
+  sockets[3].open();
+  await settle();
+  assert.equal(watches(), 16);
+  client.close();
+  t.mock.timers.tick(100000);
+  assert.equal(watches(), 16);
 });
 
 test("older HTTP servers fall back without retrying an unsupported socket protocol", async (t) => {
