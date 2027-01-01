@@ -142,11 +142,22 @@ test("built TapTap H5 and Maker Lua exchange direct messages via a test game", {
     }
     assert.equal((await exit)[0], 0);
     await notified.promise;
+    // Simulate a lost first handshake by consuming the one-use ticket before
+    // it reaches H5. Only the presence subscription should need a replacement.
+    const issue = redis.hub.ticket.bind(redis.hub);
+    const issued = [];
+    redis.hub.ticket = async (scope, key, origin, grant) => {
+      const ticket = await issue(scope, key, origin, grant);
+      issued.push(grant.channel);
+      if (issued.length === 1) (await redis.subscribe(ticket, () => {}, origin)).remove();
+      return ticket;
+    };
     const presence = Promise.withResolvers();
     const friend = web.profile.contacts.find((c) => c.status === "friend");
     const stopPresence = web.watchPresence([friend.code], (online) => presence.resolve(online), presence.reject);
     assert.deepEqual(await presence.promise, [friend.code]);
     stopPresence();
+    assert.deepEqual(issued, ["presence", "presence"]);
     assert.equal(upgrades, 1, "DM, room, world, and visible contacts reused one connection");
     assert.equal(syncs, 2, "only the two Maker polls hit the HTTP sync endpoint");
     stop();

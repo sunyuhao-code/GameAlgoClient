@@ -12,6 +12,7 @@ type Watch = {
   cursor: string;
   handlers: Set<Handler>;
   ready: boolean;
+  retriedTicket?: boolean;
   timer?: ReturnType<typeof setTimeout>;
   lease?: ReturnType<typeof setTimeout>;
   timeout?: ReturnType<typeof setTimeout>;
@@ -164,12 +165,13 @@ export class SocialStream {
       ws.onmessage = (event) => {
         if (this.socket !== ws) return;
         try {
-          const { op, id, page, status } = JSON.parse(event.data);
+          const { op, id, page, status, reason } = JSON.parse(event.data);
           const feed = Array.from(this.feeds.values()).find((f) => f.id === id);
           if (!feed) return;
           if (op === "ready") {
             clearTimeout(feed.timeout);
             this.failures = 0;
+            feed.retriedTicket = false;
             if (!feed.ready) this.expectPage(feed);
             feed.ready = true;
             this.plan(feed);
@@ -178,6 +180,18 @@ export class SocialStream {
             clearTimeout(feed.response);
             this.enqueue(feed, page, ws);
           } else if (op === "error") {
+            // Only a rejected one-use ticket permits one automatic reissue.
+            // Login expiry or a permission error must still reach the caller.
+            if (status === 401 && reason === "ticket" && !feed.retriedTicket) {
+              feed.retriedTicket = true;
+              feed.ready = false;
+              clearTimeout(feed.timeout);
+              clearTimeout(feed.response);
+              clearTimeout(feed.lease);
+              this.plan(feed);
+              void this.subscribe(ws, feed);
+              return;
+            }
             const e = Object.assign(new Error("Social subscription unavailable"), { status });
             this.subscriptionFailed(ws, feed, e);
           }

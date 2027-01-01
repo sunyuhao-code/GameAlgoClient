@@ -46,6 +46,8 @@ chat.close()
 
 One H5 handle shares a WebSocket across private messages, rooms, the selected world line and visible friends. Subscribe to at most eight feeds. The SDK renews each subscription in place after five minutes. A user can request up to 12 tickets per minute, including renewals. Changing the visible list or world line replaces the previous subscription.
 
+If a one-use ticket expires or has already been used, H5 requests one replacement for that subscription on the same socket. An expired login or revoked permission requires the game to handle the error. The server retries transient delivery failures up to three times from the same cursor. World and room pushes can reuse player and channel checks for five seconds. Each delivery still checks blocks and the current room membership or world line.
+
 The socket delivers messages directly and checks for missed pages every 60 seconds. Reconnection uses the last processed cursor. HTTP covers disconnections and hosts without WebSocket support. Install the server update before the client for v2 delivery. The SDK caches contacts per session and refreshes when `friendsVersion` changes. Call `friends()` to refresh display names explicitly. Online status is limited to mutual friends and checked every 30 seconds while subscribed. A presence lease expires after 90 seconds of inactivity.
 
 If you retry a send after a timeout, reuse the fifth argument `nonce`, the same target and the same message. Persist only the cursor for the matching room or world line. Merge pages by message ID.
@@ -74,8 +76,8 @@ Maker schedules `Sync` through the existing SDK update driver with a four-second
 
 ## Retention and usage
 
-Direct mailboxes hold unacknowledged messages for up to seven days. SDKs acknowledge after durable local storage succeeds. A custom H5 store must implement `getItemDurably` and `setItemDurably` and reject failures to enable acknowledgement. Confirmed history stays on that device. Clearing local data or switching devices loses it. Reports keep a separate copy as evidence.
+Each recipient can have up to 500 unacknowledged direct messages across all friends per game and environment. Messages expire after seven days. A full inbox rejects new messages with `409 quota_exceeded`. An identical retry of a successful send with the same `nonce` still returns the original result. SDKs acknowledge after durable local storage succeeds. A custom H5 store must implement `getItemDurably` and `setItemDurably` and reject failures to enable acknowledgement. Confirmed history stays on that device. Clearing local data or switching devices loses it. Reports keep a separate copy as evidence.
 
 History is isolated by game, environment and player. Devices keep up to 500 messages per direct conversation and 200 world messages across lines, subject to a combined 5 MiB on H5 or 512 KiB on Maker. Room history stays in memory. Each world line and room has at most 100 recent messages available for catch-up.
 
-Shadow billing counts tickets, initial pages and requested syncs as reads. Pushes count deliveries and application bytes without an additional read. Pending private payloads count toward storage. Message and delivery counts are informational. Run `npm run check:social` with `GAMEALGO_SERVER` pointing to the server checkout and `GAMEALGO_TEST_SOCIAL_REDIS_URL` pointing at a disposable test Redis. The Lua test needs `cjson`.
+Shadow billing counts tickets, initial pages and requested syncs as reads. Pushes count deliveries and application bytes without an additional read. Pending private payloads count toward storage. Platform inbox totals can lag by up to 60 seconds. Per-game reports and peak sampling read current values. Message and delivery counts are informational. Run `npm run check:social` with `GAMEALGO_SERVER` pointing to the server checkout and `GAMEALGO_TEST_SOCIAL_REDIS_URL` pointing at a disposable test Redis. The Lua test needs `cjson`.

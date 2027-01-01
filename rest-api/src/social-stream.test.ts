@@ -260,6 +260,46 @@ test("a throttled roster refresh never swallows an acknowledged DM and retries n
   assert.equal(client.profile.friendsVersion, 2);
 });
 
+test("an expired ticket retries only its own feed once, never a login failure", async (t) => {
+  const { client, sockets, commands, calls } = fixture(t);
+  const errors: unknown[] = [];
+  client.watch(
+    "direct",
+    undefined,
+    () => {},
+    (e) => errors.push(e),
+  );
+  client.watch(
+    "room",
+    "party",
+    () => {},
+    (e) => errors.push(e),
+  );
+  const ws = sockets[0];
+  ws.open();
+  await settle();
+  const [dm, party] = commands;
+  ws.reply({ id: dm.id, op: "ready" });
+  ws.page(dm.id);
+  const stale = { id: party.id, op: "error", status: 401, reason: "ticket" };
+  ws.reply(stale);
+  await settle();
+  assert.equal(errors.length, 0);
+  assert.equal(commands.length, 3);
+  assert.equal(commands[2].id, party.id);
+  assert.equal(calls.at(-1)?.body.target, "party");
+  ws.reply(stale);
+  await settle();
+  assert.equal(errors.length, 1);
+  assert.equal(calls.length, 3);
+  assert.equal(ws.readyState, 1);
+  ws.reply({ op: "error", id: dm.id, status: 401 });
+  await settle();
+  assert.equal(errors.length, 2);
+  assert.equal(calls.length, 3);
+  assert.equal(ws.readyState, 3);
+});
+
 test("older HTTP servers fall back without retrying an unsupported socket protocol", async (t) => {
   const { client, sockets, calls, legacy } = fixture(t);
   legacy();
