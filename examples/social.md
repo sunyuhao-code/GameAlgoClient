@@ -54,7 +54,9 @@ During renewal, a 503 frame with `retained: true` keeps the existing feed active
 
 The server retries transient delivery failures up to five times from the same cursor. The randomized delays total at most 23.25 seconds, excluding I/O. H5 waits up to 35 seconds for a page. A 503 frame without `retained` pauses pulls and ticket requests for the affected feed until its `retryAfter` deadline, including after a reconnect. One handle limits initial subscriptions, replacement tickets, renewals and reconnects to 12 ticket requests per minute. The server enforces the player limit across devices.
 
-Both host and server rooms use the queue’s `roomBundleEnv` for chat. Set `test` explicitly for test queues. Omission selects `prod`. World and room pushes can reuse player and channel checks for five seconds. Each delivery still checks blocks and the current room membership or world line.
+Both host and server rooms use the queue’s `roomBundleEnv` for chat. Set `test` explicitly for test queues. Omission selects `prod`. HTTP and WebSocket share a one-second policy cache per game and environment on each server. World and room pushes can reuse player checks for five seconds. Each delivery still checks blocks and the current room membership or world line.
+
+A successful friend request acknowledges processing only. Retrying a pending request does not notify the recipient again. Cancelling a request that no longer exists also succeeds. If the recipient blocked the sender, the request gets the same acknowledgement, creates no invitation and sends no notification. Unblocking does not deliver earlier requests.
 
 The socket delivers messages directly and checks for missed pages every 60 seconds. Reconnection uses the last processed cursor. HTTP covers disconnections and hosts without WebSocket support. Install the server update before the client for v2 delivery. The SDK caches contacts per session and refreshes when `friendsVersion` changes. Call `friends()` to refresh display names explicitly. Online status is limited to mutual friends and checked every 30 seconds while subscribed. A presence lease expires after 90 seconds of inactivity.
 
