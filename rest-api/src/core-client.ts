@@ -165,10 +165,10 @@ export class GameAlgoRestClient {
   private readonly experimentIntegrationVersion: number;
   private readonly platform: Platform;
   private readonly timezone: string;
-  private readonly isDebug: boolean;
+  protected readonly isDebug: boolean;
   private readonly fetchImpl: GameAlgoFetch;
   private readonly now: () => number;
-  private readonly storage?: GameAlgoStorage;
+  protected readonly storage?: GameAlgoStorage;
   private readonly scriptRuntime: GameAlgoScriptRuntime;
   private readonly logger?: (message: string) => void;
   private readonly snapshotCacheKey: string;
@@ -288,6 +288,7 @@ export class GameAlgoRestClient {
         this.persistRotatedSessionSeq(userId, nextSeq);
       },
       onClose: () => {
+        this.onTrackerClose();
         this.leaderboardBestCache.clear();
         this.cloudEtagCache.clear();
         this.cloudSaveMetaCache.clear();
@@ -437,6 +438,8 @@ export class GameAlgoRestClient {
       await setCallbackParam("gamealgo_user_created_at", identity.userCreatedAt);
     }
   }
+
+  protected onTrackerClose(): void {}
 
   protected defaultDeviceContext(): Record<string, JsonValue> {
     return defaultDeviceContext();
@@ -1411,15 +1414,24 @@ export class GameAlgoRestClient {
 
   // ---------- Live Ops ----------
 
-  private async requestLiveOps<T>(
+  private requestLiveOps<T>(
     path: string,
     body: Record<string, unknown> | undefined,
     auth: "public" | "optional" | "required",
     options: LiveOps.LiveOpsRequestOptions = {},
   ): Promise<T> {
+    return this.requestVerifiedResponse<T>("Live Ops", this.url("/v1/liveops/" + path), body, auth, options);
+  }
+
+  protected async requestVerifiedResponse<T>(
+    feature: string,
+    url: string,
+    body: Record<string, unknown> | undefined,
+    auth: "public" | "optional" | "required",
+    options: LiveOps.LiveOpsRequestOptions,
+  ): Promise<T> {
     this.ensureClientOpen();
-    if (options.signal?.aborted) throw new GameAlgoApiError(0, "Live Ops request aborted", "request_aborted");
-    const url = this.url("/v1/liveops/" + path);
+    if (options.signal?.aborted) throw new GameAlgoApiError(0, feature + " request aborted", "request_aborted");
     const token = auth === "public" ? undefined : clean(options.cloudToken);
     // A caller supplying an empty credential must not silently switch to the host account.
     const managed = auth !== "public" && options.cloudToken === undefined;
@@ -1428,7 +1440,7 @@ export class GameAlgoRestClient {
     const header = "X-GameAlgo-Cloud-Token";
     const firstToken = token ?? session?.headers[header];
     if ((auth === "required" || (auth === "optional" && !managed)) && !firstToken) {
-      throw new GameAlgoApiError(401, "Live Ops requires a verified cloud session", "unauthorized");
+      throw new GameAlgoApiError(401, feature + " requires a verified cloud session", "unauthorized");
     }
     const send = (credential?: string) => this.requestCloudResponse(url, {
       method: payload === undefined ? "GET" : "POST",
@@ -2144,7 +2156,7 @@ export class GameAlgoRestClient {
     throw new GameAlgoApiError(409, "Cloud action still in progress", "action_in_progress");
   }
 
-  private ensureClientOpen(): void {
+  protected ensureClientOpen(): void {
     if (this.tracker.isClosed()) {
       throw new GameAlgoApiError(0, "GameAlgo client is closed", "client_closed");
     }

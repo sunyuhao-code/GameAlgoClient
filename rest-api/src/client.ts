@@ -1,9 +1,9 @@
-import { GameAlgoRestClient as GameAlgoClientCore } from "./core-client.ts";
+import { SocialEnabledRestClient } from "./social-client.ts";
 import { RustProcessScriptRuntime } from "./rust-script-runtime.ts";
 import type { GameAlgoRestClientOptions } from "./types.ts";
 
-/** Node/REST entry; browser and minigame hosts use the portable core directly. */
-export class GameAlgoRestClient extends GameAlgoClientCore {
+/** Node/REST entry; the native script runtime is exclusive to this entry. */
+export class GameAlgoRestClient extends SocialEnabledRestClient {
   constructor(options: GameAlgoRestClientOptions) {
     super({ ...options, scriptRuntime: options.scriptRuntime ?? new RustProcessScriptRuntime(options.scriptRuntimeBinaryPath) });
   }

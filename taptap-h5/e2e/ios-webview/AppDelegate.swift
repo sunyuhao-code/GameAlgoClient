@@ -1,15 +1,21 @@
 import UIKit
 import WebKit
 
-final class AppDelegate: UIResponder, UIApplicationDelegate {
+final class AppDelegate: UIResponder, UIApplicationDelegate {}
+
+@objc(GameAlgoWebViewSceneDelegate)
+final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     var window: UIWindow?
 
-    func application(
-        _ application: UIApplication,
-        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
-    ) -> Bool {
+    func scene(
+        _ scene: UIScene,
+        willConnectTo session: UISceneSession,
+        options connectionOptions: UIScene.ConnectionOptions
+    ) {
+        guard let windowScene = scene as? UIWindowScene else { return }
         guard
-            let rawURL = ProcessInfo.processInfo.environment["GAMEALGO_E2E_URL"],
+            let rawURL = ProcessInfo.processInfo.environment["GAMEALGO_E2E_URL"]
+                ?? CommandLine.arguments.first(where: { $0.hasPrefix("http://127.0.0.1:") }),
             let url = URL(string: rawURL)
         else {
             fatalError("GAMEALGO_E2E_URL is required")
@@ -21,13 +27,12 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         let viewController = UIViewController()
         viewController.view = webView
 
-        let window = UIWindow(frame: UIScreen.main.bounds)
+        let window = UIWindow(windowScene: windowScene)
         window.rootViewController = viewController
         window.makeKeyAndVisible()
         self.window = window
 
         webView.load(URLRequest(url: url))
-        return true
     }
 }
 
