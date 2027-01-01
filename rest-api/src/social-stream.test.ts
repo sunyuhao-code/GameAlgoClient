@@ -12,7 +12,7 @@ function fixture(t: TestContext) {
     durable = true,
     failNext = "";
   const calls: Array<{ action: string; body: any }> = [];
-  const commands: Array<{ op: string; id: string; cursor?: string }> = [];
+  const commands: Array<{ op: string; id: string; cursor?: string; ticket?: string }> = [];
   const disk = new Map<string, string>();
   const profile: SocialProfile = {
     code: "me",
@@ -71,7 +71,7 @@ function fixture(t: TestContext) {
         failNext = "";
         throw Object.assign(new Error("throttled"), { status: 429 });
       }
-      if (action === "watch") return { protocol, ticket: "new-ticket", target: body.target || "me" } as T;
+      if (action === "watch") return { protocol, ticket: "ticket-" + calls.length, target: body.target || "me" } as T;
       if (action === "friends") return { ...profile, friendsVersion: revision } as T;
       if (action === "sync")
         return { messages: [], target: body.target || "me", cursor: body.cursor, friendsVersion: revision } as T;
@@ -326,6 +326,44 @@ function fourFeeds(client: SocialClient) {
   client.watch("room", "party", ignore);
   client.watch("world", "1", ignore);
 }
+
+test("a retained renewal keeps receiving pages and retries its ticket just once before reissuing", async (t) => {
+  const { client, sockets, commands, calls } = fixture(t);
+  const seen: string[] = [];
+  client.watch("world", "1", page => seen.push(page.cursor));
+  const ws = sockets[0];
+  ws.open();
+  await settle();
+  const { id } = commands[0];
+  ws.reply({ op: "ready", id });
+  ws.page(id, { target: "1", cursor: "1-0" });
+  await settle();
+  t.mock.timers.tick(300000);
+  await settle();
+  const renewal = commands.at(-1)!;
+  assert.equal(renewal.op, "sub");
+  const transient = { op: "error", id, status: 503, retained: true, retryAfter: 10 };
+  ws.reply(transient);
+  ws.page(id, { target: "1", cursor: "2-0" });
+  await settle();
+  assert.deepEqual(seen, ["1-0", "2-0"]);
+  t.mock.timers.tick(9999);
+  await settle();
+  assert.equal(commands.at(-1), renewal);
+  t.mock.timers.tick(1002);
+  await settle();
+  assert.deepEqual(commands.at(-1), { ...renewal, cursor: "2-0" });
+  assert.equal(calls.filter(c => c.action === "watch").length, 2);
+  ws.reply(transient);
+  t.mock.timers.tick(11001);
+  await settle();
+  assert.equal(calls.filter(c => c.action === "watch").length, 3);
+  assert.notEqual(commands.at(-1)?.ticket, renewal.ticket);
+  ws.reply({ op: "ready", id });
+  assert.equal(ws.readyState, 1);
+  assert.equal(sockets.length, 1);
+  assert.ok(commands.every(c => c.op !== "unsub"));
+});
 
 test("four 503s retain independent retryAfter deadlines across a shared reconnect", async (t) => {
   const { client, sockets, commands, calls } = fixture(t);

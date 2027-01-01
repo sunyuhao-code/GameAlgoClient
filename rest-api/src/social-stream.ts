@@ -12,6 +12,7 @@ type Watch = {
   cursor: string;
   handlers: Set<Handler>;
   ready: boolean;
+  renewal?: { ticket: string; requestedAt: number };
   retriedTicket?: boolean;
   retryAt?: number;
   pausePulls?: boolean;
@@ -203,11 +204,12 @@ export class SocialStream {
       ws.onmessage = (event) => {
         if (this.socket !== ws) return;
         try {
-          const { op, id, page, status, reason, retryAfter } = JSON.parse(event.data);
+          const { op, id, page, status, reason, retryAfter, retained } = JSON.parse(event.data);
           const feed = Array.from(this.feeds.values()).find((f) => f.id === id);
           if (!feed) return;
           if (op === "ready") {
             clearTimeout(feed.timeout);
+            feed.renewal = undefined;
             feed.retriedTicket = false;
             if (!feed.ready) this.expectPage(feed);
             feed.ready = true;
@@ -219,6 +221,26 @@ export class SocialStream {
             this.failures = 0;
             this.enqueue(feed, page, ws);
           } else if (op === "error") {
+            const renewal = feed.renewal;
+            feed.renewal = undefined;
+            if (retained === true && feed.ready && status >= 500 && status < 600) {
+              // Only the renewal failed. Keep receiving pages and leave any
+              // outstanding sync watchdog running on the original grant.
+              clearTimeout(feed.timeout);
+              clearTimeout(feed.lease);
+              const seconds = Number.isFinite(retryAfter) && retryAfter > 0 ? Math.min(120, retryAfter) : 10;
+              const delay = seconds * 1000 + Math.random() * 1000;
+              feed.retryAt = Date.now() + delay;
+              feed.lease = setTimeout(() => {
+                if (ws !== this.socket || !feed.handlers.size) return;
+                // Reuse the unconsumed ticket once, with margin for network delay.
+                if (renewal && Date.now() - renewal.requestedAt < 25000) {
+                  feed.retryAt = undefined;
+                  this.sendTicket(ws, feed, renewal.ticket);
+                } else void this.subscribe(ws, feed);
+              }, delay);
+              return;
+            }
             // Only a rejected one-use ticket permits one automatic reissue.
             // Login expiry or a permission error must still reach the caller.
             if (status === 401 && reason === "ticket" && !feed.retriedTicket) {
@@ -252,6 +274,7 @@ export class SocialStream {
     ws?.close();
     for (const feed of this.feeds.values()) {
       feed.ready = false;
+      feed.renewal = undefined;
       clearTimeout(feed.timeout);
       clearTimeout(feed.lease);
       clearTimeout(feed.response);
@@ -279,7 +302,8 @@ export class SocialStream {
     }
     feed.retryAt = undefined;
     feed.pausePulls = false;
-    this.ticketTimes.push(Date.now());
+    const requestedAt = Date.now();
+    this.ticketTimes.push(requestedAt);
     try {
       const grant = await this.transport.ticket(feed.channel, feed.target, feed.codes);
       if (ws !== this.socket || !feed.handlers.size) return;
@@ -289,14 +313,18 @@ export class SocialStream {
         return;
       }
       feed.target = grant.target;
-      feed.timeout = setTimeout(() => {
-        if (ws === this.socket) this.disconnect();
-      }, 10000);
-      this.send({ op: "sub", id: feed.id, ticket: grant.ticket, cursor: feed.cursor });
+      if (feed.ready) feed.renewal = { ticket: grant.ticket, requestedAt };
+      this.sendTicket(ws, feed, grant.ticket);
     } catch (e) {
       if (ws !== this.socket || !feed.handlers.size) return;
       this.subscriptionFailed(ws, feed, e);
     }
+  }
+  private sendTicket(ws: WebSocket, feed: Watch, ticket: string) {
+    feed.timeout = setTimeout(() => {
+      if (ws === this.socket) this.disconnect();
+    }, 10000);
+    this.send({ op: "sub", id: feed.id, ticket, cursor: feed.cursor });
   }
   private expectPage(feed: Watch) {
     clearTimeout(feed.response);

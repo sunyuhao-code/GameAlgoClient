@@ -48,7 +48,11 @@ chat.close()
 
 One H5 handle shares a WebSocket across private messages, rooms, the selected world line and visible friends. Subscribe to at most eight feeds. The SDK renews each subscription in place after five minutes. A user can request up to 12 tickets per minute, including renewals. Changing the visible list or world line replaces the previous subscription.
 
-If a one-use ticket expires or has already been used, H5 requests one replacement for that subscription on the same socket. An expired login or revoked permission requires the game to handle the error. The server retries transient delivery failures up to five times from the same cursor. The randomized delays total at most 23.25 seconds, excluding I/O. H5 waits up to 35 seconds for a page. A 503 frame includes `retryAfter` in seconds. Each affected feed pauses its pulls and ticket requests independently, including after a reconnect. One handle limits initial subscriptions, replacement tickets, renewals and reconnects to 12 ticket attempts per minute. The server enforces the player limit across devices.
+If a one-use ticket expires or has already been used, H5 requests one replacement for that subscription on the same socket. An expired login or revoked permission requires the game to handle the error.
+
+During renewal, a 503 frame with `retained: true` keeps the existing feed active until its original expiry. H5 continues receiving pages and waits for `retryAfter` seconds plus jitter. It retries the pending ticket once if less than 25 seconds have elapsed since requesting it. Otherwise it requests a fresh ticket within the usual limit.
+
+The server retries transient delivery failures up to five times from the same cursor. The randomized delays total at most 23.25 seconds, excluding I/O. H5 waits up to 35 seconds for a page. A 503 frame without `retained` pauses pulls and ticket requests for the affected feed until its `retryAfter` deadline, including after a reconnect. One handle limits initial subscriptions, replacement tickets, renewals and reconnects to 12 ticket requests per minute. The server enforces the player limit across devices.
 
 Both host and server rooms use the queue’s `roomBundleEnv` for chat. Set `test` explicitly for test queues. Omission selects `prod`. World and room pushes can reuse player and channel checks for five seconds. Each delivery still checks blocks and the current room membership or world line.
 
