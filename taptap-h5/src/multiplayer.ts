@@ -60,7 +60,14 @@ export class GameAlgoMultiplayerError extends Error {
 
 export type PlayerProfile = Record<string, string | number | boolean>;
 
-export type MatchJoinOptions = {
+type MultiplayerCloudAuth = {
+  /** Pass a valid session for this game. The caller owns refresh for explicit tokens. */
+  cloudToken?: string;
+  /** True: use managed login up front. Omit: only on a server challenge. False: never start login. */
+  useCloudToken?: boolean;
+};
+
+export type MatchJoinOptions = MultiplayerCloudAuth & {
   accessToken?: string;
   controllerUrl?: string;
   userId?: string;
@@ -126,7 +133,7 @@ export type LobbySnapshot = LobbySummary & {
   }>;
 };
 
-type LobbyAuthOptions = {
+type LobbyAuthOptions = MultiplayerCloudAuth & {
   accessToken?: string;
   controllerUrl?: string;
   userId?: string;
@@ -176,6 +183,8 @@ export type GameAlgoMatchmakingClientOptions = {
   fetchImpl?: typeof fetch;
   socketFactory?: MultiplayerSocketFactory;
   identity: (userId?: string, sessionId?: string) => Promise<{ userId: string; sessionId: string }>;
+  /** Optional host adapter for server-required and explicitly requested cloud login. */
+  cloudSession?: (refresh: boolean) => Promise<{ token: string; ownerId: string } | undefined>;
 };
 
 export class GameAlgoMatchmakingClient {
@@ -313,12 +322,7 @@ export class LobbyHandle {
   private async connect(): Promise<void> {
     try {
       const identity = await this.client.identity(this.request.userId, this.request.sessionId);
-      this.credentials = await retryOperation(
-        () => controllerCredentials(this.client, this.request, identity),
-        boundedInteger(this.request.connectionRetries, 2, 0, 5),
-        boundedInteger(this.request.retryDelayMs, 250, 50, 5_000),
-        () => this.cancelled,
-      );
+      this.credentials = await controllerCredentials(this.client, this.request, identity, () => this.cancelled);
       if (this.cancelled || this.finished) return;
       this.openLobbySocket();
     } catch (error) {
@@ -583,15 +587,7 @@ export class MatchHandle {
   private async start(): Promise<void> {
     try {
       const identity = await this.client.identity(this.options.userId, this.options.sessionId);
-      const explicitControllerUrl = this.options.controllerUrl ?? this.client.controllerUrl;
-      this.credentials = this.options.accessToken && explicitControllerUrl
-        ? { accessToken: this.options.accessToken, controllerUrl: explicitControllerUrl }
-        : await retryOperation(
-          () => this.issueAccessToken(identity),
-          boundedInteger(this.options.connectionRetries, 2, 0, 5),
-          boundedInteger(this.options.retryDelayMs, 250, 50, 5_000),
-          () => this.cancelled,
-        );
+      this.credentials = await controllerCredentials(this.client, this.options, identity, () => this.cancelled);
       if (this.cancelled) return;
       this.openMatchSocket();
     } catch (error) {
@@ -677,10 +673,6 @@ export class MatchHandle {
   private stopHeartbeat(): void {
     clearInterval(this.heartbeatTimer);
     this.heartbeatTimer = undefined;
-  }
-
-  private async issueAccessToken(identity: { userId: string; sessionId: string }): Promise<{ accessToken: string; controllerUrl: string }> {
-    return await controllerCredentials(this.client, this.options, identity);
   }
 
   private onMessage(raw: string): void {
@@ -2437,26 +2429,86 @@ async function controllerCredentials(
   client: GameAlgoMatchmakingClientOptions,
   options: LobbyAuthOptions,
   identity: { userId: string; sessionId: string },
+  cancelled?: () => boolean,
 ): Promise<{ accessToken: string; controllerUrl: string }> {
+  if (cancelled?.()) throw multiplayerError("match_cancelled", "match", false);
   const explicitControllerUrl = options.controllerUrl ?? client.controllerUrl;
   if (options.accessToken && explicitControllerUrl) {
+    if (options.useCloudToken || options.cloudToken !== undefined) {
+      throw multiplayerError("multiplayer_conflicting_credentials", "token", false);
+    }
     return { accessToken: options.accessToken, controllerUrl: explicitControllerUrl };
   }
+  // Retry a transient API failure with the same credential. Do not restart anonymous
+  // negotiation or resolve a different host account in the middle of a join.
+  const issue = (token?: string) => {
+    const send = () => issueControllerToken(client, options, identity, token);
+    return cancelled ? retryOperation(
+      send, boundedInteger(options.connectionRetries, 2, 0, 5),
+      boundedInteger(options.retryDelayMs, 250, 50, 5_000), cancelled,
+    ) : send();
+  };
+  if (options.cloudToken !== undefined) {
+    const token = typeof options.cloudToken === "string" ? options.cloudToken.trim() : "";
+    if (!token) throw multiplayerError("cloud_token_invalid", "token", false);
+    return issue(token);
+  }
+  if (!options.useCloudToken) {
+    try {
+      return await issue();
+    } catch (error) {
+      // Don't prompt for login on generic 401s, invalid game keys, or transport failures.
+      if (options.useCloudToken === false || !(error instanceof GameAlgoMultiplayerError)
+        || error.code !== "multiplayer_cloud_token_required") throw error;
+    }
+  }
+  if (cancelled?.()) throw multiplayerError("match_cancelled", "match", false);
+  const session = await client.cloudSession?.(false);
+  if (!session?.token || !session.ownerId) throw multiplayerError("multiplayer_cloud_token_required", "token", false);
+  try {
+    return await issue(session.token);
+  } catch (error) {
+    if (cancelled?.() || !(error instanceof GameAlgoMultiplayerError) || error.code !== "cloud_token_invalid") throw error;
+    const next = await client.cloudSession?.(true);
+    if (!next?.token || next.ownerId !== session.ownerId) throw error;
+    return issue(next.token);
+  }
+}
+
+async function issueControllerToken(
+  client: GameAlgoMatchmakingClientOptions,
+  options: LobbyAuthOptions,
+  identity: { userId: string; sessionId: string },
+  cloudToken?: string,
+): Promise<{ accessToken: string; controllerUrl: string }> {
   const url = apiUrl(client.apiBaseUrl, "/v1/multiplayer/access-token");
   const fetchImpl = client.fetchImpl ?? defaultFetchImpl();
   const response = await fetchImpl(url, {
     method: "POST",
-    headers: { "content-type": "application/json", "X-GameAlgo-Key": client.gameKey },
-    body: JSON.stringify({ userId: identity.userId, sessionId: identity.sessionId, region: options.region }),
+    headers: {
+      "content-type": "application/json", "X-GameAlgo-Key": client.gameKey,
+      ...(cloudToken ? { "X-GameAlgo-Cloud-Token": cloudToken } : {}),
+    },
+    // An explicit userId is an assertion. Never submit the device ID as the cloud identity.
+    body: JSON.stringify({ userId: cloudToken ? options.userId : identity.userId, sessionId: identity.sessionId, region: options.region }),
   });
   if (!response.ok) {
+    if (response.status === 401 || response.status === 403) {
+      let code: unknown;
+      try { code = (await response.json())?.error; } catch { /* preserve the existing HTTP error */ }
+      if ((response.status === 401 && (code === "multiplayer_cloud_token_required" || code === "cloud_token_invalid"))
+        || (response.status === 403 && (code === "multiplayer_identity_mismatch" || code === "multiplayer_player_banned"))) {
+        throw multiplayerError(code, "token", false);
+      }
+    }
     throw multiplayerError(
       `multiplayer_access_token_failed_${response.status}`,
       "token",
       response.status === 408 || response.status === 429 || response.status >= 500,
     );
   }
-  const payload = await response.json() as { accessToken?: unknown; controllerUrl?: unknown };
+  const payload = await response.json() as { accessToken?: unknown; controllerUrl?: unknown; cloudVerified?: boolean };
+  if (cloudToken && payload.cloudVerified !== true) throw multiplayerError("multiplayer_cloud_unverified", "token", false);
   if (typeof payload.accessToken !== "string") throw multiplayerError("multiplayer_access_token_missing", "token", false);
   const controllerUrl = typeof payload.controllerUrl === "string" ? payload.controllerUrl : client.controllerUrl;
   if (!controllerUrl) throw multiplayerError("multiplayer_controller_url_missing", "token", false);

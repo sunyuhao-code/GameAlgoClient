@@ -450,6 +450,24 @@ WASM or Web Worker assets.
 
 ## Lightweight multiplayer
 
+Matchmaking and lobbies use the existing anonymous identity by default.
+To require verified players, upgrade clients and configure TapTap cloud
+login before enabling **游戏设置 → 联机身份验证** for the game. Existing
+`join`, `listLobbies`, `createLobby` and `joinLobby` calls then acquire a
+cloud session when challenged by the API. Older clients cannot satisfy that
+challenge. The policy applies to new access tokens across all platforms.
+
+- Pass `useCloudToken: true` for managed login on the first request, or
+  `false` to suppress automatic login. The server still enforces its policy.
+- Pass `cloudToken` for a caller-managed credential. Only the API receives
+  it. Omit `userId` unless asserting the verified owner ID. Do not combine
+  cloud authentication with an existing multiplayer `accessToken`.
+- A verified call checks the current LiveOps ban even when anonymous calls
+  are allowed. Credential errors never trigger an anonymous fallback.
+  Only a rejected managed credential can be refreshed once for the same owner.
+- Verified players appear under game-specific aliases in lobby and room
+  rosters. Use your seat or member ID to identify yourself.
+
 Define a static binary protocol once. Its field order and bounds produce the
 `protocolHash` used by matchmaking, so incompatible builds never share a room.
 

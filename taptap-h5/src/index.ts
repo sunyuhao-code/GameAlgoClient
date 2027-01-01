@@ -187,6 +187,12 @@ export class GameAlgoWebClient extends SocialEnabledRestClient {
       apiBaseUrl: options.baseUrl,
       gameKey: options.gameKey,
       controllerUrl: options.multiplayerControllerUrl,
+      cloudSession: async (refresh) => {
+        if (refresh) this.invalidateCloudAuthContext();
+        const session = await this.resolveCloudAuthContext();
+        const token = session.headers["X-GameAlgo-Cloud-Token"];
+        return token && session.cacheIdentity ? { token, ownerId: session.cacheIdentity } : undefined;
+      },
       fetchImpl: fetchImpl as unknown as typeof fetch,
       identity: async (userId, sessionId) => ({
         userId: (await this.userIdentity(userId)).userId,

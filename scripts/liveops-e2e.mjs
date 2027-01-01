@@ -14,6 +14,9 @@ test("Mini Tanks: built H5 SDK -> GameAlgo app -> SQLite", async (t) => {
   const load = (file) => import(pathToFileURL(resolve(server, file)).href);
   const { createGameAlgoApp } = await load("server/core/app.ts");
   const { createTestSqliteConfigStore } = await load("server/testing/sqlite-store.ts");
+  const { issueGameAccessToken, verifyMultiplayerToken } = await load("server/multiplayer/tokens.ts");
+  const matchSecret = randomBytes(32).toString("hex");
+  const matched = [];
   const pack = JSON.parse(await readFile(resolve(server, "docs/examples/mini-tanks-liveops-pack.v1.json"), "utf8"));
   const secret = () => randomBytes(32).toString("hex");
   const { store, close } = createTestSqliteConfigStore({ taptapCredentialEncryptionKey: secret() });
@@ -37,6 +40,12 @@ test("Mini Tanks: built H5 SDK -> GameAlgo app -> SQLite", async (t) => {
       configStore: store, managementStore: store, adminToken, cloudTokenSecret: secret(),
       now: () => new Date(now),
       taptapAuthFetch: async () => Response.json({ openid: "test_pilot", errcode: 0 }),
+      multiplayerAccessTokenIssuer: {
+        issue: input => ({
+          ...issueGameAccessToken(matchSecret, { ...input, region: "test" }),
+          controllerUrl: "wss://controller.test/match",
+        }),
+      },
     });
     async function request(path, headers, body, method = body ? "POST" : "GET", status = 200) {
       const response = await app.fetch(new Request(baseUrl + path, {
@@ -62,6 +71,13 @@ test("Mini Tanks: built H5 SDK -> GameAlgo app -> SQLite", async (t) => {
       autoLifecycle: false, autoSessionLifecycle: false, autoSessionHeartbeat: false, autoUrlAttribution: false,
       logger: false, storage: { getItem: () => null, setItem: () => {} },
       fetchImpl: async (url, init) => {
+        if (new URL(url).origin === "https://controller.test") {
+          const headers = new Headers(init.headers);
+          assert.equal(headers.has("X-GameAlgo-Cloud-Token"), false);
+          const token = headers.get("authorization").slice("Bearer ".length);
+          matched.push(verifyMultiplayerToken(matchSecret, token, "game_access"));
+          return Response.json({ items: [] });
+        }
         assert.equal(new URL(url).origin, baseUrl);
         const req = new Request(url, init);
         assert.equal(req.headers.has("X-GameAlgo-Server-Key"), false);
@@ -99,6 +115,19 @@ test("Mini Tanks: built H5 SDK -> GameAlgo app -> SQLite", async (t) => {
     });
 
     const playerId = "tap_h5:test_pilot";
+    const listLobbies = () => client.matchmaking.listLobbies({ queueId: "duo", protocolHash: "demo" });
+    await t.test("game-wide cloud opt-in switches from device to account identity", async () => {
+      await listLobbies();
+      assert.equal(logins, 0);
+      assert.notEqual(matched[0].userId, playerId);
+      assert.equal(matched[0].publicUserId, undefined);
+      await admin("/multiplayer/auth", { requireCloudToken: true }, "PUT");
+      await listLobbies();
+      assert.equal(logins, 1);
+      assert.equal(matched[1].userId, playerId);
+      assert.ok(matched[1].publicUserId && !matched[1].publicUserId.includes("test_pilot"));
+    });
+
     await t.test("login, profile, per-player ban, anonymous state and unban", async () => {
       const { player } = await client.syncLiveOpsPlayer({ nickname: "Pilot", metadata: { tank: "T1" } });
       assert.equal(player.playerId, playerId);
@@ -111,7 +140,14 @@ test("Mini Tanks: built H5 SDK -> GameAlgo app -> SQLite", async (t) => {
       assert.notEqual(banned.reason, "internal only");
       assert.equal((await client.getLiveOpsState({ publicOnly: true })).banned.banned, false);
       assert.equal((await client.syncLiveOpsPlayer()).player.banned, true);
+      await assert.rejects(listLobbies(), { code: "multiplayer_player_banned" });
+      assert.equal(matched.length, 2);
       await ops(ban, { banned: false, reason: "QA complete" });
+      await listLobbies();
+      assert.equal(matched[2].userId, playerId);
+      await admin("/multiplayer/auth", { requireCloudToken: false }, "PUT");
+      await listLobbies();
+      assert.equal(matched[3].userId, matched[0].userId);
       assert.equal((await client.getLiveOpsState()).banned.banned, false);
       await assert.rejects(client.listLiveOpsMail({ cloudToken: "invalid" }), { status: 401 });
     });

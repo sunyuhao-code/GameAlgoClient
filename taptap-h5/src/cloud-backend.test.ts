@@ -203,6 +203,69 @@ test("L3 Server-Authoritative Room: defineJsonRoomProtocol, SERVER_HOST_SEAT, 4K
   }
 });
 
+test("matchmaking is anonymous by default and handles only the explicit cloud challenge with same-account refresh", async (t) => {
+  const host = globalThis as { tap?: unknown };
+  const previous = host.tap;
+  let logins = 0;
+  host.tap = {
+    getAccountInfoSync: () => ({ miniProgram: { appId: "tapmcmatchtest" } }),
+    login: ({ success }: { success: (res: { code: string }) => void }) => success({ code: "login-" + ++logins }),
+  };
+  t.after(() => { host.tap = previous; });
+  const calls: Array<{ token?: string; userId?: string }> = [];
+  let challenge = false;
+  let rejectToken = "";
+  let ownerId = "tap_h5:owner";
+  const data = new Map<string, string>();
+  const client = new GamePropelTapTapH5Client({
+    baseUrl: "https://api.test", gameKey: "game", experimentIntegrationVersion: 1,
+    autoLifecycle: false, autoSessionLifecycle: false, autoSessionHeartbeat: false, autoUrlAttribution: false,
+    storage: {
+      getItem: (key) => data.get(key) ?? null, setItem: (key, value) => { data.set(key, value); },
+      removeItem: (key) => { data.delete(key); },
+    },
+    fetchImpl: async (url, init) => {
+      const token = init?.headers?.["X-GameAlgo-Cloud-Token"];
+      if (url.endsWith("/v1/cloud/auth/taptap")) {
+        return makeResp(200, { configured: true, ownerId, cloudToken: "token-" + logins, expiresAt: new Date(Date.now() + 3600000).toISOString() });
+      }
+      if (url.endsWith("/v1/multiplayer/access-token")) {
+        const body = JSON.parse(init?.body ?? "{}");
+        assert.ok(body.sessionId);
+        calls.push({ token, userId: body.userId });
+        if (!token && challenge) return makeResp(401, { error: "multiplayer_cloud_token_required" });
+        if (token === rejectToken) return makeResp(401, { error: "cloud_token_invalid" });
+        return makeResp(200, { accessToken: "short", controllerUrl: "wss://controller.test/match", cloudVerified: !!token });
+      }
+      assert.ok(url.startsWith("https://controller.test/match/lobbies?"));
+      assert.equal(token, undefined);
+      assert.equal(init?.headers?.authorization, "Bearer short");
+      return makeResp(200, { items: [] });
+    },
+  });
+  t.after(() => client.close());
+  const opts = { queueId: "duo", protocolHash: "v1" };
+  await client.matchmaking.listLobbies(opts);
+  assert.equal(logins, 0);
+  assert.equal(calls.length, 1);
+  assert.ok(calls[0].userId);
+  challenge = true;
+  await assert.rejects(client.matchmaking.listLobbies({ ...opts, useCloudToken: false }), { code: "multiplayer_cloud_token_required" });
+  assert.equal(logins, 0);
+  await client.matchmaking.listLobbies(opts);
+  assert.equal(logins, 1);
+  assert.deepEqual(calls.at(-1), { token: "token-1", userId: undefined });
+  rejectToken = "token-1";
+  await client.matchmaking.listLobbies({ ...opts, useCloudToken: true });
+  assert.deepEqual(calls.slice(-2).map(item => item.token), ["token-1", "token-2"]);
+  assert.equal(logins, 2);
+  ownerId = "tap_h5:other";
+  rejectToken = "token-2";
+  await assert.rejects(client.matchmaking.listLobbies({ ...opts, useCloudToken: true }), { code: "cloud_token_invalid" });
+  assert.equal(logins, 3);
+  assert.equal(calls.at(-1)?.token, "token-2");
+});
+
 test("TapTap H5 cloud saves silently exchange tap.login() token, cache it, and refresh on 401 cloud_token_invalid", async () => {
   const prevTap = (globalThis as { tap?: unknown }).tap;
   let loginCalls = 0;

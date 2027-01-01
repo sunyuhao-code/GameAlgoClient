@@ -316,6 +316,73 @@ test("lobby handles create, start and resolve the existing matched room contract
   assert.equal(matched.teamIndex, 1);
 });
 
+test("explicit matchmaking credentials stay on the API server and never fall back to another identity", async () => {
+  const calls: Array<{ token: string | null; userId: string | undefined }> = [];
+  const socket = new FakeSocket();
+  let response = { status: 200, body: { accessToken: "short", controllerUrl: "wss://controller.test/match", cloudVerified: true } as Record<string, unknown> };
+  const client = new GameAlgoMatchmakingClient({
+    apiBaseUrl: "https://api.test", gameKey: "game",
+    identity: async () => ({ userId: "device", sessionId: "session" }),
+    cloudSession: async () => { assert.fail("unexpected managed login"); },
+    socketFactory: () => socket as unknown as WebSocket,
+    fetchImpl: async (url, init) => {
+      assert.equal(String(url), "https://api.test/v1/multiplayer/access-token");
+      const token = new Headers(init?.headers).get("X-GameAlgo-Cloud-Token");
+      calls.push({ token, userId: JSON.parse(String(init?.body)).userId });
+      return Response.json(response.body, { status: response.status });
+    },
+  });
+  const opts = { queueId: "duo", protocolHash: protocol.hash, cloudToken: "credential" };
+  const match = client.join(opts);
+  await waitFor(() => calls.length === 1);
+  await settle();
+  socket.open();
+  const message = String(socket.sent[0]);
+  assert.equal(JSON.parse(message).accessToken, "short");
+  assert.doesNotMatch(message, /credential/);
+  assert.deepEqual(calls, [{ token: "credential", userId: undefined }]);
+  match.cancel();
+  await assert.rejects(match.waitForMatched(), { code: "match_cancelled" });
+
+  await assert.rejects(client.listLobbies({ ...opts, cloudToken: "  " }), { code: "cloud_token_invalid" });
+  await assert.rejects(client.listLobbies({ ...opts, accessToken: "other", controllerUrl: "wss://controller.test" }), { code: "multiplayer_conflicting_credentials" });
+  assert.equal(calls.length, 1);
+  response = { status: 401, body: { error: "cloud_token_invalid" } };
+  await assert.rejects(client.join(opts).waitForMatched(), { code: "cloud_token_invalid" });
+  response = { status: 403, body: { error: "multiplayer_identity_mismatch" } };
+  const lobby = client.createLobby({ ...opts, userId: "asserted" });
+  await Promise.all([lobby.waitForLobby(), lobby.waitForMatched()].map(p => assert.rejects(p, { code: "multiplayer_identity_mismatch" })));
+  assert.equal(calls.at(-1)?.userId, "asserted");
+  response = { status: 403, body: { error: "multiplayer_player_banned" } };
+  const guest = client.joinLobby({ roomCode: "guest", protocolHash: protocol.hash, cloudToken: "credential" });
+  await Promise.all([guest.waitForLobby(), guest.waitForMatched()].map(p => assert.rejects(p, { code: "multiplayer_player_banned" })));
+  response = { status: 200, body: { accessToken: "legacy" } };
+  await assert.rejects(client.listLobbies(opts), { code: "multiplayer_cloud_unverified" });
+  response = { status: 401, body: { error: "invalid_game_key" } };
+  await assert.rejects(client.listLobbies({ ...opts, cloudToken: undefined }), { code: "multiplayer_access_token_failed_401" });
+  assert.equal(calls.length, 6);
+});
+
+test("a transient issuance failure retries only the selected cloud account", async () => {
+  let sessions = 0;
+  const tokens: Array<string | null> = [];
+  const client = new GameAlgoMatchmakingClient({
+    apiBaseUrl: "https://api.test", gameKey: "game",
+    identity: async () => ({ userId: "device", sessionId: "session" }),
+    cloudSession: async () => ({ token: "session-" + ++sessions, ownerId: "owner-" + sessions }),
+    fetchImpl: async (_url, init) => {
+      tokens.push(new Headers(init?.headers).get("X-GameAlgo-Cloud-Token"));
+      if (tokens.length === 1) return Response.json({ error: "multiplayer_cloud_token_required" }, { status: 401 });
+      if (tokens.length === 2) return new Response(null, { status: 503 });
+      return Response.json({ error: "multiplayer_player_banned" }, { status: 403 });
+    },
+  });
+  const handle = client.join({ queueId: "duo", protocolHash: protocol.hash, retryDelayMs: 50 });
+  await assert.rejects(handle.waitForMatched(), { code: "multiplayer_player_banned" });
+  assert.deepEqual(tokens, [null, "session-1", "session-1"]);
+  assert.equal(sessions, 1);
+});
+
 test("lobby listing uses the controller HTTP endpoint and bearer access token", async () => {
   let requestedUrl = "";
   let authorization = "";
