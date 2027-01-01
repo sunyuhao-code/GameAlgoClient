@@ -82,6 +82,12 @@ end)
 
 Maker schedules `Sync` through the existing SDK update driver with a four-second initial interval. Idle polling backs off to 30 seconds and resets when messages arrive. Set `intervalMs` to fix the polling interval (minimum two seconds). `WatchPresence` refreshes visible friends every 30 seconds. Call `GameAlgo.Update()` from the host if automatic updates are unavailable. Use `Friend`, `Invite`, `Report`, `MarkRead` and `LeaveRoom` for the matching actions. Room access requires a verified, connected Multiplayer member. A social token alone does not join a player to a room.
 
+## Room identity and reporting
+
+Room chat requires the same game, environment and account as the connected Multiplayer member. The Multiplayer token's `userId` must exactly match the Cloud Token's `ownerId`. If your server issues social sessions, pass that same value as `playerId` to `/v1/cloud/social/session`. A friend code, nickname or peer-visible `mp1:` alias will fail the membership check with HTTP 403.
+
+Submit the original message with its receipt. Only the recipient can report a direct message. For room and world messages, offer the report action while the player is still in the room or on the same world line. Once membership expires or the player leaves or changes lines, the server rejects the report with HTTP 403.
+
 ## Retention and usage
 
 Each recipient can have up to 500 unacknowledged direct messages across all friends per game and environment. Messages expire after seven days. A full inbox rejects new messages with `409 quota_exceeded`. An identical retry of a successful send with the same `nonce` still returns the original result. SDKs acknowledge after durable local storage succeeds. A custom H5 store must implement `getItemDurably` and `setItemDurably` and reject failures to enable acknowledgement. Confirmed history stays on that device. Clearing local data or switching devices loses it. Reports keep a separate copy as evidence.
