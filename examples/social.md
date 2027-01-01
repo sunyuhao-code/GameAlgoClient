@@ -29,18 +29,26 @@ await chat.friend("block", message.sender)
 ```
 
 ```ts
+// Subscribe only while the friends panel is visible. Pass at most 100 visible codes.
+const stopPresence = chat.watchPresence([friendCode], online => renderOnline(online), showError)
+// Subscribe to the world channel only while its panel is open.
 const stopWorld = chat.watch("world", undefined, page => renderWorld(page.messages), showError)
 await chat.send("world", undefined, "hello")
 const stopRoom = chat.watch("room", roomId, page => renderRoom(page.messages), showError)
 await chat.send("room", roomId, "ready", "phrase")
 // When leaving a view or signing out
 stopRoom()
+stopPresence()
 stopWorld()
 stop()
 chat.close()
 ```
 
-The H5 socket carries change notifications only. The SDK pulls each page through authenticated HTTP. If you retry a send after a timeout, reuse the fifth argument `nonce`, the same target and the same message. Persist only the cursor for the matching room or world line. Merge pages by message ID.
+One H5 handle shares a WebSocket across private messages, rooms, the selected world line and visible friends. Subscribe to at most eight feeds. The SDK renews each subscription in place after five minutes. A user can request up to 12 tickets per minute, including renewals. Changing the visible list or world line replaces the previous subscription.
+
+The socket delivers messages directly and checks for missed pages every 60 seconds. Reconnection uses the last processed cursor. HTTP covers disconnections and hosts without WebSocket support. Install the server update before the client for v2 delivery. The SDK caches contacts per session and refreshes when `friendsVersion` changes. Call `friends()` to refresh display names explicitly. Online status is limited to mutual friends and checked every 30 seconds while subscribed. A presence lease expires after 90 seconds of inactivity.
+
+If you retry a send after a timeout, reuse the fifth argument `nonce`, the same target and the same message. Persist only the cursor for the matching room or world line. Merge pages by message ID.
 
 ## Maker Lua
 
@@ -48,7 +56,10 @@ The H5 socket carries change notifications only. The SDK pulls each page through
 GameAlgo.OpenSocial({cloudToken = token, name = "Bob"}, function(err, chat)
     if err then print(err) return end
     showCode(chat.profile.code)
-    chat:Friends(onFriends)
+    local hide = chat:WatchPresence({friendCode}, function(e, online)
+        if not e then renderOnline(online) end
+    end)
+    -- Call hide() when closing the friends panel.
     local stop = chat:Watch({channel = "direct"}, function(e, page)
         if e then print(e) return end
         renderMessages(chat:History("direct", friendCode))
@@ -59,7 +70,7 @@ GameAlgo.OpenSocial({cloudToken = token, name = "Bob"}, function(err, chat)
 end)
 ```
 
-Maker schedules `Sync` through the existing SDK update driver every four seconds by default. Call `GameAlgo.Update()` from the host if automatic updates are unavailable. Use `Friend`, `Invite`, `Report`, `MarkRead` and `LeaveRoom` for the matching actions. Room access requires a verified, connected Multiplayer member. A social token alone does not join a player to a room.
+Maker schedules `Sync` through the existing SDK update driver with a four-second initial interval. Idle polling backs off to 30 seconds and resets when messages arrive. Set `intervalMs` to fix the polling interval (minimum two seconds). `WatchPresence` refreshes visible friends every 30 seconds. Call `GameAlgo.Update()` from the host if automatic updates are unavailable. Use `Friend`, `Invite`, `Report`, `MarkRead` and `LeaveRoom` for the matching actions. Room access requires a verified, connected Multiplayer member. A social token alone does not join a player to a room.
 
 ## Retention and usage
 
@@ -67,4 +78,4 @@ Direct mailboxes hold unacknowledged messages for up to seven days. SDKs acknowl
 
 History is isolated by game, environment and player. Devices keep up to 500 messages per direct conversation and 200 world messages across lines, subject to a combined 5 MiB on H5 or 512 KiB on Maker. Room history stays in memory. Each world line and room has at most 100 recent messages available for catch-up.
 
-Shadow billing includes successful requests, server-side pending direct payloads and outgoing response bytes. Message and delivery counts are informational. Run `npm run check:social` with `GAMEALGO_SERVER` pointing to the server checkout and `GAMEALGO_TEST_SOCIAL_REDIS_URL` pointing at a disposable test Redis. The Lua test needs `cjson`.
+Shadow billing counts tickets, initial pages and requested syncs as reads. Pushes count deliveries and application bytes without an additional read. Pending private payloads count toward storage. Message and delivery counts are informational. Run `npm run check:social` with `GAMEALGO_SERVER` pointing to the server checkout and `GAMEALGO_TEST_SOCIAL_REDIS_URL` pointing at a disposable test Redis. The Lua test needs `cjson`.

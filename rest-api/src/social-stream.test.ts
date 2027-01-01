@@ -1,0 +1,274 @@
+import assert from "node:assert/strict";
+import test, { type TestContext } from "node:test";
+import { setImmediate as settle } from "node:timers/promises";
+import { SocialClient, type SocialProfile } from "./social.ts";
+
+function fixture(t: TestContext) {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const previous = globalThis.WebSocket;
+  const sockets: Socket[] = [];
+  let revision = 1,
+    protocol = 2,
+    durable = true,
+    failNext = "";
+  const calls: Array<{ action: string; body: any }> = [];
+  const commands: Array<{ op: string; id: string; cursor?: string }> = [];
+  const disk = new Map<string, string>();
+  const profile: SocialProfile = {
+    code: "me",
+    gameId: "game",
+    env: "prod",
+    name: "player",
+    muteUntil: 0,
+    friendsVersion: revision,
+    contacts: [],
+    policy: {
+      enabled: true,
+      direct: true,
+      room: true,
+      world: true,
+      lineSize: 500,
+      maxFriends: 100,
+      perMinute: 30,
+    },
+  };
+  class Socket {
+    readyState = 0;
+    onopen?: () => void;
+    onclose?: () => void;
+    onmessage?: (event: { data: string }) => void;
+    constructor() {
+      sockets.push(this);
+    }
+    open() {
+      this.readyState = 1;
+      this.onopen?.();
+    }
+    send(frame: string) {
+      commands.push(JSON.parse(frame));
+    }
+    close() {
+      this.readyState = 3;
+      this.onclose?.();
+    }
+    reply(frame: object) {
+      this.onmessage?.({ data: JSON.stringify(frame) });
+    }
+    page(id: string, page: object = {}) {
+      this.reply({
+        id,
+        op: "page",
+        page: { messages: [], target: "me", friendsVersion: revision, cursor: "", ...page },
+      });
+    }
+  }
+  globalThis.WebSocket = Socket as unknown as typeof WebSocket;
+  const client = new SocialClient(
+    profile,
+    async <T>(action: string, body: Record<string, unknown>) => {
+      calls.push({ action, body });
+      if (failNext === action) {
+        failNext = "";
+        throw Object.assign(new Error("throttled"), { status: 429 });
+      }
+      if (action === "watch") return { protocol, ticket: "new-ticket", target: body.target || "me" } as T;
+      if (action === "friends") return { ...profile, friendsVersion: revision } as T;
+      if (action === "sync")
+        return { messages: [], target: body.target || "me", cursor: body.cursor, friendsVersion: revision } as T;
+      return { ok: true } as T;
+    },
+    "https://cloud.test/v1/cloud/social/stream",
+    {
+      getItem: (k) => disk.get(k),
+      setItem: () => {},
+      getItemDurably: (k) => disk.get(k),
+      setItemDurably(k, value) {
+        if (!durable) throw Error("disk full");
+        disk.set(k, value);
+      },
+    },
+    () => {},
+  );
+  t.after(() => {
+    client.close();
+    globalThis.WebSocket = previous;
+  });
+  return {
+    client,
+    calls,
+    sockets,
+    commands,
+    change: () => revision++,
+    throttle: (action: string) => {
+      failNext = action;
+    },
+    legacy: () => {
+      protocol = 1;
+    },
+    quota: (fail: boolean) => {
+      durable = !fail;
+    },
+  };
+}
+
+test("one idle hour renews in place, collapses duplicate watchers and skips unchanged rosters", async (t) => {
+  const { client, sockets, commands, calls, change } = fixture(t);
+  let seen = 0;
+  const first = client.watch("direct", undefined, () => seen++);
+  const last = client.watch("direct", undefined, () => seen++);
+  const ws = sockets[0];
+  ws.open();
+  await settle();
+  assert.equal(commands.length, 1);
+  const id = commands[0].id;
+  ws.reply({ id, op: "ready" });
+  ws.page(id);
+  await settle();
+  assert.equal(seen, 2);
+  first();
+  let processed = 1;
+  for (let step = 1; step < 360; step++) {
+    t.mock.timers.tick(10000);
+    await settle();
+    for (const cmd of commands.slice(processed)) {
+      if (cmd.op === "sub") ws.reply({ id, op: "ready" });
+      if (cmd.op === "sync") ws.page(id);
+      processed++;
+    }
+    await settle();
+  }
+  assert.equal(sockets.length, 1);
+  assert.equal(calls.filter((c) => c.action === "watch").length, 12);
+  assert.equal(commands.filter((c) => c.op === "sync").length, 59);
+  assert.ok(calls.every((c) => c.action === "watch"));
+  change();
+  ws.page(id);
+  ws.page(id);
+  await settle();
+  assert.equal(calls.filter((c) => c.action === "friends").length, 1);
+  assert.equal(client.profile.friendsVersion, 2);
+  last();
+  assert.equal(ws.readyState, 3);
+  t.mock.timers.tick(600000);
+  assert.equal(sockets.length, 1);
+});
+
+test("pushed DM only ACKs on durable save; leaving a room cancels just its subscription", async (t) => {
+  const { client, sockets, commands, calls, quota } = fixture(t);
+  const stop = client.watch("direct", undefined, () => {});
+  let room = 0;
+  client.watch("room", "party", () => room++);
+  const ws = sockets[0];
+  ws.open();
+  await settle();
+  const [direct, party] = commands;
+  ws.reply({ op: "ready", id: direct.id });
+  ws.reply({ op: "ready", id: party.id });
+  const messages = [{ id: "one", channel: "direct", sender: "them", target: "me", text: "hey" }];
+  quota(true);
+  ws.page(direct.id, { messages });
+  await settle();
+  assert.ok(!calls.some((c) => c.action === "ack"));
+  quota(false);
+  ws.page(direct.id, { messages });
+  await settle();
+  assert.deepEqual(calls.at(-1)?.body.ids, ["one"]);
+  assert.equal((await client.history("direct")).length, 1);
+  client.leaveRoom("party");
+  assert.deepEqual(commands.at(-1), { op: "unsub", id: party.id });
+  ws.page(party.id, { messages, target: "party" });
+  await settle();
+  assert.equal(room, 0);
+  assert.equal(ws.readyState, 1);
+  stop();
+});
+
+test("a reconnect restores the last processed cursor, ignores stale frames and cancels retries", async (t) => {
+  const { client, sockets, calls, commands } = fixture(t);
+  const stop = client.watch("world", undefined, () => {});
+  const ws = sockets[0];
+  ws.open();
+  await settle();
+  const id = commands[0].id;
+  ws.reply({ op: "ready", id });
+  ws.page(id, { target: "3", cursor: "123-456" });
+  await settle();
+  ws.close();
+  ws.page(id, { target: "7", cursor: "stale" });
+  await settle();
+  assert.equal(calls.at(-1)?.body.cursor, "123-456");
+  t.mock.timers.tick(7500);
+  sockets[1].open();
+  await settle();
+  assert.equal(commands.at(-1)?.cursor, "123-456");
+  assert.equal(calls.at(-1)?.body.target, "3");
+  stop();
+  t.mock.timers.tick(600000);
+  assert.equal(sockets.length, 2);
+});
+
+test("throttling a second ticket leaves existing subscriptions on the same socket", async (t) => {
+  const { client, sockets, commands, calls, throttle } = fixture(t);
+  client.watch("direct", undefined, () => {});
+  const ws = sockets[0];
+  ws.open();
+  await settle();
+  const id = commands[0].id;
+  ws.reply({ op: "ready", id });
+  ws.page(id);
+  await settle();
+  throttle("watch");
+  const errors: unknown[] = [];
+  client.watch(
+    "room",
+    "party",
+    () => {},
+    (e) => errors.push(e),
+  );
+  await settle();
+  assert.equal(errors.length, 1);
+  assert.equal(ws.readyState, 1);
+  t.mock.timers.tick(15000);
+  await settle();
+  assert.equal(calls.at(-1)?.action, "sync");
+  assert.equal(calls.at(-1)?.body.target, "party");
+  t.mock.timers.tick(45000);
+  await settle();
+  assert.equal(sockets.length, 1);
+  assert.equal(commands.filter((c) => c.op === "sub").length, 2);
+  assert.equal(calls.filter((c) => c.action === "watch" && c.body.channel === "direct").length, 1);
+});
+
+test("a throttled roster refresh never swallows an acknowledged DM and retries next sync", async (t) => {
+  const { client, sockets, commands, calls, throttle, change } = fixture(t);
+  const seen: string[] = [];
+  client.watch("direct", undefined, (page) => seen.push(...page.messages.map((m) => m.id)));
+  const ws = sockets[0];
+  ws.open();
+  await settle();
+  const id = commands[0].id;
+  ws.reply({ op: "ready", id });
+  throttle("friends");
+  change();
+  ws.page(id, { messages: [{ id: "one", channel: "direct", sender: "them", target: "me", text: "hey" }] });
+  await settle();
+  assert.deepEqual(seen, ["one"]);
+  assert.equal(client.profile.friendsVersion, 1);
+  assert.equal(calls.filter((c) => c.action === "ack").length, 1);
+  ws.page(id);
+  await settle();
+  assert.equal(client.profile.friendsVersion, 2);
+});
+
+test("older HTTP servers fall back without retrying an unsupported socket protocol", async (t) => {
+  const { client, sockets, calls, legacy } = fixture(t);
+  legacy();
+  const stop = client.watch("direct", undefined, () => {});
+  sockets[0].open();
+  await settle();
+  t.mock.timers.tick(15000);
+  await settle();
+  assert.equal(calls.filter((c) => c.action === "sync").length, 2);
+  assert.equal(sockets.length, 1);
+  stop();
+});

@@ -33,13 +33,22 @@ test("built TapTap H5 and Maker Lua exchange direct messages via a test game", {
     adminToken = crypto.randomUUID();
   const app = createGameAlgoApp({ configStore: store, managementStore: store, adminToken });
   const gameId = "social-" + crypto.randomUUID().slice(0, 8);
+  const redis = await openSocialRedis(url);
   const backend = createCloudBackendServer({
     configStore: store,
     cloudTokenSecret,
-    socialRedis: await openSocialRedis(url),
+    socialRedis: redis,
     port: 0,
     host: "127.0.0.1",
     startBackgroundTasks: false,
+  });
+  let upgrades = 0,
+    syncs = 0;
+  backend.server.on("upgrade", () => {
+    upgrades++;
+  });
+  backend.server.on("request", (req) => {
+    if (req.url.endsWith("/social/sync")) syncs++;
   });
   await backend.listen();
   const baseUrl = "http://127.0.0.1:" + backend.server.address().port;
@@ -89,16 +98,30 @@ test("built TapTap H5 and Maker Lua exchange direct messages via a test game", {
           : fetch(input, init),
     });
     const web = await client.openSocial({ name: "Web", cloudToken: await session("web") });
-    const { target } = await web.send("world", undefined, "ready");
+    await web.send("world", undefined, "ready");
+    const world = Promise.withResolvers(),
+      room = Promise.withResolvers(),
+      dmReady = Promise.withResolvers();
+    const roomId = "party";
+    await redis.syncRooms([{ gameId, env: "prod", roomId, owners: ["web"] }], []);
+    const stopWorld = web.watch("world", undefined, (page) => world.resolve(page), world.reject);
+    const stopRoom = web.watch("room", roomId, (page) => room.resolve(page), room.reject);
     const notified = Promise.withResolvers();
     const stop = web.watch(
       "direct",
       undefined,
       (page) => {
+        dmReady.resolve();
         if (page.messages.some((m) => m.text === "ready too")) notified.resolve();
       },
       notified.reject,
     );
+    const [{ target, messages }] = await Promise.all([world.promise, room.promise, dmReady.promise]);
+    assert.equal(messages[0].text, "ready");
+    assert.equal(upgrades, 1);
+    assert.equal(syncs, 0, "initial pages arrive on the socket");
+    stopRoom();
+    stopWorld();
     child = spawn("lua", ["lua/tests/SocialBridge.lua"], { stdio: ["pipe", "pipe", "inherit"] });
     const exit = once(child, "exit");
     const reply = (data) => child.stdin.write(JSON.stringify(data) + "\n");
@@ -119,6 +142,13 @@ test("built TapTap H5 and Maker Lua exchange direct messages via a test game", {
     }
     assert.equal((await exit)[0], 0);
     await notified.promise;
+    const presence = Promise.withResolvers();
+    const friend = web.profile.contacts.find((c) => c.status === "friend");
+    const stopPresence = web.watchPresence([friend.code], (online) => presence.resolve(online), presence.reject);
+    assert.deepEqual(await presence.promise, [friend.code]);
+    stopPresence();
+    assert.equal(upgrades, 1, "DM, room, world, and visible contacts reused one connection");
+    assert.equal(syncs, 2, "only the two Maker polls hit the HTTP sync endpoint");
     stop();
     assert.equal((await web.history("direct")).length, 2);
     const billing = backend.services.cloudBillingService;

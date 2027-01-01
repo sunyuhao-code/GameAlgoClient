@@ -5854,6 +5854,13 @@ function GameAlgo.OpenSocial(options, callback)
         local key = "gamealgo:social:v1:" .. profile.gameId .. ":" .. profile.env .. ":" .. selfCode
         local handle = { profile = profile }
         local rooms, history, watching = {}, {}, {}
+        local sessions = setmetatable({}, {__mode="v"})
+        local function roomSession(input)
+            if input.channel ~= "room" or not input.target then return nil end
+            local entry = sessions[input.target] or {}
+            sessions[input.target] = entry
+            return entry
+        end
         local function reload()
             local saved = storageGet(key)
             if type(saved) == "table" then history = saved end
@@ -5905,17 +5912,67 @@ function GameAlgo.OpenSocial(options, callback)
         end
         function handle:Friends(done)
             return post("friends", {}, function(e, result, res)
-                if not e then self.profile = result end
+                if not e and (result.friendsVersion or 0) >= (self.profile.friendsVersion or 0) then
+                    self.profile = result
+                end
                 safeCallback(done, e, result, res)
             end)
+        end
+        local function refreshRoster(version, done)
+            if version and version > (handle.profile.friendsVersion or -1) then
+                return handle:Friends(function(e) done(e) end)
+            end
+            done(nil)
+        end
+        -- Only observe the visible rows. Stopping also suppresses an in-flight callback.
+        function handle:WatchPresence(codes, done)
+            local scheduler, task = state_.scheduler, nil
+            if closed or not scheduler or not scheduler.Schedule or type(codes) ~= "table" or #codes > 100 then
+                safeCallback(done, "Expected up to 100 contact codes and an active social session", nil, nil)
+                return nil
+            end
+            local visible, requested, previous = {}, {}, nil
+            for _,code in ipairs(codes) do visible[code] = true; requested[#requested+1] = code end
+            if #requested == 0 then safeCallback(done, nil, {}, nil); return function() end end
+            local function stop()
+                watching[stop] = nil
+                if task and scheduler.Cancel then scheduler:Cancel(task) end
+            end
+            local function poll()
+                if not watching[stop] or generation ~= state_.lifecycleGeneration then return end
+                post("presence", {codes=requested}, function(e,data,res)
+                    if not watching[stop] then return end
+                    refreshRoster(not e and data.friendsVersion, function(err)
+                        if not watching[stop] then return end
+                        if e or err then
+                            safeCallback(done, e or err, nil, res)
+                            if res and (res.status == 401 or res.status == 403 or res.status == 404) then stop() end
+                        else
+                            local online = {}
+                            for _,code in ipairs(data.online or {}) do online[code] = true end
+                            for _,c in ipairs(self.profile.contacts or {}) do
+                                if visible[c.code] then c.online = c.status == "friend" and online[c.code] == true end
+                            end
+                            local snapshot = table.concat(data.online or {}, ",") .. ":" .. tostring(data.friendsVersion)
+                            if snapshot ~= previous then safeCallback(done, nil, data.online, res) end
+                            previous = snapshot
+                        end
+                        if watching[stop] then task = scheduler:Schedule(30000, poll) end
+                    end)
+                end)
+            end
+            watching[stop] = true
+            poll()
+            return stop
         end
         function handle:Friend(action, target, done)
             return post("friend", {action=action,target=target}, done)
         end
         function handle:Send(input, done)
+            local session = roomSession(input)
             return post("send", {channel=input.channel,target=input.target,kind=input.kind,
                 text=input.text,nonce=input.nonce or randomId("social")}, function(e, result, res)
-                if not e and result.message then
+                if not e and result.message and (input.channel ~= "room" or session == sessions[input.target]) then
                     local m = result.message
                     result.persisted = save(m.channel, m.target, {m})
                 end
@@ -5926,8 +5983,17 @@ function GameAlgo.OpenSocial(options, callback)
             return self:Send({channel="direct",target=target,kind="invite",text=roomCode},done)
         end
         function handle:Sync(input, done)
+            local session = roomSession(input)
             return post("sync", {channel=input.channel,target=input.target,cursor=input.cursor}, function(e, page, res)
                 if e then safeCallback(done, e, nil, res); return end
+                if input.channel == "room" and session ~= sessions[input.target] then
+                    safeCallback(done, "Room subscription closed", nil, res)
+                    return
+                end
+                local function finish(failure)
+                    -- Retry failed roster refreshes on the next sync without hiding an acknowledged message.
+                    refreshRoster(page.friendsVersion, function() safeCallback(done, failure, page, res) end)
+                end
                 local messages = page.messages or {}
                 page.persisted = (#messages > 0) and save(input.channel, page.target, messages) or false
                 if input.channel == "direct" and page.persisted then
@@ -5935,9 +6001,9 @@ function GameAlgo.OpenSocial(options, callback)
                     for _, m in ipairs(messages) do ids[#ids+1] = m.id end
                     post("ack", {ids=ids}, function(ackErr)
                         page.acknowledged = not ackErr
-                        safeCallback(done, ackErr, page, res)
+                        finish(ackErr)
                     end)
-                else safeCallback(done, nil, page, res) end
+                else finish(nil) end
             end)
         end
         function handle:Report(message, reason, done)
@@ -5957,7 +6023,11 @@ function GameAlgo.OpenSocial(options, callback)
             return result
         end
         function handle:MarkRead(channel, target) return save(channel,target,{},true) end
-        function handle:LeaveRoom(roomId) rooms[roomId] = nil end
+        function handle:LeaveRoom(roomId)
+            sessions[roomId] = nil
+            rooms[roomId] = nil
+            for stop, room in pairs(watching) do if room == roomId then stop() end end
+        end
         --- Schedule one request at a time on Maker's existing update driver.
         function handle:Watch(input, done)
             local scheduler = state_.scheduler
@@ -5971,7 +6041,7 @@ function GameAlgo.OpenSocial(options, callback)
             local function stop()
                 stopped = true
                 if task and scheduler.Cancel then scheduler:Cancel(task) end
-                if query.channel == "room" and query.target then self:LeaveRoom(query.target) end
+                if query.channel == "room" and query.target then sessions[query.target] = nil; rooms[query.target] = nil end
                 watching[stop] = nil
             end
             local function poll()
@@ -5985,10 +6055,13 @@ function GameAlgo.OpenSocial(options, callback)
                     safeCallback(done, e, page, res)
                     if stopped or closed then return end
                     if e and res and (res.status == 401 or res.status == 403) then stop(); return end
+                    local active = page and #(page.messages or {}) > 0
+                    if not input.intervalMs and active then interval = 4000 end
                     task = scheduler:Schedule(e and math.max(15000,interval) or interval, poll)
+                    if not input.intervalMs and not active then interval = math.min(30000, interval * 2) end
                 end)
             end
-            watching[stop] = true
+            watching[stop] = (query.channel == "room" and query.target) or true
             poll()
             return stop
         end

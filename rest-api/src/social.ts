@@ -1,3 +1,4 @@
+import { SocialStream, type SocialPage } from "./social-stream.ts";
 import type { GameAlgoStorage } from "./types.ts";
 import { encodeUtf8 } from "./utf8.ts";
 
@@ -15,6 +16,7 @@ export type SocialMessage = {
   receipt: string;
 };
 export type SocialProfile = {
+  friendsVersion?: number;
   gameId: string;
   env: "test" | "prod";
   code: string;
@@ -38,7 +40,14 @@ export type SocialProfile = {
   }>;
 };
 export type SocialOptions = { name?: string; cloudToken?: string; timeoutMs?: number; signal?: AbortSignal };
-export type SocialSync = { messages: SocialMessage[]; cursor: string; target: string; persisted: boolean };
+export type SocialSync = {
+  online?: string[];
+  friendsVersion?: number;
+  messages: SocialMessage[];
+  cursor: string;
+  target: string;
+  persisted: boolean;
+};
 type LocalMessage = SocialMessage & { unread: boolean };
 type Storage = GameAlgoStorage & {
   getItemDurably?: GameAlgoStorage["getItem"];
@@ -70,11 +79,11 @@ export class SocialClient {
   private readonly request: Request;
   private readonly storage?: Storage;
   private readonly key: string;
-  private readonly url: string;
+  private readonly stream: SocialStream;
+  private refreshing?: Promise<SocialProfile["contacts"]>;
   private rows: LocalMessage[] = [];
   private rooms = new Map<string, LocalMessage[]>();
-  private roomEpoch = 0;
-  private watchers = new Set<() => void>();
+  private readonly roomSessions = new Map<string, object>();
   private closed = false;
   private readonly dispose: () => void;
 
@@ -89,16 +98,92 @@ export class SocialClient {
     this.key = "gamealgo:social:v1:" + encodeURIComponent(profile.gameId) + ":" + profile.env + ":" + profile.code;
     this.storage = storage;
     this.dispose = dispose;
-    this.url = url.replace(/^http/, "ws");
     this.request = (action, body) => {
       if (this.closed) return Promise.reject(new Error("Social session closed"));
       return request(action, { ...body, self: profile.code });
     };
+    this.stream = new SocialStream(url.replace(/^http/, "ws"), {
+      ticket: (channel, target, codes) =>
+        this.profile.friendsVersion === undefined
+          ? Promise.resolve({ protocol: 1, ticket: "", target: target ?? "" })
+          : this.request("watch", { channel, target, codes, protocol: 2 }),
+      receive: async (channel, page) => {
+        if (channel !== "presence") return this.receive(channel, page, this.roomSession(channel, page.target));
+        await this.updateFriends(page.friendsVersion);
+        return { ...page, persisted: false };
+      },
+      pull: async (channel, target, cursor, codes) => {
+        if (channel === "presence") {
+          if (this.profile.friendsVersion === undefined) {
+            const contacts = await this.friends();
+            const online = contacts
+              .filter((c) => codes?.includes(c.code) && c.online && c.status === "friend")
+              .map((c) => c.code);
+            return { online, target: this.profile.code, cursor: "", messages: [], persisted: false };
+          }
+          const page = await this.request<{ online: string[]; friendsVersion: number }>("presence", { codes });
+          await this.updateFriends(page.friendsVersion);
+          return { ...page, target: this.profile.code, cursor: "", messages: [], persisted: false };
+        }
+        const page = await this.sync(channel, target, cursor);
+        // A pre-v2 server has no roster revision.
+        if (channel === "direct" && page.friendsVersion === undefined) await this.friends().catch(() => {});
+        return page;
+      },
+      forget: (id) => {
+        this.roomSessions.delete(id);
+        this.rooms.delete(id);
+      },
+    });
+  }
+  private roomSession(channel: SocialChannel, id?: string) {
+    if (channel !== "room" || !id || this.closed) return;
+    let session = this.roomSessions.get(id);
+    if (!session) {
+      session = {};
+      this.roomSessions.set(id, session);
+    }
+    return session;
   }
   async friends() {
     const profile = await this.request<SocialProfile>("friends", {});
-    Object.assign(this.profile, profile);
-    return profile.contacts;
+    if (!this.closed && (profile.friendsVersion ?? 0) >= (this.profile.friendsVersion ?? 0))
+      Object.assign(this.profile, profile);
+    return this.profile.contacts;
+  }
+  private async updateFriends(version?: number) {
+    if (version === undefined || version <= (this.profile.friendsVersion ?? -1)) return;
+    if (this.refreshing) await this.refreshing;
+    if (this.closed || version <= (this.profile.friendsVersion ?? -1)) return;
+    this.refreshing ??= this.friends().finally(() => {
+      this.refreshing = undefined;
+    });
+    await this.refreshing;
+  }
+  /** Observe only visible, accepted friends. Stop when the panel closes. */
+  watchPresence(codes: string[], onUpdate: (online: string[]) => void, onError?: (e: unknown) => void) {
+    if (this.closed) throw new Error("Social session closed");
+    const visible = Array.from(new Set(codes));
+    if (visible.length > 100) throw new Error("At most 100 visible friends");
+    if (!visible.length) {
+      onUpdate([]);
+      return () => {};
+    }
+    let previous: string | undefined;
+    return this.stream.watch(
+      "presence",
+      undefined,
+      (page) => {
+        const contacts = this.profile.contacts.filter((c) => c.status === "friend" && visible.includes(c.code));
+        for (const c of contacts) c.online = page.online?.includes(c.code) ?? false;
+        const active = contacts.filter((c) => c.online).map((c) => c.code);
+        const key = JSON.stringify([page.friendsVersion, active]);
+        if (previous !== key) onUpdate(active);
+        previous = key;
+      },
+      onError,
+      visible,
+    );
   }
   async friend(action: SocialRelation, target: string) {
     await this.request("friend", { action, target });
@@ -114,7 +199,7 @@ export class SocialClient {
     kind: SocialMessage["kind"] = "text",
     nonce = globalThis.crypto?.randomUUID?.() ?? Date.now() + "-" + Math.random().toString(36).slice(2),
   ) {
-    const epoch = this.roomEpoch;
+    const session = this.roomSession(channel, target);
     const result = await this.request<{ message: SocialMessage; replay: boolean }>("send", {
       channel,
       target,
@@ -123,7 +208,7 @@ export class SocialClient {
       nonce,
     });
     const persisted =
-      (channel !== "room" || this.roomEpoch === epoch) &&
+      (channel !== "room" || this.roomSessions.get(result.message.target) === session) &&
       (await this.save(channel, result.message.target, [result.message]));
     return { ...result, persisted };
   }
@@ -131,13 +216,22 @@ export class SocialClient {
     return this.send("direct", friendCode, roomCode, "invite");
   }
   async sync(channel: SocialChannel, target?: string, cursor?: string): Promise<SocialSync> {
-    const epoch = this.roomEpoch;
-    const result = await this.request<Omit<SocialSync, "persisted">>("sync", { channel, target, cursor });
+    const session = this.roomSession(channel, target);
+    const result = await this.request<SocialPage>("sync", { channel, target, cursor });
+    return this.receive(channel, result, session);
+  }
+  private async receive(channel: SocialChannel, result: SocialPage, session?: object) {
     const persisted =
-      (channel !== "room" || this.roomEpoch === epoch) &&
+      result.messages.length > 0 &&
+      (channel !== "room" || this.roomSessions.get(result.target) === session) &&
       (await this.save(channel, result.target, result.messages));
     if (channel === "direct" && persisted && result.messages.length) {
       await this.request("ack", { ids: result.messages.map((m) => m.id) });
+    }
+    if (channel === "direct") {
+      // A roster refresh can retry on the next revision check. The DM may
+      // already be acknowledged and must still reach the message handler.
+      await this.updateFriends(result.friendsVersion).catch(() => {});
     }
     return { ...result, persisted };
   }
@@ -157,8 +251,7 @@ export class SocialClient {
     return this.save(channel, target, [], true);
   }
   leaveRoom(roomId: string) {
-    this.roomEpoch++;
-    this.rooms.delete(roomId);
+    this.stream.leave(roomId);
   }
 
   private async save(channel: SocialChannel, target: string, messages: SocialMessage[], mark = false) {
@@ -228,7 +321,7 @@ export class SocialClient {
     }
   }
 
-  /** Notifications carry no message bodies. Polling covers reconnect gaps and hosts without WS. */
+  /** Start a view-scoped subscription. Identical views share a single feed. */
   watch(
     channel: SocialChannel,
     target: string | undefined,
@@ -236,80 +329,14 @@ export class SocialClient {
     onError?: (e: unknown) => void,
   ) {
     if (this.closed) throw new Error("Social session closed");
-    let cursor = "",
-      stopped = false,
-      busy = false,
-      dirty = false;
-    let socket: WebSocket | undefined, retry: ReturnType<typeof setTimeout> | undefined;
-    const pull = async () => {
-      if (busy) {
-        dirty = true;
-        return;
-      }
-      if (stopped) return;
-      busy = true;
-      try {
-        const page = await this.sync(channel, target, cursor);
-        if (stopped) return;
-        cursor = page.cursor;
-        if (channel === "world") target = page.target;
-        if (channel === "direct") {
-          await this.friends();
-          if (page.persisted && page.messages.length === 50) dirty = true;
-        }
-        if (!stopped) onSync(page);
-      } catch (e) {
-        if (!stopped) {
-          const status = (e as { status?: number })?.status;
-          if (status === 401 || status === 403) stop();
-          onError?.(e);
-        }
-      } finally {
-        busy = false;
-        if (dirty && !stopped) {
-          dirty = false;
-          void pull();
-        }
-      }
-    };
-    const connect = async () => {
-      if (stopped) return;
-      if (typeof WebSocket === "undefined") return void pull();
-      try {
-        const ticket = await this.request<{ ticket: string; target: string }>("watch", { channel, target });
-        if (stopped) return;
-        if (channel === "world") target = ticket.target;
-        const ws = (socket = new WebSocket(this.url));
-        ws.onopen = () => ws.send(ticket.ticket);
-        ws.onmessage = () => void pull();
-        ws.onclose = () => {
-          if (!stopped) retry = setTimeout(connect, 5000);
-        };
-      } catch (e) {
-        if (!stopped) {
-          retry = setTimeout(connect, 15000);
-          void pull();
-          onError?.(e);
-        }
-      }
-    };
-    const poll = setInterval(pull, 15000);
-    const stop = () => {
-      stopped = true;
-      clearInterval(poll);
-      clearTimeout(retry);
-      socket?.close();
-      this.watchers.delete(stop);
-      if (channel === "room" && target) this.leaveRoom(target);
-    };
-    this.watchers.add(stop);
-    void connect();
-    return stop;
+    return this.stream.watch(channel, target, onSync, onError);
   }
   close() {
+    if (this.closed) return;
     this.closed = true;
-    for (const stop of Array.from(this.watchers)) stop();
+    this.stream.close();
     this.rooms.clear();
+    this.roomSessions.clear();
     this.rows = [];
     this.dispose();
   }

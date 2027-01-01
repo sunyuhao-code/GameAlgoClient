@@ -67,7 +67,7 @@ GameAlgo.Init({
     sessionId = "sess-cloud-1",
     experimentIntegrationVersion = 1,
     transport = transport,
-    clock = function() return now end,
+    nowMs = function() return now end,
 })
 
 local function lastRequest()
@@ -108,7 +108,35 @@ do
     local stop = handle:Watch({channel="world"},function(_,result) page=result end)
     assertEq(page.cursor,"123-0")
     assertEq(lastRequest().body.channel,"world")
+    local function after(ms, messages)
+        local before = page
+        now = now + ms - 1
+        GameAlgo.Update()
+        assertEq(page, before, "polled early")
+        nextResponse = {response={status=200,body='{"target":"1","cursor":"123-1","messages":' .. messages .. '}' }}
+        now = now + 1
+        GameAlgo.Update()
+        assert(page ~= before, "missing scheduled sync at " .. tostring(ms))
+    end
+    after(4000, "[]")
+    after(8000, "[]")
+    after(16000, "[]")
+    after(30000, '[{"id":"m2","sender":"FRIEND","channel":"world","target":"1","text":"hi"}]')
+    after(4000, "[]")
     stop()
+    nextResponse = {response={status=200,body='{"gameId":"demo","env":"prod","code":"ME","friendsVersion":5,"contacts":[{"code":"FRIEND","status":"friend"}]}' }}
+    handle:Friends()
+    nextResponse = {response={status=200,body='{"friendsVersion":5,"online":["FRIEND"]}' }}
+    local visible
+    local hide = handle:WatchPresence({"FRIEND"}, function(e, online) assert(not e); visible = online end)
+    assertEq(lastRequest().url,"https://gamegrowth.dirichlet.cn/v1/cloud/social/presence")
+    assertEq(visible[1],"FRIEND")
+    assertEq(handle.profile.contacts[1].online,true)
+    hide()
+    nextResponse = {response={status=200,body='{"friendsVersion":5,"messages":[],"cursor":"","target":"ME"}' }}
+    handle:Sync({channel="direct"},function(_,result) page=result end)
+    assertEq(lastRequest().url,"https://gamegrowth.dirichlet.cn/v1/cloud/social/sync")
+    assertEq(page.friendsVersion,5)
     handle:Close()
     assert(not handle:Friends())
 end
