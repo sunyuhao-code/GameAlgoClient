@@ -112,6 +112,8 @@ function bindRoom(value) {
   value.onError((error) => log(`error: ${error.message}`));
 
   const input = value.createInputQueue({
+    // Identical tap counts in successive batches are distinct actions.
+    delivery: "reliable",
     intervalMs: 50,
     aggregate(values) {
       return { taps: Math.min(255, values.reduce((sum, item) => sum + Number(item.taps || 0), 0)) };

@@ -61,6 +61,10 @@ try {
   await peer.click("#tap");
   await host.waitForFunction((seat) => Number(document.querySelector(`#score-${seat}`)?.textContent) >= 4, peerSeat);
 
+  // Wait for the previous batch before sending an identical tap.
+  await peer.click("#tap");
+  await host.waitForFunction((seat) => Number(document.querySelector(`#score-${seat}`)?.textContent) >= 5, peerSeat);
+
   await host.click("#tap");
   await peer.waitForFunction((seat) => Number(document.querySelector(`#score-${seat}`)?.textContent) >= 1, hostSeat);
   await host.click("#migrate");
