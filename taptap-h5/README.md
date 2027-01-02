@@ -4,6 +4,8 @@ GameGrowth (formerly GamePropel / GameAlgo) SDK for **TapTap H5 minigames**, pub
 Other minigame hosts, including WeChat, require their own host SDK; browser
 fallbacks are retained for local previews and compatible WebViews.
 
+Version 3.5.0 adds verified matchmaking, personal match history, season ranks and leaderboards. See [ranked play](#ranked-matches-and-recorded-games-h5-35) and the [1v1 walkthrough](https://github.com/sunyuhao-code/GameAlgoClient/blob/main/examples/ranked.md).
+
 Version 3.4.0 adds [Cloud Social](https://github.com/sunyuhao-code/GameAlgoClient/blob/main/examples/social.md) for friends, private messages, world chat and room chat. Enable the feature for your game and environment, then call `await client.openSocial()` with a verified TapTap session or supply a server-issued `cloudToken`. Reuse one handle per player. Stop watching world chat when its panel closes, call `leaveRoom(roomId)` on room exit, and close the handle on sign-out.
 
 Version 2.2.0 requires `experimentIntegrationVersion` to be an explicit positive integer (`>= 1`) at initialization (and when overridden in `fetchConfig`).
@@ -431,6 +433,7 @@ and the referrer host; it never uploads the full URL or full referrer.
 const gamePropel = GamePropelTapTapH5Client.init({
   baseUrl: "https://game-algo-sdk.dictapis.cn",
   gameKey: "ga_live_xxx",
+  experimentIntegrationVersion: 1,
   autoUrlAttribution: true,
 });
 
@@ -450,7 +453,8 @@ WASM or Web Worker assets.
 
 ## Lightweight multiplayer
 
-Matchmaking and lobbies use the existing anonymous identity by default.
+Ordinary queues can use the SDK's local identity when game-wide verification
+is off. Recorded and ranked queues always require verified players.
 To require verified players, upgrade clients and configure TapTap cloud
 login before enabling **游戏设置 → 联机身份验证** for the game. Existing
 `join`, `listLobbies`, `createLobby` and `joinLobby` calls then acquire a
@@ -460,7 +464,7 @@ challenge. The policy applies to new access tokens across all platforms.
 - Pass `useCloudToken: true` for managed login on the first request, or
   `false` to suppress automatic login. The server still enforces its policy.
 - Pass `cloudToken` for a caller-managed credential. Only the API receives
-  it. Omit `userId` unless asserting the verified owner ID. Do not combine
+  it during token acquisition. Omit `userId` unless asserting the verified owner ID. Do not combine
   cloud authentication with an existing multiplayer `accessToken`.
 - A verified call checks the current LiveOps ban even when anonymous calls
   are allowed. Credential errors never trigger an anonymous fallback.
@@ -470,12 +474,21 @@ challenge. The policy applies to new access tokens across all platforms.
 
 ### Ranked matches and recorded games (H5 3.5+)
 
-Configure TapTap cloud login and a server-authoritative queue in GameGrowth.
+Both `history` and `ranked` require a verified TapTap cloud session for
+each player, even when game-wide verification is off. Pass `useCloudToken: true`
+to `join`, `createLobby` and `joinLobby`. The SDK uses `tap.login` and the server
+resolves the OpenID. Omit `userId`. A local ID, `accountUserId` or a raw OpenID
+cannot serve as proof of login. An explicit `cloudToken` must be a valid
+GameGrowth TapTap session for this game. The client key must match the queue environment.
+
+Configure TapTap cloud login under **游戏设置 → TapTap H5 小游戏云存档账号绑定**
+and bind a server-authoritative queue under **云服务 → 联机排位**.
 Use a test key with a test queue, or a live key with a production queue.
 For ranked play, bind an active ladder and season, set tier thresholds, and
 publish a scoring function. The server reads the opening ratings and decides
 which players can match. The room reports one outcome per seat. Clients send
-game inputs and read their own results.
+game inputs and read their own results. See the [complete 1v1 example](https://github.com/sunyuhao-code/GameAlgoClient/blob/main/examples/ranked.md)
+for the room, scoring function, queue, SDK initialization and expected results.
 
 For example, a 3v3 queue with mixed parties enabled accepts a duo plus four
 solo players. Use the same protocol and queue configuration on every device.
@@ -493,7 +506,14 @@ const solo = client.matchmaking.join({ ...options, profile: { role: "support" } 
 const matched = await solo.waitForMatched();
 const room = await connectRoom(matched.relayUrl, matched.ticket, protocol);
 // The room's game logic defines the input format.
-room.sendInput({ round: 1, move: 0 }, { reliable: true });
+let sent = false;
+function submitMove() {
+  if (sent || room.phase !== "active") return;
+  sent = true;
+  room.sendInput({ round: 1, move: 0 }, { reliable: true });
+}
+room.onPhase(submitMove);
+submitMove();
 ```
 
 For the party path, replace the solo join with the code below. The leader
@@ -564,6 +584,7 @@ const protocol = defineMultiplayerProtocol({
 const gamePropel = GamePropelTapTapH5Client.init({
   baseUrl: "https://game-algo-sdk.dictapis.cn",
   gameKey: "ga_live_xxx",
+  experimentIntegrationVersion: 1,
 });
 
 async function startMatch() {
@@ -632,14 +653,16 @@ the current lobby leader may call `start()`, `cancelMatchmaking()`,
 member while a party is queued cancels that party's queue entry and restores
 the lobby to `open`; members cannot be kicked once room creation has started.
 Joining means ready; V1 has no separate ready toggle. A direct lobby creates a
-Relay room from its current members. A matchmaking lobby freezes a complete
-party and matches it only with other complete parties, with no solo backfill.
-Rating-enabled queues anchor the longest-waiting player or party, then choose
-the closest compatible rating within the queue's current expanding range.
-Queues configured with `partialStartOnTimeout` may start with fewer complete
-parties when their matchmaking deadline expires. For example, a two-player
-party queue targeting six players starts with two, four, or six humans; the
-game host owns any AI used to fill the remaining gameplay slots.
+Relay room from its current members. Whole-party matchmaking requires
+`maxPlayers` members. With mixed parties enabled, a leader can queue a group
+of `minPlayers` to `maxPlayers` members alongside solo players. Premade groups
+stay together. Recorded and ranked matches always start with two full teams.
+For ranked play, omit `rating`. The server loads each player's season rating.
+
+Ordinary cooperative queues configured with `partialStartOnTimeout` may start
+with fewer complete parties when their matchmaking deadline expires. A queue
+for three pairs may start with two, four or six humans. The host controls
+any AI used to fill the remaining slots.
 `matched.teamIndex`, `room.teamIndex`, and `room.roster`
 expose the server-assigned teams. A member Lobby snapshot includes each
 member's game-scoped `userId`; public listings do not expose member identity.

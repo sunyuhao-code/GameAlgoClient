@@ -135,7 +135,16 @@ const stop = social.watch("world", undefined, page => { page.messages.map(messag
 stop();
 social.close();
 `);
-  await run(process.execPath, [join(root, "node_modules/typescript/bin/tsc"), "--noEmit", "--strict", "--skipLibCheck", "--target", "ES2022", "--module", "NodeNext", join(directory, "types.mts")], { cwd: directory });
+  // Compile the walkthrough against the tarball that developers install.
+  const guide = await readFile(join(root, "examples/ranked.md"), "utf8");
+  const example = guide.match(/^```ts\r?\n([\s\S]*?)^```/m);
+  assert.ok(example, "Missing TapTap H5 ranked walkthrough code");
+  await writeFile(join(directory, "ranked.mts"), example[1]);
+  await run(process.execPath, [
+    join(root, "node_modules/typescript/bin/tsc"),
+    "--noEmit", "--strict", "--skipLibCheck", "--target", "ES2022", "--module", "NodeNext",
+    join(directory, "types.mts"), join(directory, "ranked.mts"),
+  ], { cwd: directory });
   const canonical = JSON.parse(await readFile(join(directory, "node_modules/@gamepropel/sdk-taptap-h5/package.json"), "utf8"));
   console.log(`TapTap H5 tarball compatibility passed: version=${canonical.version}, both package entries, identity, pending-event recovery, wire platform, and TypeScript exports`);
 } finally {
