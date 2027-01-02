@@ -20,7 +20,15 @@ export type RankedMatch = {
   teamIndex?: number;
   result?: MatchOutcome;
   reason?: string;
-  roster?: { seat: number; teamIndex: number; publicUserId: string; result: MatchOutcome; score?: number }[];
+  roster?: {
+    seat: number;
+    teamIndex: number;
+    /** Premade group within this match. Null for solo players. Older records may omit this field. */
+    partyIndex?: number | null;
+    publicUserId: string;
+    result: MatchOutcome;
+    score?: number;
+  }[];
   ruleVersion?: string;
   ratingBefore?: number;
   ratingAfter?: number;

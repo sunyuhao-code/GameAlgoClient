@@ -2433,10 +2433,10 @@ async function controllerCredentials(
 ): Promise<{ accessToken: string; controllerUrl: string }> {
   if (cancelled?.()) throw multiplayerError("match_cancelled", "match", false);
   const explicitControllerUrl = options.controllerUrl ?? client.controllerUrl;
+  if (options.accessToken && (options.useCloudToken || options.cloudToken !== undefined)) {
+    throw multiplayerError("multiplayer_conflicting_credentials", "token", false);
+  }
   if (options.accessToken && explicitControllerUrl) {
-    if (options.useCloudToken || options.cloudToken !== undefined) {
-      throw multiplayerError("multiplayer_conflicting_credentials", "token", false);
-    }
     return { accessToken: options.accessToken, controllerUrl: explicitControllerUrl };
   }
   // Retry a transient API failure with the same credential. Do not restart anonymous

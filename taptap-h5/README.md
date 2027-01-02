@@ -468,28 +468,82 @@ challenge. The policy applies to new access tokens across all platforms.
 - Verified players appear under game-specific aliases in lobby and room
   rosters. Use your seat or member ID to identify yourself.
 
-For recorded or ranked matches, configure an authoritative room and bind its
-queue in the dashboard first. Use a test key with a test queue and a live key
-with a production queue. Pass `useCloudToken: true` when joining the queue or
-creating or joining the party. The room submits the outcome for every seat.
-Players can only read results.
+### Ranked matches and recorded games (H5 3.5+)
+
+Configure TapTap cloud login and a server-authoritative queue in GameGrowth.
+Use a test key with a test queue, or a live key with a production queue.
+For ranked play, bind an active ladder and season, set tier thresholds, and
+publish a scoring function. The server reads the opening ratings and decides
+which players can match. The room reports one outcome per seat. Clients send
+game inputs and read their own results.
+
+For example, a 3v3 queue with mixed parties enabled accepts a duo plus four
+solo players. Use the same protocol and queue configuration on every device.
+The following examples assume an initialized SDK instance named `client`.
 
 ```ts
-const season = { ladderId: "duo", seasonId: "s1" };
+import { connectRoom, defineJsonRoomProtocol } from "@gamepropel/sdk-taptap-h5";
+
+const protocol = defineJsonRoomProtocol({ id: "blade", version: 1 });
+const auth = { useCloudToken: true, protocolHash: protocol.hash };
+const options = { ...auth, queueId: "mixed" };
+
+// Solo path. Send only roles allowed by your matching policy.
+const solo = client.matchmaking.join({ ...options, profile: { role: "support" } });
+const matched = await solo.waitForMatched();
+const room = await connectRoom(matched.relayUrl, matched.ticket, protocol);
+// The room's game logic defines the input format.
+room.sendInput({ round: 1, move: 0 }, { reliable: true });
+```
+
+For the party path, replace the solo join with the code below. The leader
+shares the room code privately and calls `start()` when everyone is ready.
+Each member connects with their own ticket from `waitForMatched()`.
+
+```ts
+// Leader device
+const leader = client.matchmaking.createLobby({ ...options, visibility: "unlisted" });
+const { roomCode } = await leader.waitForLobby();
+// Call this from the leader's ready button after sharing roomCode.
+function startDuo() {
+  if (leader.snapshot?.playerCount === 2) leader.start();
+}
+const leaderMatch = await leader.waitForMatched();
+```
+
+```ts
+// Teammate device, using the code received from the leader
+const teammate = client.matchmaking.joinLobby({ ...auth, roomCode });
+await teammate.waitForLobby();
+const teammateMatch = await teammate.waitForMatched();
+```
+
+After the game, use the room ID to read the outcome. For a party, use
+`teamIndex` to group players by side and `partyIndex` to identify premade
+groups within that match. Party `0` is valid, `null` means solo, and older
+records may omit the field. The result and rating change belong to the
+caller. They can differ across players in the same match.
+
+```ts
+const season = { ladderId: "blade", seasonId: "s1" };
 const match = await client.ranked.getMatch(matched.roomId);
 if (match.status === "settled") {
-  console.log(match.result, match.delta, match.tierAfter?.name);
+  const me = match.roster?.find(player => player.seat === match.seat);
+  console.log(match.result, match.delta, match.tierAfter?.name, me?.partyIndex);
 }
 const { items, nextCursor } = await client.ranked.listMyMatches({ mode: "ranked", ...season });
 const profile = await client.ranked.getMyRank(season);
 const board = await client.ranked.getLeaderboard(season);
 ```
 
-Read again later if the result is `pending`. Use `cursor: nextCursor` for the next
-page when the cursor is non-null. Use `mode: "history"` without a ladder or season
-for unranked recorded matches. Reads use managed cloud login by default. For
+Retry later with a bounded delay for `running` or `pending`. Do not award
+points for `blocked` or `invalid`. Use `cursor: nextCursor` for the next page
+when the cursor is non-null. Use `mode: "history"` without a ladder or season
+for unranked recorded games. Reads use managed cloud login by default. For
 caller-managed sessions, pass `{ cloudToken }` as the second argument to
 `getMatch` or include it in the options of the other three methods.
+
+### Basic matchmaking
 
 Define a static binary protocol once. Its field order and bounds produce the
 `protocolHash` used by matchmaking, so incompatible builds never share a room.
@@ -539,7 +593,7 @@ allocation, it does not roll that room back.
 
 Queues configured for lobbies support public discovery, unlisted room codes,
 leader-controlled start, direct custom rooms, and whole-party matchmaking.
-Lobby queues do not accept the automatic `join()` API.
+Use the automatic `join()` API for solos only when the lobby queue allows mixed parties.
 
 ```ts
 const page = await gamePropel.matchmaking.listLobbies({

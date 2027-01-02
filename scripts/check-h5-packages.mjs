@@ -61,6 +61,11 @@ const options = {
     removeItem: key => { storageValues.delete(key); },
   },
   fetchImpl: async (input, init) => {
+    if (String(input).endsWith("/v1/cloud/ranked/match?matchId=room-1")) {
+      assert.equal(init.method, "GET");
+      assert.equal(init.headers["X-GameAlgo-Cloud-Token"], "player-token");
+      return Response.json({ matchId: "room-1", status: "settled", roster: [{ partyIndex: 0 }, { partyIndex: null }] });
+    }
     const body = JSON.parse(String(init?.body));
     requests.push({ url: String(input), body });
     if (String(input).endsWith("/v1/cloud/social/profile")) {
@@ -83,6 +88,8 @@ try {
   await first.flush().catch(() => undefined);
   const social = await first.openSocial({ cloudToken: "player-token" });
   assert.equal(social.profile.code, "player");
+  const record = await first.ranked.getMatch("room-1", { cloudToken: "player-token" });
+  assert.deepEqual(record.roster.map(player => player.partyIndex), [0, null]);
   first.close();
   await assert.rejects(social.friends(), /Social session closed/);
   offline = false;
@@ -115,6 +122,14 @@ current.trackAdOffer("gap_0123456789abcdef0123456789abcdef");
 current.trackRewardAdClose("gap_0123456789abcdef0123456789abcdef", { isEnded: true, trackId: "type-check-only" });
 current.trackAdFail("gap_0123456789abcdef0123456789abcdef", { errCode: 1004, errMsg: "no ad" });
 legacy.getForegroundTimeMs();
+const partyOptions = { protocolHash: "p1", useCloudToken: true, profile: { role: "support" } };
+const solo = current.matchmaking.join({ queueId: "mixed", ...partyOptions });
+const leader = legacy.matchmaking.createLobby({ queueId: "mixed", ...partyOptions });
+const member = current.matchmaking.joinLobby({ roomCode: "AB123", ...partyOptions });
+const match: import("@gamepropel/sdk-taptap-h5").RankedMatch = await legacy.ranked.getMatch("room-1");
+const groups: Array<number | null | undefined> = match.roster?.map(p => p.partyIndex) ?? [];
+const page = await current.ranked.listMyMatches({ mode: "ranked", ladderId: "arena", seasonId: "s1" });
+const historyGroups = page.items.map(record => record.roster?.map(p => p.partyIndex));
 const social: import("@gamepropel/sdk-taptap-h5").SocialClient = await legacy.openSocial({ cloudToken: "player" });
 const stop = social.watch("world", undefined, page => { page.messages.map(message => message.text); });
 stop();

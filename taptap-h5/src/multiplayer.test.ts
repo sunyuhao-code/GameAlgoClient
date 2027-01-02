@@ -316,6 +316,52 @@ test("lobby handles create, start and resolve the existing matched room contract
   assert.equal(matched.teamIndex, 1);
 });
 
+test("ranked solo, leader and teammate use verified tickets and keep the assigned teams", async () => {
+  const sockets: FakeSocket[] = [];
+  const client = new GameAlgoMatchmakingClient({
+    apiBaseUrl: "https://api.test", gameKey: "game",
+    identity: async () => ({ userId: "device", sessionId: "session" }),
+    cloudSession: async () => ({ token: "managed-secret", ownerId: "owner" }),
+    fetchImpl: async (url, init) => {
+      assert.equal(String(url), "https://api.test/v1/multiplayer/access-token");
+      assert.equal(new Headers(init?.headers).get("X-GameAlgo-Cloud-Token"), "managed-secret");
+      assert.equal(JSON.parse(String(init?.body)).userId, undefined);
+      return Response.json({ cloudVerified: true, accessToken: "short", controllerUrl: "wss://controller.test/match" });
+    },
+    socketFactory: () => {
+      const socket = new FakeSocket();
+      sockets.push(socket);
+      return socket as unknown as WebSocket;
+    },
+  });
+  const auth = { useCloudToken: true, protocolHash: protocol.hash, profile: { role: "support" } };
+  const queued = { ...auth, queueId: "mixed" };
+  const joins = [
+    ["join", () => client.join(queued)],
+    ["create_lobby", () => client.createLobby(queued)],
+    ["join_lobby", () => client.joinLobby({ ...auth, roomCode: "ABC123" })],
+  ] as const;
+  for (const [seat, [type, start]] of joins.entries()) {
+    const handle = start();
+    await waitFor(() => sockets.length === seat + 1);
+    const socket = sockets[seat];
+    socket.open();
+    const frame = JSON.parse(String(socket.sent[0]));
+    assert.equal(frame.type, type);
+    assert.equal(frame.accessToken, "short");
+    assert.equal(frame.profile.role, "support");
+    assert.doesNotMatch(JSON.stringify(frame), /managed-secret|cloudToken|useCloudToken/);
+    const teamIndex = seat === 0 ? 1 : 0;
+    socket.receive(JSON.stringify({
+      type: "matched", roomId: "arena-1", relayId: "relay", relayUrl: "wss://relay.test/room",
+      hostSeat: 0, ticket: "ticket", teamIndex, seat, authority: "server",
+    }));
+    const matched = await handle.waitForMatched();
+    assert.deepEqual([matched.roomId, matched.authority, matched.seat, matched.teamIndex],
+      ["arena-1", "server", seat, teamIndex]);
+  }
+});
+
 test("explicit matchmaking credentials stay on the API server and never fall back to another identity", async () => {
   const calls: Array<{ token: string | null; userId: string | undefined }> = [];
   const socket = new FakeSocket();
@@ -345,6 +391,7 @@ test("explicit matchmaking credentials stay on the API server and never fall bac
   await assert.rejects(match.waitForMatched(), { code: "match_cancelled" });
 
   await assert.rejects(client.listLobbies({ ...opts, cloudToken: "  " }), { code: "cloud_token_invalid" });
+  await assert.rejects(client.join({ ...opts, accessToken: "other" }).waitForMatched(), { code: "multiplayer_conflicting_credentials" });
   await assert.rejects(client.listLobbies({ ...opts, accessToken: "other", controllerUrl: "wss://controller.test" }), { code: "multiplayer_conflicting_credentials" });
   assert.equal(calls.length, 1);
   response = { status: 401, body: { error: "cloud_token_invalid" } };

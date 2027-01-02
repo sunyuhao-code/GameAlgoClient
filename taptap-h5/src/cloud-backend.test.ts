@@ -480,3 +480,45 @@ test("ranked API keeps credentials out of URLs, refuses anonymous access and ref
     await client.close();
   }
 });
+
+test("ranked details and paged history distinguish teams, parties, solos and legacy rows", async (t) => {
+  const record = {
+    matchId: "duel-1", status: "settled", mode: "ranked", modeId: "arena",
+    seat: 2, teamIndex: 0, result: "win", delta: 25, ratingBefore: 1000, ratingAfter: 1025,
+    roster: [0, 0, null, 1, 1, null].map((partyIndex, seat) => ({
+      seat, partyIndex, teamIndex: seat < 3 ? 0 : 1, publicUserId: "alias-" + seat,
+      result: seat < 3 ? "win" : "loss",
+    })),
+  };
+  const client = new GamePropelTapTapH5Client({
+    gameKey: "game", baseUrl: "https://api.test", experimentIntegrationVersion: 1,
+    autoLifecycle: false, autoSessionLifecycle: false, autoSessionHeartbeat: false, autoUrlAttribution: false,
+    fetchImpl: async (url, init) => {
+      assert.equal(init?.headers?.["X-GameAlgo-Cloud-Token"], "test-session");
+      const path = new URL(url);
+      if (path.pathname.endsWith("/match")) {
+        assert.equal(path.searchParams.get("matchId"), "duel-1");
+        return makeResp(200, record);
+      }
+      assert.equal(path.pathname, "/v1/cloud/ranked/matches");
+      assert.equal(path.searchParams.get("mode"), "ranked");
+      if (path.searchParams.has("cursor")) {
+        assert.equal(path.searchParams.get("cursor"), "123:duel-1");
+        return makeResp(200, { items: [{ matchId: "old", roster: [{ seat: 0, teamIndex: 0 }] }], nextCursor: null });
+      }
+      return makeResp(200, { items: [record], nextCursor: "123:duel-1" });
+    },
+  });
+  t.after(() => client.close());
+  const options = { cloudToken: "test-session", mode: "ranked" } as const;
+  const details = await client.ranked.getMatch("duel-1", options);
+  assert.deepEqual(details.roster?.map(p => p.partyIndex), [0, 0, null, 1, 1, null]);
+  assert.equal(details.roster?.find(p => p.seat === details.seat)?.partyIndex, null);
+  const page = await client.ranked.listMyMatches(options);
+  assert.deepEqual(page.items, [details]);
+  assert.ok(page.nextCursor);
+  const older = await client.ranked.listMyMatches({ ...options, cursor: page.nextCursor });
+  assert.equal(older.items[0].matchId, "old");
+  assert.equal(older.items[0].roster?.[0].partyIndex, undefined);
+  assert.equal(older.nextCursor, null);
+});
