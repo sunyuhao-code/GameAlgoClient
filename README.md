@@ -65,6 +65,7 @@ gamegrowth experiment run create --help
 - [Android SDK](./android/README.md)
 - [微信小游戏 SDK](./wechat/README.md)
 - [TapTap H5 SDK](./taptap-h5/README.md)
+- [TapTap H5 战绩与排位接入示例](./examples/ranked.md)
 - [TapTap Maker / Lua SDK](./lua/README.md)
 - [Godot SDK](./godot/README.md)
 - [底层 TypeScript HTTP helper](./rest-api/README.md)

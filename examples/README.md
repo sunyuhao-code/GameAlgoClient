@@ -8,6 +8,7 @@ GameGrowth 原名 GamePropel / GameAlgo，现有 `GameAlgo*` API、模块名和�
 
 | 示例 | 位置 | 用途 |
 | --- | --- | --- |
+| 战绩与排位 | [TapTap H5 1v1 完整示例](./ranked.md) | 登录、权威房判胜、赛季计分、段位和战绩查询 |
 | 好友与聊天 | [Cloud Social 接入示例](./social.md) | TapTap H5 和 Maker 的好友关系、聊天订阅与本地记录 |
 | Live Ops | [客户端接入示例](./liveops.md) | 运营状态、玩家会话、邮件与兑换 |
 | Node HTTP helper | `../rest-api/examples/node/basic.ts` | 底层传输协议示例 |
